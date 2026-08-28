@@ -38,7 +38,7 @@ impl BindConfig {
             ("tab", "__CYCLE_LAYER__"),
             ("up", "__UP__"), ("k", "__UP__"), ("down", "__DOWN__"), ("j", "__DOWN__"),
             ("left", "__EXPAND__"), ("h", "__EXPAND__"), ("right", "__EXPAND__"), ("l", "__EXPAND__"),
-            ("space", "__MARK__"), ("g", "__TOP__"), ("G", "__BOTTOM__"),
+            ("g", "__TOP__"), ("G", "__BOTTOM__"),
             ("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__"),
             ("enter", "__ENTER__"),
             ("ctrl-h", "__FOCUS_LEFT__"), ("ctrl-l", "__FOCUS_RIGHT__"),

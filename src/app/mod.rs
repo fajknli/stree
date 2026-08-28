@@ -67,7 +67,6 @@ pub enum InternalCommand {
     Up,
     Down,
     Expand,
-    Mark,
     Top,
     Bottom,
     Enter,
@@ -99,7 +98,6 @@ impl InternalCommand {
             ("__UP__", None) => Some(Self::Up),
             ("__DOWN__", None) => Some(Self::Down),
             ("__EXPAND__", None) => Some(Self::Expand),
-            ("__MARK__", None) => Some(Self::Mark),
             ("__TOP__", None) => Some(Self::Top),
             ("__BOTTOM__", None) => Some(Self::Bottom),
             ("__ENTER__", None) => Some(Self::Enter),
@@ -131,12 +129,9 @@ pub enum DragTarget {
 
 #[derive(Debug, Default)]
 pub struct DragState {
-    pub active: bool,
-    pub is_marking: bool,
-    pub start_idx: Option<usize>,
-    pub resize_target: Option<DragTarget>,
     pub cached_edges: Vec<DragEdge>,
     pub cached_intersections: Vec<(u16, u16)>,
+    pub resize_target: Option<DragTarget>,
     pub start_col: u16,
     pub start_row: u16,
     pub last_col: u16,
@@ -144,7 +139,6 @@ pub struct DragState {
     pub initial_t1_rect: WindowRect,
     pub initial_t2_rect: WindowRect,
     pub is_restructured: bool,
-    // 【新增】浮动窗口拖拽专用：记录初始状态
     pub initial_width: u16,
     pub initial_height: u16,
     pub initial_anchor_x: u16,
@@ -365,7 +359,6 @@ impl Engine {
                 root_tree,
                 selected_id: None,
                 expanded_ids: HashSet::new(),
-                marked_ids: HashSet::new(),
                 visible_ids: Vec::new(),
                 visible_depths: Vec::new(),
                 selected_idx: 0,
@@ -781,11 +774,6 @@ impl Engine {
 
     // 预计算自适应高度，将 Auto 转化为临时的 Absolute 覆盖
     pub fn precalculate_auto_sizes(&mut self, term_height: u16) {
-        // 拖拽期间绝对禁止预计算，防止与物理像素冻结冲突
-        if self.drag.active {
-            return;
-        }
-
         let mut next_overrides = std::collections::HashMap::new();
 
         // 1. 扫描布局树，为非加载中的节点计算最新高度
@@ -880,23 +868,11 @@ impl Engine {
     fn get_target_strings(&self, tree_name: &str) -> (String, String) {
         if let Some(Component::Tree(t)) = self.components.get(tree_name) {
             let sel = t.get_selected_entity();
-            let marked = t.get_marked_entities();
-            let entities: Vec<&crate::protocol::Entity> = if !marked.is_empty() {
-                marked.iter().cloned().collect()
-            } else {
-                sel.map(|e| vec![e]).unwrap_or_default()
-            };
+            // 【清理】不再检查 marked_ids，直接用 selected
+            let entities: Vec<&crate::protocol::Entity> = sel.map(|e| vec![e]).unwrap_or_default();
 
-            let ids_str = entities
-                .iter()
-                .map(|e| quote_if_needed(&e.id))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let paths_str = entities
-                .iter()
-                .map(|e| quote_if_needed(&e.path))
-                .collect::<Vec<_>>()
-                .join(" ");
+            let ids_str = entities.iter().map(|e| quote_if_needed(&e.id)).collect::<Vec<_>>().join(" ");
+            let paths_str = entities.iter().map(|e| quote_if_needed(&e.path)).collect::<Vec<_>>().join(" ");
 
             (ids_str, paths_str)
         } else {
@@ -926,7 +902,7 @@ impl Engine {
         } else { Some((full_cmd_args, *is_silent)) }
     }
 
-    pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16) -> bool {
+     pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16) -> bool {
         if signal == "select" {
             let now = Instant::now();
             if let Some(last) = self.signals.last_emit.get(signal) {
@@ -938,7 +914,6 @@ impl Engine {
         let active_keymaps_owned = self.get_active_keymaps();
         let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
-        // 【修复】使用 get_signal_binding_keymap 替代原来的 get_signal_binding
         if let Some((cmd_template_args, _is_silent)) = self.key_bindings.get_signal_binding_keymap(&active_keymaps, signal) {
             let tree_name = self.get_active_tree_name().unwrap_or_default();
 
@@ -958,7 +933,8 @@ impl Engine {
             let window_name = current_window.unwrap_or("").to_string();
             let ctx = Self::build_exec_context(
                 selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                &term_width.to_string(), &term_height.to_string(), signal, None
+                &term_width.to_string(), &term_height.to_string(), signal,
+                None,
             );
 
             let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);

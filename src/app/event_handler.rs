@@ -16,11 +16,9 @@ impl Engine {
     ) -> bool {
         if key.kind != crossterm::event::KeyEventKind::Press { return false; }
 
-        if self.drag.active {
+        if self.drag.resize_target.is_some() {
             if key.code == KeyCode::Esc {
-                self.drag.active = false;
                 self.drag.resize_target = None;
-                self.drag.start_idx = None;
             }
             return false;
         }
@@ -51,7 +49,6 @@ impl Engine {
                     }
                     InternalCommand::Tab => self.handle_tab(columns, rows),
                     InternalCommand::Expand => self.toggle_expand(),
-                    InternalCommand::Mark => self.toggle_mark(),
                     InternalCommand::Up => self.move_up(),
                     InternalCommand::Down => self.move_down(),
                     InternalCommand::Top => self.jump_to_top(),
@@ -118,7 +115,7 @@ impl Engine {
         sorted_edges.sort_by(|a, b| b.z_index.cmp(&a.z_index));
 
         // 1. 悬停获取焦点
-        if matches!(mouse_event.kind, MouseEventKind::Moved) && !self.drag.active {
+        if matches!(mouse_event.kind, MouseEventKind::Moved) {
             if self.handle_mouse_hover(mouse_event, &sorted_rects, layout_changed, columns, rows) {
                 return;
             }
@@ -126,28 +123,26 @@ impl Engine {
 
         // 2. 鼠标释放处理拖拽收尾
         if matches!(mouse_event.kind, MouseEventKind::Up(_)) {
-            if self.drag.active {
+            // 只处理窗口调整
+            if self.drag.resize_target.is_some() {
                 if let Some(crate::app::DragTarget::ResizeFloating(_, _)) = &self.drag.resize_target {
                     self.mark_all_dirty();
-                } else if self.drag.resize_target.is_some() {
+                } else if let Some(crate::app::DragTarget::ResizeEdge(_, _, _)) = &self.drag.resize_target {
                     let has_dragged = self.drag.last_col != self.drag.start_col
                         || self.drag.last_row != self.drag.start_row;
-
                     if has_dragged {
                         self.force_recalculate_percentages(all_rects);
                     }
                     self.window_rect_overrides.clear();
                     self.mark_all_dirty();
                 }
-                self.drag.active = false;
                 self.drag.resize_target = None;
-                self.drag.start_idx = None;
                 return;
             }
         }
 
         // 3. 拖拽中实时记录坐标并应用尺寸变更
-        if self.drag.active && self.drag.resize_target.is_some() {
+        if self.drag.resize_target.is_some() {
             if let MouseEventKind::Drag(MouseButton::Left) = mouse_event.kind {
                 self.handle_drag_motion(mouse_event, columns, rows);
             }
@@ -166,7 +161,6 @@ impl Engine {
                 self.focus.current = Focus::Component(win_name.clone());
                 self.mark_dirty(&win_name);
 
-                self.drag.active = true;
                 self.drag.resize_target = Some(crate::app::DragTarget::ResizeFloating(win_name.clone(), edge_mask));
                 self.drag.start_col = mouse_event.column;
                 self.drag.start_row = mouse_event.row;
@@ -219,7 +213,6 @@ impl Engine {
                     let r1 = self.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
                     let r2 = self.get_node_current_bbox(&neighbor_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
 
-                    self.drag.active = true;
                     self.drag.is_restructured = false;
                     self.drag.resize_target = Some(crate::app::DragTarget::ResizeEdge(primary_id, neighbor_id, dir));
                     self.drag.start_col = mouse_event.column;
@@ -506,43 +499,31 @@ impl Engine {
                         }
                         MouseEventKind::Down(MouseButton::Right) => {
                             if let Some(ref cid) = clicked_id {
-                                if let Some(Component::Tree(t)) = self.components.get_mut(&tree_name) {
-                                    let was_marked = t.marked_ids.contains(cid);
-                                    if was_marked { t.marked_ids.remove(cid); } else { t.marked_ids.insert(cid.clone()); }
-                                    self.drag.is_marking = !was_marked;
+                                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
+                                    if let Some(e) = t.dataset.entity_map.get(cid) {
+                                        self.select_id(&tree_name, cid);
+                                        self.emit("right_click", columns, rows);
+                                    }
                                 }
-                                self.drag.start_idx = Some(target_idx);
-                                self.drag.active = true;
-                                self.mark_dirty(&tree_name);
                             }
                         }
                         MouseEventKind::ScrollUp => { self.move_up_n(scroll_step as usize); }
                         MouseEventKind::ScrollDown => { self.move_down_n(scroll_step as usize); }
                         MouseEventKind::Up(_) => {
-                            self.drag.active = false;
-                            self.drag.start_idx = None;
                             self.drag.resize_target = None;
                             self.mark_dirty(&tree_name);
                         }
                         MouseEventKind::Drag(MouseButton::Right) => {
-                            if self.drag.active {
-                                if let Some(start_idx) = self.drag.start_idx {
-                                    let clamped_target = target_idx.min(visible_len.saturating_sub(1));
-                                    let range = if clamped_target >= start_idx {
-                                        start_idx..=clamped_target
-                                    } else {
-                                        clamped_target..=start_idx
-                                    };
-                                    if let Some(Component::Tree(t)) = self.components.get_mut(&tree_name) {
-                                        for i in range {
-                                            if let Some(id) = t.visible_ids.get(i) {
-                                                if self.drag.is_marking { t.marked_ids.insert(id.clone()); } else { t.marked_ids.remove(id); }
-                                            }
-                                        }
-                                        self.mark_dirty(&tree_name);
+                            if let Some(ref cid) = clicked_id {
+                                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
+                                    if let Some(e) = t.dataset.entity_map.get(cid) {
+                                        self.select_id(&tree_name, cid);
+                                        self.emit("right_click", columns, rows);
                                     }
                                 }
                             }
+                            // 【终极防御】拖拽期间，随时打断左键的双击计时器，彻底防止幽灵双击 cd！
+                            self.mouse.last_click_time = None;
                         }
                         _ => {}
                     }

@@ -815,7 +815,7 @@ impl Engine {
         columns: u16,
         rows: u16,
     ) {
-        if self.drag.active {
+        if self.drag.resize_target.is_some() {
             // 【终极架构】拖拽时注入 Absolute 覆盖，让布局引擎自然计算，彻底消灭 AST 突变与布局偏移
             if let Some(crate::app::DragTarget::ResizeFloating(layer_name, edge_mask)) = self.drag.resize_target.clone() {
                 let dx = self.drag.last_col as i32 - self.drag.start_col as i32;

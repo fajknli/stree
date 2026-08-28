@@ -195,9 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut all_rects = engine.calc_all_rects(columns, rows);
 
-        if !engine.drag.active {
-            engine.rebuild_draggable_edges(columns, rows);
-        }
+        engine.rebuild_draggable_edges(columns, rows);
 
         // 【重构】将拖拽逻辑委托给引擎处理，main.rs 保持清爽
         engine.process_drag_frame(&mut all_rects, columns, rows);
@@ -288,9 +286,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             osc_state = 0;
                         }
 
-                        if matches!(m.kind, crossterm::event::MouseEventKind::Drag(_) | crossterm::event::MouseEventKind::Moved) {
+                        if matches!(m.kind, crossterm::event::MouseEventKind::Moved) {
+                            // 只合并纯粹的悬停移动，绝对不合并 Drag，防止右键拖拽漏选！
                             let should_replace = if let Some(last_m) = mouse_events.last() {
-                                matches!(last_m.kind, crossterm::event::MouseEventKind::Drag(_) | crossterm::event::MouseEventKind::Moved)
+                                matches!(last_m.kind, crossterm::event::MouseEventKind::Moved)
                             } else { false };
 
                             if should_replace { *mouse_events.last_mut().unwrap() = m; }
@@ -302,7 +301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 if !event::poll(Duration::ZERO)? { break; }
                 if key_events.len() + mouse_events.len() > 50 { break; }
-                if engine.drag.active {
+                if engine.drag.resize_target.is_some() {
                     if let Some(last_m) = mouse_events.last() {
                         if matches!(last_m.kind, crossterm::event::MouseEventKind::Drag(_) | crossterm::event::MouseEventKind::Moved) { break; }
                     }

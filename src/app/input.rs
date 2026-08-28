@@ -77,4 +77,38 @@ impl InputState {
         self.is_active = false;
         self.clear();
     }
+
+    // 删除从光标到行尾的内容
+    pub fn kill_to_end(&mut self) {
+        let byte_pos: usize = self.buffer.chars().take(self.cursor).map(|ch| ch.len_utf8()).sum();
+        self.buffer.truncate(byte_pos);
+    }
+
+    // 向前跳一个单词 (Alt+f)
+    pub fn move_word_forward(&mut self) {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        let mut i = self.cursor;
+        // 先跳过当前单词的剩余部分
+        while i < chars.len() && !chars[i].is_whitespace() { i += 1; }
+        // 再跳过中间的空格
+        while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+        self.cursor = i;
+    }
+
+    // 向后跳一个单词 (Alt+b)
+    pub fn move_word_backward(&mut self) {
+        let chars: Vec<char> = self.buffer.chars().collect();
+        if self.cursor == 0 { return; }
+        let mut i = self.cursor - 1;
+        // 先跳过光标前面的空格
+        while i > 0 && chars[i].is_whitespace() { i -= 1; }
+        // 再跳过当前单词
+        while i > 0 && !chars[i-1].is_whitespace() { i -= 1; }
+        // 如果停在0且chars[0]不是空格，说明到头了
+        if i == 0 && !chars[0].is_whitespace() {
+            self.cursor = 0;
+        } else if i > 0 {
+            self.cursor = i;
+        }
+    }
 }

@@ -237,16 +237,6 @@ impl Engine {
         }
     }
 
-    pub fn toggle_mark(&mut self) {
-        self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.toggle_mark();
-                self.mark_dirty(&focused_name);
-            }
-        }
-    }
-
     pub fn move_up(&mut self) {
         self.last_error = None;
         if let Focus::Component(focused_name) = self.focus.current.clone() {

@@ -1,5 +1,3 @@
-// src/ui/tree_view.rs
-
 use super::renderer::WindowRenderer;
 use super::TextStyle;
 use crate::app::TreeState;
@@ -32,7 +30,6 @@ pub fn draw_tree_window(
         let depth = tree.visible_depths[i];
         let entity = &tree.dataset.entity_map[id];
         let is_selected = tree.selected_id.as_deref() == Some(id.as_str());
-        let is_marked = tree.marked_ids.contains(id);
 
         let mut display = String::with_capacity(depth * 2 + entity.display.len() + 5);
         display.push(' ');
@@ -67,10 +64,7 @@ pub fn draw_tree_window(
             if !tags_with_state.is_empty() { tags_with_state.push(','); }
             tags_with_state.push_str("__selected__");
         }
-        if is_marked {
-            if !tags_with_state.is_empty() { tags_with_state.push(','); }
-            tags_with_state.push_str("__marked__");
-        }
+
         let (fg_color, is_bold) = style_engine.get_style(&tags_with_state);
 
         let final_fg = if is_focused {

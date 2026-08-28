@@ -10,7 +10,6 @@ pub struct TreeState {
     pub root_tree: Vec<TreeNode>,
     pub selected_id: Option<String>,
     pub expanded_ids: HashSet<String>,
-    pub marked_ids: HashSet<String>,
     pub markable: bool,
     pub visible_ids: Vec<String>,
     pub visible_depths: Vec<usize>,
@@ -84,12 +83,6 @@ impl TreeState {
         self.dataset.entity_map.get(id)
     }
 
-    pub fn get_marked_entities(&self) -> Vec<&crate::protocol::Entity> {
-        self.dataset.entities.iter()
-            .filter(|e| self.marked_ids.contains(&e.id) && !e.id.is_empty())
-            .collect()
-    }
-
     pub fn move_up(&mut self) {
         if self.visible_ids.is_empty() { return; }
         if self.selected_idx > 0 {
@@ -120,21 +113,6 @@ impl TreeState {
                 }
                 self.rebuild_visible_ids();
                 self.select_id(&id);
-            }
-        }
-    }
-
-    pub fn toggle_mark(&mut self) {
-        if !self.markable { return; }
-        if let Some(id) = self.selected_id.clone() {
-            if self.marked_ids.contains(&id) {
-                self.marked_ids.remove(&id);
-            } else {
-                self.marked_ids.insert(id);
-            }
-            if self.selected_idx < self.visible_ids.len().saturating_sub(1) {
-                self.selected_idx += 1;
-                self.selected_id = Some(self.visible_ids[self.selected_idx].clone());
             }
         }
     }
@@ -194,7 +172,6 @@ mod tests {
             root_tree,
             selected_id: None,
             expanded_ids: HashSet::new(),
-            marked_ids: HashSet::new(),
             visible_ids: vec!["U-01".into()],
             visible_depths: vec![0],
             selected_idx: 0,

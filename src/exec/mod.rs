@@ -33,7 +33,7 @@ pub fn replace_placeholders_in_args(
             }
         }
 
-        if res.contains(' ') && (arg.contains("{ids}") || arg.contains("{paths}")) {
+        if res.contains(' ') && (arg.contains("{ids}") || arg.contains("{paths}") || arg.contains("{drag_paths}")) {
             full_args.extend(crate::config::split_args(&res));
         } else {
             full_args.push(res);

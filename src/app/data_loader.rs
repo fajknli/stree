@@ -143,8 +143,6 @@ impl Engine {
                         t.root_tree = crate::tree::build_tree(&t.dataset);
                         let valid_ids: HashSet<_> = t.dataset.entity_map.keys().cloned().collect();
                         t.expanded_ids.retain(|id| valid_ids.contains(id));
-                        // 【核心修复】当收到全新的目录数据时，自动清除搜索状态！
-                        // 防止切换目录后，旧的搜索词继续过滤新目录的内容。
                         t.search_query = None;
                         t.rebuild_visible_ids();
                         if let Some(id) = old_selected_id {
@@ -189,21 +187,6 @@ impl Engine {
                 self.mark_all_dirty();
                 true
             }
-            "@clear-marks" => {
-                let mut cleared = false;
-                for comp in self.components.values_mut() {
-                    if let crate::app::Component::Tree(t) = comp {
-                        if !t.marked_ids.is_empty() {
-                            t.marked_ids.clear();
-                            cleared = true;
-                        }
-                    }
-                }
-                if cleared {
-                    self.mark_all_dirty();
-                }
-                true
-            }
             _ => {
                 if let Some(layer_name) = target.strip_prefix("@layout-show ") {
                     self.set_layout_visible(layer_name.trim(), true);
@@ -227,15 +210,18 @@ impl Engine {
                     }
                     true
                 } else if let Some(args) = target.strip_prefix("@set-var ") {
-                    if let Some(space_idx) = args.find(' ') {
-                        let key = args[..space_idx].to_string();
-                        let val = args[space_idx + 1..].to_string();
-                        self.custom_vars.insert(key, val);
-                        self.mark_all_dirty(); // 触发重绘
+                    let mut parts = args.splitn(2, ' ');
+                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                        self.custom_vars.insert(k.to_string(), v.to_string());
+                        for (n, c) in &self.components {
+                            if matches!(c, Component::StatusBar(_)) {
+                                self.dirty_components.insert(n.clone());
+                            }
+                        }
                     }
                     true
                 } else {
-                    false
+                    false // 【新增】如果以上系统命令都不匹配，说明是普通组件，返回 false
                 }
             }
         }

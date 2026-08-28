@@ -14,15 +14,17 @@ impl Engine {
         if initial_text.is_empty() {
             let computed_prefix = if let Some(Component::Input(input)) = self.components.get(name) {
                 let mut p = input.prompt_template.clone();
+
+                // 【新增】支持在输入框提示语中读取外部 @set-var 变量
+                for (k, v) in &self.custom_vars {
+                    p = p.replace(&format!("{{stree_var_{}}}", k), v);
+                }
+
                 if let Some(tree) = self.get_focused_tree_state() {
-                    // 计算真实目标数量：优先标记，回退选中
-                    let target_count = if !tree.marked_ids.is_empty() {
-                        tree.marked_ids.len()
-                    } else {
-                        if tree.selected_id.is_some() { 1 } else { 0 }
-                    };
+                    // 计算真实目标数量：引擎不再持有 marked_ids，直接用选中项回退
+                    let target_count = if tree.selected_id.is_some() { 1 } else { 0 };
                     p = p.replace("{stree_targets}", &target_count.to_string());
-                    p = p.replace("{stree_marked}", &tree.marked_ids.len().to_string());
+                    p = p.replace("{stree_marked}", "0"); // 引擎无知于标记
                     p = p.replace("{stree_idx}", &(tree.selected_idx + 1).to_string());
                     p = p.replace("{stree_total}", &tree.dataset.entities.len().to_string());
                     p = p.replace("{stree_visible}", &tree.visible_ids.len().to_string());
@@ -136,6 +138,10 @@ impl Engine {
                         if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'u' { input.clear(); }
                         else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'a' { input.move_home(); }
                         else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'e' { input.move_end(); }
+                        // 【新增 Vim/Emacs 风格快捷键】
+                        else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'k' { input.kill_to_end(); }
+                        else if key.modifiers.contains(KeyModifiers::ALT) && c == 'f' { input.move_word_forward(); }
+                        else if key.modifiers.contains(KeyModifiers::ALT) && c == 'b' { input.move_word_backward(); }
                         else { input.insert_char(c); }
                     }
                     _ => {}

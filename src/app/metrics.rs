@@ -48,7 +48,6 @@ impl Engine {
             let sel = t.get_selected_entity();
             m.insert("visible".into(), t.visible_ids.len().to_string());
             m.insert("total".into(), t.dataset.entities.len().to_string());
-            m.insert("marked".into(), t.marked_ids.len().to_string());
             m.insert("expanded".into(), t.expanded_ids.len().to_string());
             m.insert("roots".into(), t.root_tree.len().to_string());
             m.insert("relations".into(), t.dataset.relations.len().to_string());
@@ -119,8 +118,7 @@ impl Engine {
         // --- 4. 交互与焦点层 ---
         m.insert("focus".into(), match &self.focus.current { Focus::Component(n) => n.clone(), _ => "None".into() });
         m.insert("history".into(), self.focus_history.len().to_string());
-        m.insert("drag".into(), if self.drag.active { "DRAG" } else { "" }.into());
-        m.insert("marking".into(), if self.drag.is_marking { "MARK" } else { "" }.into());
+        m.insert("drag".into(), if self.drag.resize_target.is_some() { "RESIZE" } else { "" }.into());
         m.insert("input".into(), if self.has_active_input() { "INPUT" } else { "" }.into());
         m.insert("pending".into(), self.pending_view_reload.len().to_string());
         m.insert("mouse".into(), if self.mouse.enabled { "ON" } else { "OFF" }.into());
