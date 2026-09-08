@@ -45,8 +45,9 @@ struct Cli {
     #[arg(long = "input", action = clap::ArgAction::Append)]
     inputs: Vec<String>,
 
-    #[arg(long = "bind", action = clap::ArgAction::Append)]
-    binds: Vec<String>,
+    #[arg(long = "on", action = clap::ArgAction::Append)]
+    ons: Vec<String>,
+
     #[arg(long = "border-chars", action = clap::ArgAction::Append)]
     border_chars: Vec<String>,
     #[arg(long, default_value = "")]
@@ -103,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.layouts.clone()
     };
 
-    let key_bindings = config::BindConfig::parse(&cli.binds);
+    let key_bindings = config::BindConfig::parse(&cli.ons);
 
     let full_dataset = if std::io::stdin().is_terminal() {
         protocol::Dataset::new()

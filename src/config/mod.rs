@@ -15,14 +15,12 @@ impl Hash for KeyBindingKey {
 }
 
 enum ParsedBinding {
-    Key(Option<String>, KeyEvent, Vec<String>, bool), // (Scope, Key, Args, IsSilent)
+    Key(Option<String>, KeyEvent, Vec<String>, bool), // (Where, What, Do, IsSilent)
     Signal(Option<String>, String, Vec<String>, bool),
 }
 
 #[derive(Debug, Clone)]
 pub struct BindConfig {
-    // 结构改为：HashMap<作用域, HashMap<按键, (命令, 是否静默)>>
-    // None 作用域代表全局基础层
     bindings: HashMap<Option<String>, HashMap<KeyBindingKey, (Vec<String>, bool)>>,
     signal_bindings: HashMap<(Option<String>, String), (Vec<String>, bool)>,
 }
@@ -76,7 +74,6 @@ impl BindConfig {
     }
 
     pub fn get_scoped(&self, scope: Option<&str>, key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
-        // 1. 预处理按键：处理 Shift 组合键的归一化
         let mut code = key.code;
         let mut modifiers = key.modifiers;
 
@@ -93,7 +90,6 @@ impl BindConfig {
 
         let k = KeyBindingKey(code, modifiers);
 
-        // 2. 先尝试在指定的作用域中查找
         if let Some(s) = scope {
             if let Some(map) = self.bindings.get(&Some(s.to_string())) {
                 if let Some(res) = map.get(&k) {
@@ -102,7 +98,6 @@ impl BindConfig {
             }
         }
 
-        // 3. 如果作用域没找到，穿透回全局作用域
         if let Some(map) = self.bindings.get(&None) {
             if let Some(res) = map.get(&k) {
                 return Some(res);
@@ -122,7 +117,7 @@ impl BindConfig {
         let global_key = (None, signal.to_string());
         self.signal_bindings.get(&global_key)
     }
-    /// 严格只在指定作用域内查找，不穿透回全局。用于输入框激活时防止全局按键干扰。
+
     pub fn get_scoped_strict(&self, scope: Option<&str>, key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
@@ -149,7 +144,6 @@ impl BindConfig {
         None
     }
 
-    /// 【新增】按 Keymap 继承链查找按键绑定
     pub fn get_keymap(&self, keymaps: &[Option<&str>], key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
@@ -175,7 +169,6 @@ impl BindConfig {
         None
     }
 
-    /// 【新增】严格只在指定的 Keymap 链中查找（跳过 None/全局默认），用于 Input 防穿透
     pub fn get_keymap_strict(&self, keymaps: &[Option<&str>], key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
@@ -191,7 +184,7 @@ impl BindConfig {
         let k = KeyBindingKey(code, modifiers);
 
         for &map_name in keymaps {
-            if map_name.is_some() { // 严格模式跳过 None
+            if map_name.is_some() {
                 let map_key = map_name.map(|s| s.to_string());
                 if let Some(map) = self.bindings.get(&map_key) {
                     if let Some(res) = map.get(&k) {
@@ -203,7 +196,6 @@ impl BindConfig {
         None
     }
 
-    /// 【新增】按 Keymap 继承链查找信号绑定
     pub fn get_signal_binding_keymap(&self, keymaps: &[Option<&str>], signal: &str) -> Option<&(Vec<String>, bool)> {
         for &map_name in keymaps {
             let map_key = map_name.map(|s| s.to_string());
@@ -220,14 +212,13 @@ fn parse_binding(input: &str) -> Option<ParsedBinding> {
     let trimmed = input.trim();
     if trimmed.is_empty() { return None; }
 
-    let parts: Vec<&str> = trimmed.splitn(2, '=').collect();
-    if parts.len() != 2 {
-        eprintln!("[WARN] 绑定格式无效，缺少 '=': {}", trimmed);
+    let eq_pos = trimmed.find('=')?;
+    let left_side = trimmed[..eq_pos].trim();
+    let mut cmd_template = trimmed[eq_pos + 1..].trim().to_string();
+
+    if left_side.is_empty() || cmd_template.is_empty() {
         return None;
     }
-
-    let left_side = parts[0].trim();
-    let mut cmd_template = parts[1].trim().to_string();
 
     let is_silent = if cmd_template.starts_with('@') {
         cmd_template = cmd_template[1..].trim().to_string();
@@ -241,44 +232,32 @@ fn parse_binding(input: &str) -> Option<ParsedBinding> {
         cmd_template = format!("__ACTIVATE_INPUT__ {}", input_name);
     }
 
-    if left_side.is_empty() || cmd_template.is_empty() {
-        eprintln!("[WARN] 绑定格式无效，键或命令为空: {}", trimmed);
-        return None;
-    }
-
     let args = split_args(&cmd_template);
 
-    // 解析 Scope:Key 格式
-    let (scope, key_desc) = if let Some(colon_pos) = left_side.rfind(':') {
-        let potential_scope = left_side[..colon_pos].trim();
-        let potential_key = left_side[colon_pos + 1..].trim();
-        // 如果右边部分能解析为按键，且左边不是空的，就认为是带作用域的
-        if !potential_scope.is_empty() && parse_key_desc(potential_key).is_some() {
-            (Some(potential_scope.to_string()), potential_key)
-        } else {
-            (None, left_side)
+    // Split by the LAST colon. Everything before it is `where`, after it is `what`.
+    let (scope_opt, what_str) = if let Some(last_colon) = left_side.rfind(':') {
+        let where_str = left_side[..last_colon].trim();
+        let what = left_side[last_colon + 1..].trim();
+        if where_str.is_empty() || what.is_empty() {
+            return None; // Ignore invalid format
         }
-    } else {
-        (None, left_side)
-    };
-
-    if let Some(key_event) = parse_key_desc(key_desc) {
-        return Some(ParsedBinding::Key(scope, key_event, args, is_silent));
-    }
-
-    let (signal_scope, signal_name) = if let Some(colon_pos) = left_side.find(':') {
-        let s = left_side[..colon_pos].trim().to_string();
-        let sig = left_side[colon_pos + 1..].trim().to_string();
-        if s.is_empty() || sig.is_empty() {
-            eprintln!("[WARN] 信号绑定格式无效: {}", trimmed);
-            return None;
-        }
-        (Some(s), sig)
+        (Some(where_str.to_string()), what.to_string())
     } else {
         (None, left_side.to_string())
     };
 
-    Some(ParsedBinding::Signal(signal_scope, signal_name, args, is_silent))
+    // Try to parse `what` as a key
+    if let Some(key_event) = parse_key_desc(&what_str) {
+        return Some(ParsedBinding::Key(scope_opt, key_event, args, is_silent));
+    }
+
+    // Try to parse `what` as a signal (must be alphanumeric/underscore)
+    if what_str.chars().all(|c| c.is_alphanumeric() || c == '_') && !what_str.is_empty() {
+        return Some(ParsedBinding::Signal(scope_opt, what_str, args, is_silent));
+    }
+
+    // If it's neither a valid key nor a valid signal name, ignore the binding
+    None
 }
 
 fn parse_key_desc(desc: &str) -> Option<KeyEvent> {
@@ -409,6 +388,18 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_multi_colon_scope_key() {
+        // "where1:where2:where3" is the scope, "enter" is the key
+        if let ParsedBinding::Key(scope, key, args, _silent) = parse_binding("where1:where2:where3:enter=do").unwrap() {
+            assert_eq!(scope, Some("where1:where2:where3".to_string()));
+            assert_eq!(key.code, KeyCode::Enter);
+            assert_eq!(args, vec!["do"]);
+        } else {
+            panic!("Expected Multi-colon Scoped Key binding");
+        }
+    }
+
+    #[test]
     fn test_parse_silent_key() {
         if let ParsedBinding::Key(_, key, args, silent) = parse_binding("ctrl-t=@switch-view.sh").unwrap() {
             assert_eq!(key.code, KeyCode::Char('t'));
@@ -439,15 +430,18 @@ mod tests {
     }
 
     #[test]
-    fn test_signal_scoping_fallback() {
-        let config = BindConfig::parse(&[
-            "select=cat {path}".to_string(),
-            "TreeA:select=bat {path}".to_string()
-        ]);
-        let binding_a = config.get_signal_binding(Some("TreeA"), "select").unwrap();
-        assert_eq!(binding_a.0, vec!["bat", "{path}"]);
-        let binding_b = config.get_signal_binding(Some("TreeB"), "select").unwrap();
-        assert_eq!(binding_b.0, vec!["cat", "{path}"]);
+    fn test_parse_multi_colon_scope_signal() {
+        // "where1:where2" is the scope, "focus" is the signal
+        let config = BindConfig::parse(&["where1:where2:focus=cmd".to_string()]);
+        let binding = config.get_signal_binding(Some("where1:where2"), "focus").unwrap();
+        assert_eq!(binding.0, vec!["cmd"]);
+    }
+
+    #[test]
+    fn test_parse_invalid_what_ignored() {
+        // 'what' contains spaces, not a valid key or signal name -> ignored
+        let parsed = parse_binding("scope:invalid what=do");
+        assert!(parsed.is_none());
     }
 
     #[test]

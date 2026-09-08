@@ -129,7 +129,7 @@ area(size)[border,drag]:Name
 - **信号**：`select` (防抖200ms)、`click`、`focus`、`blur`、`confirm`、`load`。
 - **内部指令直连**：若信号绑定的命令解析为内部 UI 指令（如 `__SHOW_LAYER__`），引擎在内存中同步执行，零进程开销。
 - **外部降级**：非内部指令则降级为外部静默 Shell 执行。
-- **`quit_request` 钩子**：`Esc` 键在引擎内部遵循“级联回退”哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道“退出”意味着什么。外部脚本通过 `--bind "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
+- **`quit_request` 钩子**：`Esc` 键在引擎内部遵循“级联回退”哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道“退出”意味着什么。外部脚本通过 `--on "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
 
 
 ### 4.5 默认鼠标与快捷键
@@ -138,7 +138,7 @@ area(size)[border,drag]:Name
 | 悬停 | 切换焦点（StatusBar、`nohover:` 和 `nofocus:` 组件免疫） |
 | 左键单击 | 选中节点 / 切换焦点。`nofocus:` 组件免疫不夺焦。`click:` 前缀触发信号 |
 | 左键双击 (< 300ms) | 展开/折叠 + 触发 `confirm` |
-| 右键拖拽 | 连续触发 `right_click` 信号（需通过 `--bind` 绑定该信号以实现框选标记等业务） |
+| 右键拖拽 | 连续触发 `right_click` 信号（需通过 `--on` 绑定该信号以实现框选标记等业务） |
 | 滚轮 | **直接作用于鼠标当前悬停的组件**（即使它没有键盘焦点），批量移动 `scroll_step` 行 |
 
 | 按键 | 内部命令 | 行为 |
@@ -155,27 +155,42 @@ area(size)[border,drag]:Name
 | `q` | `__EXIT__` | 退出引擎 |
 
 
-### 4.6 按键绑定与内部指令直连机制 (核心)
+### 4.6 事件绑定机制 (核心)
 
-通过 `--bind "Key=Cmd"` 绑定按键。引擎在接收到按键事件时，优先匹配内部指令直连，不匹配则降级为 Shell 执行。
+通过 `--on "Where:What=Do"` 绑定事件。引擎在接收到按键或内部信号时，优先匹配内部指令直连，不匹配则降级为 Shell 执行。
 
-#### 按键描述规则
+#### 解析规则：基于最后一个冒号 (`rfind(':')`)
+为了支持复杂的作用域命名（甚至带冒号的作用域），引擎对 `--on` 左侧的解析采用**最后冒号拆分法**：
+- 等号 `=` 左侧的部分，以**最后一个 `:`** 为界。
+- 最后一个冒号之前的所有内容统称为 **`Where`**（作用域/来源，可为空）。
+- 最后一个冒号之后的内容称为 **`What`**（按键或信号名）。
+
+```bash
+# 1. 无作用域 (全局绑定)
+--on "enter=do"              # Where=空, What=enter
+
+# 2. 普通作用域
+--on "RenameInput:enter=do"  # Where=RenameInput, What=enter
+
+# 3. 带冒号的复杂作用域 (整个 'MainTree:Bookmarks' 被视为一个 Where 字符串)
+--on "MainTree:Bookmarks:select=do" # Where=MainTree:Bookmarks, What=select
+```
+
+#### 防御性忽略契约 (信号池机制)
+- **严格校验 `What`**：如果 `What` 既不是合法的按键描述符，也不是纯字母数字/下划线组成的信号名，该绑定将被**静默忽略**。
+- **运行时作用域匹配**：`Where` 可以是任意字符串。如果运行时当前焦点的组件名或 Keymap 链中找不到这个 `Where`，该绑定自然不会触发。这允许外部为未来可能出现的组件提前声明绑定，而不会引发解析错误。
+
+#### 按键描述规则 (`What` 为按键时)
 - **修饰键**：支持 `ctrl-`, `alt-`, `shift-` 前缀（或 `+` 连接）。不区分大小写。如 `ctrl-h`, `Alt+Enter`。
 - **普通字符**：直接书写。如 `a`, `1`, `/`。注意：`shift-a` 会被引擎规范化为 `A`。
 - **特殊键**：`enter`, `esc`, `tab`, `backspace`, `delete`, `space`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `f1`-`f12`。
 
-#### 作用域绑定与 Keymap 继承链
-支持 `Scope:Key=Cmd` 语法。当焦点处于 `Scope` 组件时，该绑定生效，优先级高于全局绑定。
-```bash
-# 仅当焦点在 RenameInput 时，按 Enter 关闭它
---bind "RenameInput:enter=__CLOSE_OVERLAY__ RenameInput"
-```
-
-引擎支持强大的 **Keymap 继承链机制**（类似 CSS 的 class 优先级或 Vim 的 mode 映射），通过 `keymap:` 前缀声明：
+#### Keymap 继承链
+引擎支持强大的 **Keymap 继承链机制**（类似 CSS 的 class 优先级或 Vim 的 mode 映射），通过组件声明时的 `keymap:` 前缀定义：
 1. **声明继承链**：组件通过 `keymap:default+bookmarks` 的形式声明多层映射表（用 `+` 连接）。引擎在解析时，会从右向左将其压入查找栈。
-2. **链式回退查找**：按键事件发生时，引擎按栈顺序依次在这些 Keymap 中查找绑定。如果都没找到，最后才穿透回退到全局（`None`）默认绑定。这完美保证了 DRY 原则：基础导航键绑在 `default`，特定业务键绑在专属 Keymap。
+2. **链式回退查找**：按键事件发生时，引擎按栈顺序依次在这些 Keymap 中查找绑定。如果都没找到，最后才穿透回退到全局（`None`）默认绑定。这保证了 DRY 原则：基础导航键绑在 `default`，特定业务键绑在专属 Keymap。
 3. **严格防穿透 (模态隔离)**：当 `Input` 组件激活或焦点处于浮动层（Z-index > 0）时，引擎切换为严格查找模式。此时按键事件**只允许在当前组件声明的 Keymap 链中查找，绝对阻断向全局 (`None`) 的回退穿透**。这天然消灭了“在搜索框里按 `h` 却触发了底层文件树 `cd-up`”的灾难性 Bug。无需为每个按键写 `__NOOP__`，未声明的按键在模态下自动失效。
-4. **NOOP 防火墙**：在任意 Keymap 层级，都可通过 `--bind "Bookmarks:h=__NOOP__"` 建立精准拦截，吞噬按键事件，防止特定上下文引起业务 Bug。
+4. **NOOP 防火墙**：在任意 Keymap 层级，都可通过 `--on "Bookmarks:h=__NOOP__"` 建立精准拦截，吞噬按键事件，防止特定上下文引起业务 Bug。
 
 #### 内部指令全集 (零延迟同步执行)
 绑定以下指令时，引擎在 Rust 内存中直接完成状态变更，不产生任何进程开销。
@@ -209,7 +224,7 @@ area(size)[border,drag]:Name
 | `{ids}` / `{paths}` | **等同于 `{id}` / `{path}`**。引擎不再维护多选状态，多选标记由外部脚本（如 `MARK_POOL`）管理。 |
 | `{input}` | Input 提交时用户输入的原始字符串。 |
 | `{window}` | 当前焦点窗口名称。 |
-| `{width}` / `{height}` | `--view` 中：View 内部尺寸。`--bind` 中：终端总尺寸。 |
+| `{width}` / `{height}` | `--view` 中：View 内部尺寸。`--on` 中：终端总尺寸。 |
 | `{event}` | 触发绑定的信号名称。 |
 
 
@@ -303,7 +318,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `--view` | 可重复 | 无 | View 组件声明 |
 | `--statusbar` | 可重复 | 无 | StatusBar 组件声明 |
 | `--input` | 可重复 | 无 | Input 组件声明 |
-| `--bind` | 可重复 | 内置默认 | 按键/信号绑定 |
+| `--on` | 可重复 | 内置默认 | 绑定按键/信号到行为，格式 `Where:What=Do` |
 | `--border-chars` | 可重复 | 无 | 自定义边框字符（6字符：┌┐└┘│─） |
 | `--status-col` | String | `""` | 数据状态颜色规则 |
 | `--ui-colors` | String | `""` | UI 框架颜色主题 |
@@ -348,7 +363,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 引擎与外部脚本的混合执行模型极其强大，但若不遵守异步边界契约，极易引发主线程死锁或状态机混乱。以下是必须严格遵守的固定用法：
 
 ### 10.1 交互式脚本严禁回调 IPC (绝对红线)
-当 `--bind` 绑定的脚本**不带 `@` 前缀**时，引擎会挂起 TUI，**阻塞主线程**等待脚本退出。
+当 `--on` 绑定的脚本**不带 `@` 前缀**时，引擎会挂起 TUI，**阻塞主线程**等待脚本退出。
 * **死锁场景**：如果脚本内部调用了 `stree update` (如推送状态栏消息或刷新面板)，引擎主线程正在等待脚本退出，根本无法处理 IPC 请求，导致双方互相等待，终端彻底卡死。
 * **正确用法**：交互式脚本（如 `vim` 编辑文件）执行完毕后，**只能修改底层数据文件**（如 TSV、日志）。脚本 `exit 0` 后，引擎会自动恢复 TUI，并因检测到底层数据变化或自动触发 `refresh_engine_state` 来拉取最新数据。
 * **禁止指令**：在无 `@` 脚本中严禁出现 `stree update`、`stree @select`、`ipc_ok` 等任何 IPC 调用。
@@ -362,4 +377,3 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 ### 10.3 状态分层管理 (内部 vs 外部)
 * **引擎内部状态**：焦点位置、选中项 ID、滚动偏移、图层显隐。这些状态必须通过引擎的系统指令（如 `@select`、`@layout-show`）或内部指令（`__DOWN__`）来修改，绝不能由外部脚本直接重写引擎内存。
 * **业务外部状态**：文件标记池、剪贴板、书签列表、笔记拓扑关系。这些状态必须由外部脚本通过文件系统（如 `~/.config/stree-fm/mark_pool`）管理。在 `SourceCmd` 生成 TSV 流时，读取这些外部状态文件并附加为 `Tags`（如 `__marked__`），从而实现 UI 渲染与业务逻辑的解耦。引擎对此过程完全无感。
-
