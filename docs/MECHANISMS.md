@@ -103,6 +103,12 @@ prefixes: nofocus,keymap,instant,search
 the placeholder:
 {id},{path},{display},{tags},{ids},{paths},{window},{input},{stree_var_X}
 
+```
+--input "instant:DeleteInput[Status]:Delete {stree_var_EFFECTIVE_COUNT} file(s)? (y/n):@${BIN_PATH}/brain-delete-confirm {input} {path}" \
+--input "instant:PromoteInput[Status]:Promote {stree_var_EFFECTIVE_COUNT} file(s)? (y/n):@${BIN_PATH}/brain-promote-confirm {input} {path}" \
+--input "instant:QuitConfirm[Status]:Quit? (y/n):@${BIN_PATH}/brain-quit {input}" \
+```
+
 ### --statusbar
 
 statusbar exists mainly for internal state of engine and external variable of injection
@@ -113,6 +119,13 @@ statusbar exists mainly for internal state of engine and external variable of in
  it is the only one which does totally not focused, no prefixes.
 
  and it always as the target of injection by --input view
+
+```
+ --statusbar "Status:[{stree_idx}/{stree_visible}] ({stree_var_MARKED_COUNT} marked) Search:'{stree_search}' | {stree_display}" \
+ ```
+
+ it use {variable}, the FormatTemplate
+
 
 ## injection [Target(named at --layout)]
 
@@ -131,13 +144,26 @@ which trigger the injection, let input inject the statusbar
 
 this seems works for each view, but goot at the input inject statusbar
 
+```
+--view "nohover:nofocus:keymap:float:HelpMenu:cat ${BIN_PATH}/HELP.md" \
+--view "nohover:CompiledView:${BIN_PATH}/brain-compile-selected {path}" \
+--input "search:SearchInput[Status]:/" \
+--input "TagSearchInput[Status]:Tag #:@${BIN_PATH}/brain-grep-tags {input}" \
+```
+
+the view component: [window features] [kemap inherit] [window name] [data source of command/script]
+the input component: [New window name for hijeck [Status](defined in --layout)] [prefix for prompt] [data source of command/script through IPC unblock way to pass] (why need @ for background IPC? because input need to interact with you, so it has put script behind and stree ahead.
+
+the both component's define grammar didn't as same as enough for handle, may cause confuse, especially ':' to partition different part
+
+
 ## --on
 
-it was --bind, and i changed its name
+it was --bind, and I changed its name
 
 --on "where:what=do"
 
-the 'where' is the scope, and it is the only one, for example, --on "AAA:BBB:CCC:What=Do", there are no AAA,BBB,and CCC independent scopes, it will find the last colon, and make all in front of it as the whole, so that means, it going to find a scope which named 'AAA:BBB:CCC', and that is weird, but that makes sure 'one declaration, one motion'
+the 'where' is the scope, and it is the only one, for example, --on "AAA:BBB:CCC:What=Do", there are no AAA,BBB,and CCC independent scopes, it will find the last colon, and regard all content in front of the last colon as the whole as a scope's name, so that means, it going to find a scope which named 'AAA:BBB:CCC', and that is weird, but that makes sure 'one declaration, one motion'
 
 the 'what' is what makes execution, like kays,and signals
 
@@ -153,6 +179,7 @@ These are physical keyboard inputs. The engine uses a zero-allocator parser to n
 Function Keys: f1 through f12.
 
 Note: If the What contains spaces or doesn't match these patterns, the engine ignores the binding entirely.
+(it seems no remind!)
 
 2. Signals (Engine Lifecycle & Interaction Events)
 These are internal events emitted by the Rust engine. They allow external scripts to react to UI state changes without polling.
@@ -175,8 +202,9 @@ When fired: On a single mouse right-click on a node.
 focus
 When fired: When a component gains keyboard focus. (Requires the Tree to have the focus: prefix).
 
-blur
+burl(focus loss)
 When fired: When a component loses keyboard focus (user Tabbed away or clicked elsewhere). Useful for saving transient state.
+
 load
 When fired: Right after the engine starts, and right after an IPC stree update successfully refreshes a Tree's data.
 
@@ -209,6 +237,12 @@ we just say 'What' could be key or signal, now if 'Do' start with '__' like '__U
 | `__CLOSE_OVERLAY__` | Name | 关闭指定的 Input 覆盖层。 |
 | `__CLOSE_TOP_OVERLAY__` | 无 | 关闭栈顶的 Input 覆盖层。 |
 | `__NOOP__` | 无 | 吞噬按键，什么都不做。作为精准防火墙，用于屏蔽特定组件中会引起冲突的全局穿透按键。 |
+
+usage:
+
+--on "q=__EXIT__"
+--on "z=__TOGGLE_LAYOUT__ HelpMenu"
+--on "quit_request=__ACTIVATE_INPUT__ QuitConfirm" (so that the statusbar can be typing as input)
 
 and you also can execute external command/script in 'Do', like:
 --on "e=vim {path}"
