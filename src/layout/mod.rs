@@ -213,7 +213,9 @@ fn compute_rects(
             for child in children.iter() {
                 let border_extra = match child {
                     LayoutNode::Window { border: BorderStyle::Box, .. } => 2,
-                    LayoutNode::Window { border: BorderStyle::Line, .. } => 1,
+                    LayoutNode::Window { border: BorderStyle::Line, .. } => {
+                        if *direction == Direction::Vertical { 1 } else { 0 }
+                    }
                     _ => 0,
                 };
                 total_border_overhead = total_border_overhead.saturating_add(border_extra);
@@ -259,7 +261,9 @@ fn compute_rects(
             for (i, child) in children.iter().enumerate() {
                 let border_extra = match child {
                     LayoutNode::Window { border: BorderStyle::Box, .. } => 2,
-                    LayoutNode::Window { border: BorderStyle::Line, .. } => 1,
+                    LayoutNode::Window { border: BorderStyle::Line, .. } => {
+                        if *direction == Direction::Vertical { 1 } else { 0 }
+                    }
                     _ => 0,
                 };
                 physical_sizes.push(content_sizes[i].saturating_add(border_extra));

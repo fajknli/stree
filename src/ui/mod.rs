@@ -58,6 +58,11 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
 
     let force_full = ctx.engine.prev_rects.is_empty();
     if force_full {
+        // ED2 按"当前 SGR 背景"填充整屏 (BCE)。上一帧 diff 的最后一格可能停在
+        // selected_bg / error_bg 上，直接 Clear 会把整屏染成那个颜色，
+        // 而下方 diff 会跳过"空格+默认色"的格子，染色永远无法自愈。
+        // 必须先把 SGR 全复位，再清屏。
+        out.queue(crossterm::style::SetAttribute(crossterm::style::Attribute::Reset))?;
         out.queue(crossterm::terminal::Clear(crossterm::terminal::ClearType::All))?;
         for comp in ctx.engine.components.values_mut() {
             if let Component::View(v) = comp {
@@ -83,6 +88,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
     // 【修改】pending_graphics 的 content 字段改为 Vec<u8>
     let mut pending_graphics: Vec<(u16, u16, u16, u16, String, Vec<u8>)> = Vec::new();
     let mut pending_clears: Vec<(u16, u16, u16, u16)> = Vec::new();
+
 
     let mut visible_rects: Vec<&(WindowRect, String, BorderStyle, usize)> = all_rects.iter().filter(|r| ctx.engine.components.contains_key(&r.1)).collect();
     visible_rects.sort_by_key(|e| e.3);
