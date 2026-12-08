@@ -884,27 +884,6 @@ impl Engine {
         }
     }
 
-    pub fn prepare_key_binding_args(&self, scope: Option<&str>, key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
-        let (cmd_template_args, is_silent) = self.key_bindings.get_scoped(scope, key)?;
-
-        let tree_name = self.get_active_tree_name()?;
-        let tree_state = if let Some(Component::Tree(t)) = self.components.get(&tree_name) { t } else { return None; };
-        let selected_entity = tree_state.get_selected_entity();
-
-        // 【重构】调用提取的方法
-        let (ids_str, paths_str) = self.get_target_strings(&tree_name);
-
-        let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
-        let ctx = Self::build_exec_context(
-            selected_entity, &ids_str, &paths_str, &window_name,
-            &term_width.to_string(), &term_height.to_string(), "", None
-        );
-
-        let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
-        if full_cmd_args.is_empty() || (full_cmd_args.len() == 1 && full_cmd_args[0].trim().is_empty()) {
-            None
-        } else { Some((full_cmd_args, *is_silent)) }
-    }
 
      pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16) -> bool {
         if signal == "select" {
@@ -1002,19 +981,20 @@ impl Engine {
             _ => None,
         }).unwrap_or("default");
 
-        if keymap_str == "default" {
-            // 向后兼容：如果默认，先查组件名作用域，再查全局 None
-            keymaps.push(Some(comp_name.to_string()));
-            keymaps.push(None);
-        } else {
-            // 新的 keymap 逻辑：按 + 号拆分，从右向左压栈
-            let parts: Vec<&str> = keymap_str.split('+').collect();
-            for part in parts.iter().rev() {
-                if part.eq_ignore_ascii_case("default") || part.is_empty() {
-                    keymaps.push(None); // None 代表全局默认包
-                } else {
-                    keymaps.push(Some(part.to_string()));
-                }
+        // 【P1-2】统一优先级：组件名作用域 > 命名 keymap（从右向左）> 全局默认
+        // - 未设置 / "default"  → [组件名, 全局]
+        // - "default+foo"       → [组件名, foo, 全局]
+        // - "foo"               → [组件名, foo]
+        // - "foo+bar"           → [组件名, bar, foo]（右边的优先）
+        keymaps.push(Some(comp_name.to_string()));
+
+        let parts: Vec<&str> = keymap_str.split('+').collect();
+        for part in parts.iter().rev() {
+            if part.is_empty() { continue; }
+            if part.eq_ignore_ascii_case("default") {
+                keymaps.push(None); // None 代表全局默认包
+            } else {
+                keymaps.push(Some(part.to_string()));
             }
         }
         keymaps

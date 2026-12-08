@@ -33,24 +33,63 @@ ID \t Display \t Path \t Tags
 
 ## 2. 组件声明与前缀机制
 
+### 2.0 声明语法总览（先读这个）
+
+每个 flag 都是一条独立的小文法。**引擎对每个 flag 使用不同的冒号切分策略**，这是各组件声明"看起来像但规则不同"的根源：
+
+| Flag | 声明文法 | 冒号切分规则 |
+| :--- | :--- | :--- |
+| `--tree` | `[前缀]* Name:SourceCmd` | 前缀从左往右循环剥离；**名字 = 剩余串中第一个冒号之前**；命令段冒号安全 |
+| `--view` | `[前缀]* Name:CmdTemplate` | 同 `--tree` |
+| `--input` | `[instant:][search:] Name[Target]:Prompt:[@]Template` | 固定切两刀（前三段）；**Prompt 不能含 `:`**；模板段冒号安全 |
+| `--statusbar` | `Name:FormatTemplate` | 同 `--tree` |
+| `--on` | `Where:What=Do` | 等号左侧按**最后一个**冒号切（所以 Where 里可以含冒号） |
+| `--layout` | `[@(x,y)][|] area(size)[border,drag]:Name` | 名字取冒号前 |
+| `--border-chars` | `Name:6个边框字符` | 按第一个冒号切，名字段 / 字符段 |
+
+**通用约束**（违反不报错，直接解析错乱）：
+1. **组件名 / 窗口名 / Keymap 名不能含 `:`** —— 它们永远处于"第一个冒号之前"的位置。推荐 `a-zA-Z0-9_-`。
+2. **`keymap:` 与 `search-scope:` 的值也不能含 `:`** —— 引擎吞掉"从前缀标记到下一个冒号"之间的一段作为值。
+3. **末段冒号安全** —— 命令、模板、格式串处于切分的最后一段，里面的冒号不会再被切。
+4. **`--tree` / `--view` 前缀顺序无关**（循环剥离）；`--input` 的 `instant:` 必须写在 `search:` **之前**（引擎按固定顺序剥离，写反会把前缀吞进组件名）。
+
+**一个 `--view` 声明的完整解剖**：
+
+```bash
+--view "nohover:nofocus:keymap:float:HelpMenu:cat ${BIN_PATH}/HELP.md"
+```
+
+```text
+nohover:        → 前缀：免疫鼠标悬停夺焦
+nofocus:        → 前缀：完全不可聚焦
+keymap:float    → 前缀：Keymap 链名为 float（吞到下一个冒号）
+HelpMenu        → 组件名：挂载到 --layout 中名为 HelpMenu 的窗口
+cat .../HELP.md → 数据源命令（这一段的冒号不会被切，安全）
+```
+
+**设计说明**：为什么不把各组件文法统一？各组件字段数不同（Input 多了 Prompt 和劫持目标），且语法随版本演进而非一次性设计。引擎解析是**确定性**的（位置约定 + 固定刀数 + 特例规则），代价是**人类要背规则**。这属于声明语法的"分隔符过载"债，现阶段通过本文档 + 命名约束管理，**不改语法**（改了即 breaking change）。对应地：给不认识的输入写绑定、给未来组件预声明绑定都是安全的（`--on` 的运行时作用域匹配天然容忍）。
+
 ### 2.1 Tree 组件 (`--tree`)
 ```bash
---tree "[click:][focus:][nohover:][nofocus:][search-scope:scope]Name:SourceCmd"
+--tree "[click:][focus:][nohover:][nofocus:][nomark:][keymap:chain][search-scope:scope]Name:SourceCmd"
 ```
+所有前缀可任意顺序组合、可全部省略。
 - **`click:`**：单击节点即触发 `click` 信号（默认需双击或 Enter 触发 `confirm`）。
 - **`focus:`**：焦点切换到该 Tree 时触发 `focus` 信号。
 - **`nohover:`**：免疫鼠标悬停夺焦。鼠标移入该组件不会改变键盘焦点，但滚轮仍可滚动该组件。
 - **`nofocus:`**：完全不可聚焦。键盘 `Tab`、方向键切换、鼠标悬停与左键点击均无法使其获得焦点，但滚轮依然生效。适用于纯展示型侧边栏。
-- **`search-scope:scope`**：声明该组件的搜索策略。`scope` 可选值为 `all`（默认，搜 ID/Display/Path）、`display`、`id`、`path` 或以逗号组合（如 `id,display`）。实现组件级的搜索数据隔离。
+- **`nomark:`**：禁用引擎内置的 `__marked__` 标签渲染（标记池完全交由外部脚本时使用）。
+- **`keymap:chain`**：声明 Keymap 继承链（如 `keymap:default+bookmarks`），见 §4.6。
+- **`search-scope:scope`**：声明该组件的搜索策略。`scope` 可选值为 `all`（默认，搜 ID/Display/Path）、`display`、`id`、`path` 或逗号组合（如 `id,display`）。实现组件级的搜索数据隔离。
 - **`SourceCmd`**：启动及 SIGUSR1 重载时执行的命令，stdout 必须为合法 TSV 流。
-
 
 ### 2.2 View 组件 (`--view`)
 ```bash
---view "[nohover:][nofocus:]Name:RenderCmdTemplate"
+--view "[nohover:][nofocus:][keymap:chain]Name:RenderCmdTemplate"
 ```
-- **`nohover:`**：同 Tree，免疫鼠标悬停夺焦，实现“左手键盘控制左侧，右手滚轮预览右侧”的高级交互。
+- **`nohover:`**：同 Tree，免疫鼠标悬停夺焦，实现"左手键盘控制左侧，右手滚轮预览右侧"的高级交互。
 - **`nofocus:`**：同 Tree，完全不可聚焦。适用于纯粹的只读预览面板。
+- **`keymap:chain`**：同 Tree。View 的前缀解析器与 Tree 共用，写 `search-scope:` 不会报错但会被忽略。
 - **异步执行与防抖**：Tree 选中项改变时，引擎在后台线程异步执行命令。快速滚动时，若选中 ID 与缓存一致且缓冲区非空，直接跳过 I/O。
 - **竞态保护**：异步结果返回时，校验 `cached_entity_id == target_id`，过期结果丢弃。
 - **加载挂起**：若 View 正在加载，新的选中变化挂起到 `pending_view_reload`，待加载完成后重触。
@@ -60,16 +99,18 @@ ID \t Display \t Path \t Tags
 ```bash
 --statusbar "Name:FormatTemplate"
 ```
-引擎渲染前将内部 30 余种状态收集为 HashMap，支持 `{stree_id}`, `{stree_visible}` 等占位符自动替换。当 Input 激活时，StatusBar 物理区域被劫持；全局错误以红底白字覆盖。
+引擎渲染前将内部 40 余种状态收集为 HashMap，支持 `{stree_idx}`、`{stree_visible}`、`{stree_scroll_v}` 等占位符自动替换（**全量占位符表见 §5.1**）。当 Input 激活时，StatusBar 物理区域被劫持；全局错误以红底白字覆盖。
 
 ### 2.4 Input 组件 (`--input`)
 ```bash
---input "[instant:][search:]Name[Target]:Prefix:[@]OnSubmitTemplate"
+--input "[instant:][search:]Name[Target]:Prompt:[@]OnSubmitTemplate"
 ```
+- **前缀只有两个**：`instant:` 与 `search:`，且 **`instant:` 必须写在 `search:` 之前**（引擎按固定顺序剥离，写反会把前缀吞进组件名）。Input 目前**不支持** `nohover:`/`nofocus:`/`keymap:` —— 写了会被当成组件名的一部分导致解析错乱（引擎内部 `InputState` 虽有 keymap 字段，恒为 `default`，声明语法尚未接线）。
 - **`instant:`**：瞬时模式。按下任意字符键立即提交该字符并退出。专为零延迟单键确认（如 `y/n`）设计。提交后引擎瞬间关闭输入框并恢复原 UI，随后在后台异步执行脚本。为了极致的视觉体验，单键取消（如按 `n`）时脚本应静默退出，不要通过 IPC 推送冗余的状态栏提示，以免产生视觉跳变。
-- **`search:`**：实时搜索模式。输入时引擎原生拦截并触发对 `Target` Tree 的纯客户端模糊搜索，不执行 `OnSubmitTemplate`。
-- **`Name[Target]`**：声明组件名及劫持目标。如 `SearchInput[LeftTree]`。
-- **`@` 静默前缀**：模板以 `@` 开头时，提交时静默执行（不挂起 TUI）。
+- **`search:`**：实时搜索模式。输入时引擎原生拦截并触发对 `Target` Tree 的纯客户端模糊搜索，不执行 `OnSubmitTemplate`。此模式下模板段可省略。
+- **`Name[Target]`**：声明组件名及劫持目标，**名字与 `[Target]` 之间无冒号**。如 `SearchInput[LeftTree]`（搜索）或 `SearchInput[Status]`（劫持状态栏）。
+- **`Prompt`**：输入框提示语，**不能含 `:`**（它是 Prompt 与模板的分隔符）。激活时动态替换占位符：`{stree_targets}`（有选中项=1，否则 0）、`{stree_marked}`（恒为 0，引擎无知于标记）、`{stree_idx}`、`{stree_total}`、`{stree_visible}`、`{stree_var_KEY}`。
+- **`@` 静默前缀**：模板以 `@` 开头时，提交时静默执行（不挂起 TUI）。输入框交互需要引擎保持前台响应，所以提交脚本几乎总是应该带 `@`。
 - **退格退出**：输入框内容已空时，再次按下 `Backspace` 等同于按 `Esc` 退出。
 
 ---
@@ -112,25 +153,21 @@ area(size)[border,drag]:Name
 
 ### 4.2 搜索防幽灵契约与作用域控制
 - **严格契约**：引擎默认绝对不搜索元数据层（`Tags`），仅搜索内容层（`ID`, `Display`, `Path`）。
-- **组件级隔离**：通过 `search-scope:` 前缀，可为不同组件赋予不同的搜索策略。例如文件管理器的书签组件可声明 `search-scope:display:`，确保搜索时只匹配书签名，不会因长串的绝对路径导致误匹配。
+- **组件级隔离**：通过 `search-scope:` 前缀，可为不同组件赋予不同的搜索策略。例如文件管理器的书签组件可声明 `search-scope:display`，确保搜索时只匹配书签名，不会因长串的绝对路径导致误匹配。
 - **安全剥离**：当作用域包含 `path` 时，使用 `Path::with_extension("")` 移除文件扩展名后匹配，完美处理多级目录和带点文件名。
 - 匹配子串以 TrueColor 红色高亮，使用 `\x1b[39m` 恢复前景色，不破坏选中行背景色。
-
 
 ### 4.3 焦点系统与异步挂起
 - **`set_focus` 统一入口**：自动维护 `focus_history` 栈，绝不允许聚焦到 StatusBar 或 `nofocus:` 组件。
 - **异步防挂起**：焦点切换时严禁同步触发跨组件刷新（防借用冲突），状态变更推入 `pending_selection_changed` 或 `pending_blur`，由主循环渲染前统一 `flush`。
 - **方向切换**：基于物理矩形计算欧几里得距离排序，选择最近候选。
-- **防被动碰撞 (布局变更隔离)**：当终端发生 Resize 或用户拖拽边框导致 Flexbox 物理边界移动时，如果鼠标光标恰好悬停在某处，UI 窗口会“撞”到光标下方。引擎严格隔离了这种物理位移：布局自身的位移绝不允许改变焦点，只有用户的主动鼠标输入才能改变。通过状态周期标志位，在尺寸变更帧强制丢弃鼠标悬停事件，彻底杜绝焦点乱跳。
-
-
+- **防被动碰撞 (布局变更隔离)**：当终端发生 Resize 或用户拖拽边框导致 Flexbox 物理边界移动时，如果鼠标光标恰好悬停在某处，UI 窗口会"撞"到光标下方。引擎严格隔离了这种物理位移：布局自身的位移绝不允许改变焦点，只有用户的主动鼠标输入才能改变。通过状态周期标志位，在尺寸变更帧强制丢弃鼠标悬停事件，彻底杜绝焦点乱跳。
 
 ### 4.4 信号模型与内部指令直连
-- **信号**：`select` (防抖200ms)、`click`、`focus`、`blur`、`confirm`、`load`。
+- **信号池（共 8 个）**：`select` (防抖200ms)、`click`、`confirm`、`right_click`、`focus`、`blur`、`load`、`quit_request`。
 - **内部指令直连**：若信号绑定的命令解析为内部 UI 指令（如 `__SHOW_LAYER__`），引擎在内存中同步执行，零进程开销。
-- **外部降级**：非内部指令则降级为外部静默 Shell 执行。
-- **`quit_request` 钩子**：`Esc` 键在引擎内部遵循“级联回退”哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道“退出”意味着什么。外部脚本通过 `--on "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
-
+- **外部降级**：非内部指令则降级为外部 Shell 执行（按 `@` 前缀决定静默或阻塞，见 §5.2）。
+- **`quit_request` 钩子**：`Esc` 键在引擎内部遵循"级联回退"哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道"退出"意味着什么。外部脚本通过 `--on "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
 
 ### 4.5 默认鼠标与快捷键
 | 操作 | 行为 |
@@ -144,6 +181,7 @@ area(size)[border,drag]:Name
 | 按键 | 内部命令 | 行为 |
 | :--- | :--- | :--- |
 | `j`/`Down`, `k`/`Up` | `__DOWN__`, `__UP__` | 垂直移动 |
+| `Ctrl-D`, `Ctrl-U` | `__SCROLL_HALF_DOWN__`, `__SCROLL_HALF_UP__` | 半屏滚动（vim 风格，步长 = 可见行数的一半，至少 1 行） |
 | `h`/`Left`, `l`/`Right` | `__EXPAND__` | 展开/折叠切换 |
 | `Enter` | `__ENTER__` | 展开/折叠 + 触发 `confirm` |
 | `g`, `G` | `__TOP__`, `__BOTTOM__` | 跳转顶/底 |
@@ -153,7 +191,6 @@ area(size)[border,drag]:Name
 | `H`, `L` | `__SCROLL_*__` | 水平左/右滚 5 字符 |
 | `Esc` | `__ESC__` | 取消输入 / 退出搜索 / 取消拖拽 |
 | `q` | `__EXIT__` | 退出引擎 |
-
 
 ### 4.6 事件绑定机制 (核心)
 
@@ -188,9 +225,10 @@ area(size)[border,drag]:Name
 #### Keymap 继承链
 引擎支持强大的 **Keymap 继承链机制**（类似 CSS 的 class 优先级或 Vim 的 mode 映射），通过组件声明时的 `keymap:` 前缀定义：
 1. **声明继承链**：组件通过 `keymap:default+bookmarks` 的形式声明多层映射表（用 `+` 连接）。引擎在解析时，会从右向左将其压入查找栈。
-2. **链式回退查找**：按键事件发生时，引擎按栈顺序依次在这些 Keymap 中查找绑定。如果都没找到，最后才穿透回退到全局（`None`）默认绑定。这保证了 DRY 原则：基础导航键绑在 `default`，特定业务键绑在专属 Keymap。
-3. **严格防穿透 (模态隔离)**：当 `Input` 组件激活或焦点处于浮动层（Z-index > 0）时，引擎切换为严格查找模式。此时按键事件**只允许在当前组件声明的 Keymap 链中查找，绝对阻断向全局 (`None`) 的回退穿透**。这天然消灭了“在搜索框里按 `h` 却触发了底层文件树 `cd-up`”的灾难性 Bug。无需为每个按键写 `__NOOP__`，未声明的按键在模态下自动失效。
-4. **NOOP 防火墙**：在任意 Keymap 层级，都可通过 `--on "Bookmarks:h=__NOOP__"` 建立精准拦截，吞噬按键事件，防止特定上下文引起业务 Bug。
+2. **组件名作用域永远最优先**：以组件名为 Where 的绑定（如 `--on "MainTree:e=..."`）存放在以组件名命名的映射表中，该表**永远位于查找链头部**——无论组件声明了哪种 keymap，组件自身的显式绑定都最优先，不会被 keymap 切换清空。keymap 换的是"全局覆盖层"，不动组件的显式声明。
+3. **链式回退查找**：按键事件发生时，引擎按栈顺序依次在这些 Keymap 中查找绑定。如果都没找到，最后才穿透回退到全局（`None`）默认绑定。这保证了 DRY 原则：基础导航键绑在 `default`，特定业务键绑在专属 Keymap。
+4. **严格防穿透 (模态隔离)**：当 `Input` 组件激活或焦点处于浮动层（Z-index > 0）时，引擎切换为严格查找模式。此时按键事件**只允许在当前组件声明的 Keymap 链中查找，绝对阻断向全局 (`None`) 的回退穿透**。这天然消灭了"在搜索框里按 `h` 却触发了底层文件树 `cd-up`"的灾难性 Bug。无需为每个按键写 `__NOOP__`，未声明的按键在模态下自动失效。
+5. **NOOP 防火墙**：在任意 Keymap 层级，都可通过 `--on "Bookmarks:h=__NOOP__"` 建立精准拦截，吞噬按键事件，防止特定上下文引起业务 Bug。
 
 #### 内部指令全集 (零延迟同步执行)
 绑定以下指令时，引擎在 Rust 内存中直接完成状态变更，不产生任何进程开销。
@@ -202,6 +240,7 @@ area(size)[border,drag]:Name
 | `__TAB__` | 无 | 在当前可见图层的主要组件间循环切换焦点。 |
 | `__CYCLE_LAYER__` | 无 | Z 轴跨图层循环切换焦点。 |
 | `__UP__` / `__DOWN__` | 无 | 向上/向下移动选中项（Tree）或滚动。 |
+| `__SCROLL_HALF_UP__` / `__SCROLL_HALF_DOWN__` | 无 | 半屏滚动。Tree：vim 式语义——选中项跳半屏 + 视口跟随；View：视口直接滚半屏。步长 = 可见行数的一半（至少 1 行）。 |
 | `__TOP__` / `__BOTTOM__` | 无 | 跳转到顶/底部。 |
 | `__EXPAND__` | 无 | 切换当前节点的展开/折叠状态。 |
 | `__ENTER__` | 无 | 切换展开 + 触发 `confirm` 信号。 |
@@ -221,20 +260,40 @@ area(size)[border,drag]:Name
 | 占位符 | 展开规则 |
 | :--- | :--- |
 | `{id}` / `{path}` / `{display}` / `{tags}` | 当前光标高亮选中节点的对应字段。无选中则空。 |
-| `{ids}` / `{paths}` | **等同于 `{id}` / `{path}`**。引擎不再维护多选状态，多选标记由外部脚本（如 `MARK_POOL`）管理。 |
+| `{ids}` / `{paths}` | **等同于 `{id}` / `{path}`**（含空格时自动引号包裹）。引擎不再维护多选状态，标记池完全由外部脚本管理，因此**不存在"回退到标记项"的行为——它永远跟随当前高亮项**。 |
 | `{input}` | Input 提交时用户输入的原始字符串。 |
 | `{window}` | 当前焦点窗口名称。 |
 | `{width}` / `{height}` | `--view` 中：View 内部尺寸。`--on` 中：终端总尺寸。 |
 | `{event}` | 触发绑定的信号名称。 |
 
+**StatusBar 全量占位符表**（来自引擎指标池，格式 `{stree_<key>}`）：
 
-HEY!: paths only fallback the marked items, so , don't worry about your highlight(seleced) item position.
-
+| 分类 | 占位符 | 含义 |
+| :--- | :--- | :--- |
+| 树状态（聚焦 Tree） | `{stree_visible}` / `{stree_total}` / `{stree_expanded}` / `{stree_roots}` / `{stree_relations}` | 可见节点数 / 总节点数 / 已展开数 / 根节点数 / 关系边数 |
+| | `{stree_idx}` / `{stree_depth}` | 选中行号（1-based）/ 选中节点深度 |
+| | `{stree_search}` | 当前搜索词 |
+| | `{stree_id}` / `{stree_display}` / `{stree_path}` / `{stree_tags}` | 选中节点的四字段 |
+| | `{stree_trees}` / `{stree_markable}` | Tree 组件数 / 是否可标记 (Y/N) |
+| | `{stree_scroll_v}` / `{stree_scroll_h}` | Tree 纵/横滚动偏移 |
+| View 状态（聚焦 View） | `{stree_view_v}` / `{stree_view_h}` / `{stree_view_max_v}` | View 纵/横偏移 / 纵向最大偏移 |
+| | `{stree_view_w}` / `{stree_view_h_px}` / `{stree_buffer_kb}` | 内容区宽/高 / 缓冲区大小 (KB) |
+| | `{stree_view_cmd}` / `{stree_cached_id}` | 预览命令模板 / 防抖缓存的选中 ID |
+| | `{stree_loading}` / `{stree_views}` | 加载中 View 数 / View 组件数 |
+| 布局与渲染 | `{stree_layers}` / `{stree_windows}` / `{stree_containers}` | 可见图层数 / 窗口数 / 容器数 |
+| | `{stree_overrides}` / `{stree_dirty}` | 尺寸覆盖数 / 脏组件数 |
+| | `{stree_edges}` / `{stree_intersections}` | 拖拽缓存的边数 / 交点数 |
+| | `{stree_cols}` / `{stree_rows}` / `{stree_prev_cols}` / `{stree_prev_rows}` | 当前与上一帧终端尺寸 |
+| | `{stree_ast}` | 第一可见图层的 AST 摘要（超 60 字符截断） |
+| 交互与焦点 | `{stree_focus}` / `{stree_history}` | 当前焦点组件名 / 焦点历史深度 |
+| | `{stree_drag}` / `{stree_input}` | 拖拽中显示 `RESIZE` / 输入激活显示 `INPUT` |
+| | `{stree_pending}` / `{stree_mouse}` | 待处理 View 重载数 / 鼠标 ON/OFF |
+| 系统与通信 | `{stree_ipc_sock}` / `{stree_pid}` / `{stree_init}` | Socket 路径 / 引擎 PID / 初始化标志 |
+| 外部变量 | `{stree_var_KEY}` | 由 `@set-var KEY VALUE` 注入的自定义变量 |
 
 ### 5.2 双轨制执行模式
 - **默认模式**：挂起 TUI → 释放 TTY → 子进程继承终端 → 恢复 TUI → 触发 `refresh_engine_state`（清空 View 缓存并重载）。
 - **静默模式 (`@`)**：保留 TUI。引擎将命令派发至后台线程（`std::thread::spawn`）异步执行，stdin/stdout/stderr 重定向至 `/dev/null`。此举彻底切断了主线程与外部脚本的生命周期绑定，防止脚本内部回调 `stree update` 时导致 IPC 管道死锁。成功退出后通过通道通知主线程触发全局刷新；失败不报错，交由脚本 IPC 推送。
-
 
 ---
 
@@ -245,7 +304,7 @@ Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序）：
 
 通信安全防御：为防恶意或卡死的客户端阻塞主渲染循环，引擎为 IPC 连接强制设置读写超时（2秒），并复用 512KB 硬限制防止 OOM。
 
-双向异步闭环：引擎通过“信号”向外广播状态（如 quit_request），外部脚本通过“IPC”向内操控 UI（如 @exit, @layout-show）。两者在代码层面完全解耦，形成“终端无头浏览器”的双向通信通道。
+双向异步闭环：引擎通过"信号"向外广播状态（如 quit_request），外部脚本通过"IPC"向内操控 UI（如 @exit, @layout-show）。两者在代码层面完全解耦，形成"终端无头浏览器"的双向通信通道。
 
 ### 6.1 组件数据更新
 ```bash
@@ -264,14 +323,9 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 - **渲染机制**：渲染时引擎将绕过双缓冲字符 Diff，直接通过 PTY 将字节流 `write_all` 给终端。并在绘制前强制用空格擦除物理背景，防止旧图残影。
 - **进程组强杀**：若 View 绑定的外部预览脚本执行过慢（如视频缩略图生成），引擎在收到新的选中项变更时，会通过 `libc::kill(-pgid, SIGKILL)` 强杀上一个还在运行的预览进程树，防止孤儿进程堆积导致系统卡顿。
 
-```markdown
-#### 图形数据体积防御 (防 PTY 阻塞)
-终端 PTY 管道缓冲区极小（通常 16KB~64KB）。若一次性写入过大的图形数据（如全屏 4MB Sixel），将瞬间撑爆管道触发“背压”，导致引擎主线程被操作系统强制挂起，引发严重卡顿和按键事件丢失。
+**图形数据体积防御 (防 PTY 阻塞)**：终端 PTY 管道缓冲区极小（通常 16KB~64KB）。若一次性写入过大的图形数据（如全屏 4MB Sixel），将瞬间撑爆管道触发"背压"，导致引擎主线程被操作系统强制挂起，引发严重卡顿和按键事件丢失。
 
-**强制契约**：外部脚本在生成 Sixel 等图形字节流时，**必须**限制最大输出分辨率（建议宽度不超过 120 字符，高度不超过 40 字符，数据量控制在 200KB 以内）。
-若需预览超高清原图，建议在外部脚本中先进行 `downscale` 降采样，或通过环境变量检测终端是否支持 Kitty Graphic Protocol (KGP) 等异步图层协议。引擎底层对 Sixel 模式不提供异步分块写入，严格遵守体积约束是保证 TUI 丝滑流畅的唯一途径。
-```
-
+**强制契约**：外部脚本在生成 Sixel 等图形字节流时，**必须**限制最大输出分辨率（建议宽度不超过 120 字符，高度不超过 40 字符，数据量控制在 200KB 以内）。若需预览超高清原图，建议在外部脚本中先进行 `downscale` 降采样，或通过环境变量检测终端是否支持 Kitty Graphic Protocol (KGP) 等异步图层协议。引擎底层对 Sixel 模式不提供异步分块写入，严格遵守体积约束是保证 TUI 丝滑流畅的唯一途径。
 
 ### 6.2 系统控制指令
 以 `@` 开头的 target 被视为系统指令，处理完毕后直接返回，不走数据更新逻辑。
@@ -283,9 +337,8 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `@layout-show` | `stree update "@layout-show HelpMenu"` | 显示指定图层。 |
 | `@layout-hide` | `stree update "@layout-hide HelpMenu"` | 隐藏指定图层。 |
 | **`@select`** | `stree update "@select LeftTree docs"` | **强制指定 Tree 的选中 ID（触发焦点跳转与视图滚动，恢复空间记忆）。** |
-| **`@title`** | `stree update "@title LeftTree $PWD"` | **动态修改 Tree 的边框标题（上下文感知）。** |
+| **`@title`** | `stree update "@title LeftTree $PWD"` | **动态修改 Tree 的边框标题（上下文感知，仅对 Tree 生效）。** |
 | **`@set-var`** | `stree update "@set-var KEY VALUE"` | **向引擎注入自定义变量，供 StatusBar 的 `{stree_var_KEY}` 占位符渲染。** |
-
 
 ---
 
@@ -319,7 +372,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `--statusbar` | 可重复 | 无 | StatusBar 组件声明 |
 | `--input` | 可重复 | 无 | Input 组件声明 |
 | `--on` | 可重复 | 内置默认 | 绑定按键/信号到行为，格式 `Where:What=Do` |
-| `--border-chars` | 可重复 | 无 | 自定义边框字符（6字符：┌┐└┘│─） |
+| `--border-chars` | 可重复 | 无 | 自定义边框字符，格式 `Name:┌┐└┘│─`（按窗口名作用域；6 个字符依次为左上/右上/左下/右下/竖线/横线，不可有空格分隔） |
 | `--status-col` | String | `""` | 数据状态颜色规则 |
 | `--ui-colors` | String | `""` | UI 框架颜色主题 |
 | `--select` | String | 无 | 启动时预选指定 ID |
@@ -332,7 +385,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | :--- | :--- | :--- |
 | `$STREE_SOCK` | 引擎 → 子进程 | Unix Domain Socket 路径 |
 | `$FORCE_COLOR` | 子进程 | 设为 `1`，强制子进程输出颜色 |
-| `$CLICOLOR_FORCE`| 子进程 | 设为 `1`，兼容更多工具 |
+| `$CLICOLOR_FORCE` | 子进程 | 设为 `1`，兼容更多工具 |
 | `$TERM` | 子进程 | 设为 `xterm-256color` |
 | `SIGUSR1` | 引擎 | 触发全局重载（重新执行 Tree 数据源命令与关联表读取） |
 | `SIGINT` | 引擎 | 优雅关闭。清理 socket，恢复终端状态 |

@@ -1684,3 +1684,336 @@ MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usi
 - P2-3 单测（下次动滚动时补）。
 
 你的“逻辑在脚本、stree 只渲染”的前提是对的。**P0-1 不是债，而是这个前提的自然结果**；真正需要修的是那些“名字对不上”和“border 假设”的 correctness bug，而不是把引擎改成状态机。
+
+---
+
+执行策略先回答：**按“文件”分 4 个 part，每个 part 做完就 `cargo build` + 一个针对性手测**。这 5 个修复彼此完全独立，顺序无所谓，但建议按 Part 1 → 4 走（Part 1 收益最大）。单个修复都很小（5-30 行），不需要再往下拆。
+
+关于要不要你贴文件：**都不需要。** 我基于你贴的全量源码出补丁，你后来只改了半屏和滚轮相关位置，和这 5 处不重叠。唯一规则：**下面任何“找到的旧代码”如果在你的当前文件里对不上，就把那个函数贴给我，我按你的版本重出补丁**（event_handler.rs 你改过，重点核对它）。
+
+顺手查了一件事：`prepare_key_binding_args`（不带 keymap 的老版本，src/app/mod.rs:883）在全部源码里**没有任何调用者**，是死代码，Part 3 顺手删掉。
+
+---
+
+## Part 1 — `src/app/event_handler.rs`（P1-1 + P1-4，两个修复同文件）
+
+### 1A. P1-1：无 Tree 不丢绑定
+
+**找到**函数 `prepare_key_binding_args_keymap`（约 279 行），整个函数体：
+
+```rust
+    pub fn prepare_key_binding_args_keymap(&self, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
+        let (cmd_template_args, is_silent) = self.key_bindings.get_keymap(keymaps, key)?;
+        let tree_name = self.get_active_tree_name()?;
+        let tree_state = if let Some(Component::Tree(t)) = self.components.get(&tree_name) { t } else { return None; };
+        let selected_entity = tree_state.get_selected_entity();
+        let (ids_str, paths_str) = self.get_target_strings(&tree_name);
+        let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
+        let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &term_width.to_string(), &term_height.to_string(), "", None);
+        let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
+        if is_empty_command(&full_cmd_args) { None } else { Some((full_cmd_args, *is_silent)) }
+    }
+```
+
+**替换为**（只动中间一段，`get_keymap` 那行和后面三行原样保留）：
+
+```rust
+    pub fn prepare_key_binding_args_keymap(&self, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
+        let (cmd_template_args, is_silent) = self.key_bindings.get_keymap(keymaps, key)?;
+
+        // 【P1-1】绑定查找与占位符上下文解耦：无 Tree 的布局也能触发内部命令。
+        // 只有真正包含 {id}/{path} 的脚本命令才会拿到空字符串。
+        let tree_name = self.get_active_tree_name();
+        let tree_comp = tree_name.as_deref().and_then(|n| self.components.get(n));
+        let (selected_entity, ids_str, paths_str) = if let Some(Component::Tree(t)) = tree_comp {
+            let (ids, paths) = self.get_target_strings(tree_name.as_deref().unwrap());
+            (t.get_selected_entity(), ids, paths)
+        } else {
+            (None, String::new(), String::new())
+        };
+
+        let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
+        let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &term_width.to_string(), &term_height.to_string(), "", None);
+        let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
+        if is_empty_command(&full_cmd_args) { None } else { Some((full_cmd_args, *is_silent)) }
+    }
+```
+
+**验证**：`cargo build`。然后跑一个纯 View 布局（不传 `--tree`），按 `q` 能退出、按 `tab` / `ctrl-d` 不崩不卡，就算过。
+
+**已知行为变化**（要心里有数）：无 Tree 布局里，含 `{id}` 的脚本命令现在会**带着空字符串执行**，而不是被丢弃。如果你希望“没有选中项时就干脆不执行这类命令”，跟我说一声，我给你一个加判断的变体。
+
+### 1B. P1-4：点击映射跟边框走
+
+**找到** `handle_content_click` 的循环头（约 411 行）：
+
+```rust
+        for (rect, name, _border, _z) in sorted_rects.iter() {
+```
+
+**替换为**：
+
+```rust
+        for (rect, name, border, _z) in sorted_rects.iter() {
+```
+
+**再找到**同函数 Tree 分支里这三行（约 458-460 行）：
+
+```rust
+                        let max_rows = (rect.height as usize).saturating_sub(2);
+                        let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
+                        let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row).saturating_sub(1) as usize;
+```
+
+**替换为**：
+
+```rust
+                        // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
+                        let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                        let max_rows = inner_h as usize;
+                        let top_offset = match border { BorderStyle::None => 0, _ => 1 };
+                        let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
+                        let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row.saturating_add(top_offset)) as usize;
+```
+
+注意：你改过的 `ScrollUp` / `ScrollDown` 那**两行不要动**，它们在同一个 match 里但在更下面，和这次替换不重叠。
+
+**验证**：`cargo build`。用 `[box]` 边框点几行确认选中和以前一致；再用 `[line]` 边框跑一次，点**最后一行**能选中（以前选不到），就算过。
+
+---
+
+## Part 2 — `src/ui/tree_view.rs`（P2-5 panic 防御）
+
+**找到** `draw_tree_window` 循环开头（约 28-31 行）：
+
+```rust
+    for i in start..end {
+        let id = &tree.visible_ids[i];
+        let depth = tree.visible_depths[i];
+        let entity = &tree.dataset.entity_map[id];
+        let is_selected = tree.selected_id.as_deref() == Some(id.as_str());
+```
+
+**替换为**：
+
+```rust
+    for i in start..end {
+        let id = &tree.visible_ids[i];
+        let depth = tree.visible_depths[i];
+        // 【P2-5】IPC 坏数据防御：entity 不在 dataset 里就跳过该行，避免 panic
+        let entity = match tree.dataset.entity_map.get(id) { Some(e) => e, None => continue };
+        let is_selected = tree.selected_id.as_deref() == Some(id.as_str());
+```
+
+**验证**：`cargo build` + 正常渲染一遍树，显示不变即过（这个改动只在坏数据时才生效，正常路径无差异）。
+
+---
+
+## Part 3 — `src/app/mod.rs`（P1-2 keymap 统一 + 删死代码）
+
+### 3A. keymap 优先级统一
+
+**找到** `get_keymaps_for` 里的 if/else 块（约 1001-1015 行）：
+
+```rust
+        if keymap_str == "default" {
+            // 向后兼容：如果默认，先查组件名作用域，再查全局 None
+            keymaps.push(Some(comp_name.to_string()));
+            keymaps.push(None);
+        } else {
+            // 新的 keymap 逻辑：按 + 号拆分，从右向左压栈
+            let parts: Vec<&str> = keymap_str.split('+').collect();
+            for part in parts.iter().rev() {
+                if part.eq_ignore_ascii_case("default") || part.is_empty() {
+                    keymaps.push(None); // None 代表全局默认包
+                } else {
+                    keymaps.push(Some(part.to_string()));
+                }
+            }
+        }
+        keymaps
+```
+
+**替换为**：
+
+```rust
+        // 【P1-2】统一优先级：组件名作用域 > 命名 keymap（从右向左）> 全局默认
+        // - 未设置 / "default"  → [组件名, 全局]
+        // - "default+foo"       → [组件名, foo, 全局]
+        // - "foo"               → [组件名, foo]
+        // - "foo+bar"           → [组件名, bar, foo]（右边的优先）
+        keymaps.push(Some(comp_name.to_string()));
+
+        let parts: Vec<&str> = keymap_str.split('+').collect();
+        for part in parts.iter().rev() {
+            if part.is_empty() { continue; }
+            if part.eq_ignore_ascii_case("default") {
+                keymaps.push(None); // None 代表全局默认包
+            } else {
+                keymaps.push(Some(part.to_string()));
+            }
+        }
+        keymaps
+```
+
+**一个决策点要跟你确认**：我按“组件名作用域（`ComponentName:key=...`）永远最优先”实现，所以 `keymap:foo` 也认组件名绑定——理由是组件名绑定是你**显式声明**的，不是默认残留。如果你想要 `keymap:foo` 彻底从零、连组件名绑定也清空，把 `keymaps.push(Some(comp_name.to_string()));` 这行挪进循环里、只在链里出现过 `default` 时才 push。默认按我写的来。
+
+### 3B. 删死代码
+
+**找到并整个删掉** `src/app/mod.rs` 里的 `pub fn prepare_key_binding_args(...)`（约 883 行，不带 keymap 的老版本）。我已确认全工程无调用者。
+
+**验证**：`cargo build`。手测：一个组件写 `keymap:default+foo`，foo 里重绑 `j` → 重绑生效；同时该组件的 `ComponentName:key=...` 绑定也能触发（以前会失效）。再测 `keymap:foo` → foo 生效、j/k/g/G 没了（除非 foo 里重写），但组件名绑定还在。
+
+---
+
+## Part 4 — `src/ui/mod.rs`（P2-2 max_offset 单源）
+
+**找到** `render_view_comp` 的 Text 分支（约 284-290 行）：
+
+```rust
+            let scroll_offset = v.scroll_offset;
+            let h_scroll = v.h_scroll;
+
+            let lines: Vec<&str> = text.lines().collect();
+            let max_rows = renderer.content_height() as usize;
+            let max_offset = lines.len().saturating_sub(max_rows);
+            let actual_offset = scroll_offset.min(max_offset);
+```
+
+**替换为**：
+
+```rust
+            let scroll_offset = v.scroll_offset;
+            let h_scroll = v.h_scroll;
+
+            let lines: Vec<&str> = text.lines().collect();
+            let max_rows = renderer.content_height() as usize;
+            // 【P2-2】max_offset 单源：信任 update_view_rects 维护的 v.max_offset，渲染器不再重算
+            let actual_offset = scroll_offset.min(v.max_offset);
+```
+
+`update_view_rects` 那边**不用动**，它就是唯一的维护点。`lines` 变量下面的画行循环还在用，保留。
+
+**验证**：`cargo build`。滚动一个长 Preview 到底，再缩小终端，确认内容 clamp 在底部、不 panic、不空白。
+
+---
+
+## 全部做完后的回归清单
+
+1. Tree：j/k 单行、ctrl-d/ctrl-u 半屏、G/g 顶底，视口跟随正常；
+2. Tree：鼠标滚轮滚动 hover 的树、点击选中（box 和 line 两种边框各测一次最后一行）；
+3. View：ctrl-d/ctrl-u、滚轮、滚到底再缩放终端；
+4. 无 Tree 布局：q 退出、tab/ctrl-d 不崩；
+5. keymap：`default` / `default+foo` / `foo` 三种写法各按第 3 部分的预期过一遍；
+6. 搜索过滤后 ctrl-d 步长按过滤后的列表算。
+
+总计大约 1 小时。做完 Part 1 就解决了两个真实的 correctness bug，后面三个是防御和一致性。哪一步“找到的旧代码”对不上，或者编译报错，把那个函数/报错贴给我。
+
+---
+
+好问题，这段话确实说得太压缩了。它不是 bug 也不是要你改代码——是一个“语义选择题”，我已经默认选了 A，你应用的代码就是 A，**不用动任何东西**。下面把背景摊开讲。
+
+## 1. 先看绑定存在哪
+
+`BindConfig.bindings` 是“很多张表”，表名有三种（`parse_binding` 按**最后一个冒号**拆 `Where:What=Do`）：
+
+| 绑定写法 | 存进哪张表 |
+|---|---|
+| `ctrl-d=__SCROLL_HALF_DOWN__`（无冒号） | `None` —— 全局默认表（内置 defaults 就灌在这） |
+| `foo:ctrl-d=...` | `Some("foo")` —— 名叫 foo 的 keymap 表 |
+| `tree1:x=__EXPAND__` | `Some("tree1")` —— **以组件名命名的表**，这就是“组件名作用域绑定” |
+
+查找逻辑（`get_keymap`）就是沿着 `keymaps` 这条链**逐张表查，先命中的生效**。链的顺序 = 优先级。
+
+## 2. 旧代码的问题（P1-2）
+
+旧 `get_keymaps_for` 只有在 `keymap` 写 `default`（或不写）时才把组件名表放进链：
+
+| 窗口 keymap | 旧链 | `tree1:x` 这种绑定 |
+|---|---|---|
+| 不写 / `default` | `[tree1表, 默认表]` | 生效 |
+| `foo` | `[foo表]` | **哑了** |
+| `default+foo` | `[foo表, 默认表]` | **哑了** |
+
+同一份组件绑定，换个 keymap 写法就失效——没有设计理由，纯属两个分支写法不一致。
+
+## 3. 你的补丁做了什么（方案 A）
+
+把组件名表**无条件**放链头：
+
+| 窗口 keymap | 新链 | `tree1:x` |
+|---|---|---|
+| 不写 / `default` | `[tree1表, 默认表]` | 生效 |
+| `foo` | `[tree1表, foo表]` | 生效 |
+| `default+foo` | `[tree1表, foo表, 默认表]` | 生效 |
+
+即：keymap 换的只是“全局层的覆盖”，你明着写给某个组件的绑定永远最优先。
+
+## 4. 那“决策点”到底在纠结什么
+
+你之前定义过 **`keymap:foo` = 从零开始**。争议在：“从零”包不包括把组件名绑定也清掉？
+
+- **A（现在的代码）**：不清。理由：`tree1:x` 是你显式声明的，不是默认表漏进来的残留，切 keymap 不该弄丢它。
+- **B（严格从零）**：清。`keymap:foo` 的窗口只认 foo 表里列出的键，连组件绑定也哑——想要它响就把这条绑定写进 foo 表。适用场景是“白名单窗口”：只响应我列出的键，其他全禁。
+
+注意 B 其实就等于**恢复旧行为**。所以这个决策点换个说法就是：“我的补丁悄悄改了 `keymap:foo` 的行为——组件绑定不再被清掉了。如果你依赖旧的‘彻底清空’语义，才需要改回去。”
+
+## 5. 实际影响多大
+
+只有当“**某个组件既有组件名绑定，又配了非 default 的 keymap**”时，A 和 B 才有区别。你脚本里如果组件基本都跑在 default keymap 下，两者行为完全一样，选什么都不影响你。
+
+## 6. 如果哪天想要 B
+
+```rust
+// A（现状）：无条件 push
+keymaps.push(Some(comp_name.to_string()));
+
+// B：只有链里出现过 default（或空段）才放组件名表，其余从零
+let has_default = keymap_str == "default"
+    || keymap_str.split('+').any(|p| p.eq_ignore_ascii_case("default") || p.is_empty());
+if has_default {
+    keymaps.push(Some(comp_name.to_string()));
+}
+```
+
+（放链头不动，只是加个条件。）到时候把现在的 `get_keymaps_for` 贴给我，我给你逐行替换。
+
+---
+
+“默认按我写的来” = 我替你选了 A，你不回复这条就当 A 定案。既然这批补丁都应用且编译通过，下一步建议做一轮行为验证：跑一下半屏滚动、无 Tree 时按键（q）不失效、点击偏移随 border 三类场景。需要我给你一份具体的验证清单就说一声。
+
+---
+
+好，A 方案定案。先把你要的“代码事实”核清楚（文档要改得准，先从源码 dump 里验证几个存疑点），再回答术语问题和改文档。
+代码事实全部核完了。有几个发现直接推翻了文档里的话（后面细说）。先写修订版文档，然后回答你的术语问题。
+CLI.md 修订完成。现在重写 MECHANISMS.md（这份是重灾区：拼写错误 + 事实错误最多）。
+两份修订文档写完并检查过（无残留拼写/旧命名）。回答你的两个问题：
+
+## 1. 这个问题叫什么？——不是“语义错误”
+
+你的直觉（不是程序 bug）完全正确，但准确的名字不是语义错误。分三层看：
+
+| 层 | 你的情况 | 结论 |
+| :--- | :--- | :--- |
+| **语义**（解析之后绑定的含义） | 解析结果确定、含义清晰 | 没问题 |
+| **语法**（怎么把字符串切开） | `:` 一个字符同时当 5 个角色用：前缀标记、名字分隔、keymap 链值、Input 的 Prompt 分隔、`--on` 的 scope 分隔；而且每个 flag 各有一套切法（tree/view 是“前缀循环+第一个冒号”、input 是固定切两刀、`--on` 是 rfind、Target 用方括号） | **病根在这** |
+| **词法** | 同上，符号过载的源头 | 同上 |
+
+所以正确的叫法是：**分隔符过载导致的文法二义性**（delimiter overloading / ambiguous declaration grammar），工程上常归为 **DSL 语法债**或**人因债**——机器解析是确定的（靠位置约定和特例规则），**人类解析容易错**，要读懂 `nohover:nofocus:keymap:float:HelpMenu:cat x` 就得在脑内模拟解析器。这不值得改引擎语法（breaking change），值得做的是把文法写死到文档里 + 命名约束（名字禁 `:`）。
+
+## 2. 核代码时发现的实锤——你的直觉被文档自己证明了
+
+改文档前我从源码 dump 里逐条核对了声明，发现原文档有**事实错误**，正好就是这种语法债的坑：
+
+- **`--input` 只支持 `instant:` / `search:` 两个前缀，且 `instant:` 必须写在 `search:` 前面**（源码按固定顺序 strip_prefix）。MECHANISMS.md 原来声称 input 支持 `nofocus:`/`keymap:` —— **是错的**。你要真写 `nofocus:Foo[Status]:x`，引擎会把 `nofocus` 当组件名，直接解析错乱。（`InputState` 里确实有 keymap 字段，恒为 `default`，声明语法没接线。）
+- **`__ACTIVE_INPUT__` 是错的**，真名是 `__ACTIVATE_INPUT__`。
+- **`{paths}` 的 "HEY!:" 残留注释过时了**：代码已改为直接取当前选中项（`get_target_strings` 里注释“不再检查 marked_ids”），不存在标记池回退。
+- 信号池实际 **8 个**（原文档写 7，`right_click` 漏计）；statusbar 占位符实际 **40+ 个**（metrics.rs 全列了，我把全表补进 CLI.md §5.1）；`empty_date_fg` → `empty_data_fg`；`--border-chars` 真实格式是 `Name:┌┐└┘│─`。
+
+## 3. 交付
+
+- [CLI.md](/home/z/my-project/download/CLI.md)（修订版）：新增 **§2.0 声明语法总览**——每个 flag 的文法表、冒号切分规则、你那两条 `--view`/`--input` 例子的逐行解剖、“为什么不统一”的设计说明；tree/view 语法补 `nomark:`/`keymap:`；补 Ctrl+D/U 半屏滚动及 `__SCROLL_HALF_*__` 指令；信号补 `right_click`；Keymap 一节写入你定的 A 方案（组件名作用域永远最优先）；占位符全表。
+- [MECHANISMS.md](/home/z/my-project/download/MECHANISMS.md)（重写）：修正全部拼写和上述事实错误，前缀池表格按真实支持情况改写，新增 "Grammar at a glance" + 两个 worked example + "Why view and input look different" 一节（把你自己那段分析沉淀成了正式文档）。
+- ARCHITECTURE.md 没动——没查出事实错误。
+
+下一步建议：把这两份放进仓库后，拿你现成的 fm 启动脚本对着 §2.0 的表逐行过一遍声明串，任何一条对不上表的都是潜在坏声明。

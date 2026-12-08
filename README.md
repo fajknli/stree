@@ -4,186 +4,463 @@
 
 `stree` 是一个通用的终端树形视图引擎。它不绑定任何特定业务，不硬编码任何业务逻辑。它的职责极其纯粹：接收标准化的 TSV 数据流与关联表，将其渲染为可交互的多面板 TUI，并将用户的交互意图精准路由给外部脚本。
 
-它是 `fzf` 的树形多维升级版，也是构建终端知识库、进程树、日志浏览器或任何结构化数据浏览器的通用底座。
+你可以把它理解为 **`fzf` 的树形多维升级版**：`fzf` 让 shell 脚本拥有交互选择能力，`stree` 让 shell 脚本拥有带预览、带层级、带状态样式的交互树能力。它是构建终端知识库、进程树、日志浏览器或任何结构化数据浏览器的通用底座。
+
+**本 README 的目标**：让一个没读过源码的人，在 15 分钟内建立正确的心智模型，并跑通第一个自己的应用。完整的字段级契约在 [CLI.md](./CLI.md)，声明语法教程与设计取舍在 [MECHANISMS.md](./MECHANISMS.md)，内核设计推演在 [ARCHITECTURE.md](./ARCHITECTURE.md)。
 
 ---
 
-## 核心架构特性
+## 文档地图：该读哪份
 
-### 1. 协议驱动与零业务侵入
-引擎不理解你的数据是文件、进程还是 JSON 节点。只要你能用 `awk` 吐出标准的 4 列 TSV 数据流，`stree` 就能将其转化为带预览的交互树。所有业务逻辑（数据获取、校验、写操作）全部由外部胶水脚本完成。
-
-### 2. 正交声明式布局
-彻底抛弃了“边框即状态”的黑魔法。布局语法将**几何尺寸**与**视觉边框**完全解耦：
-*   **尺寸维度 `()`**：支持百分比（如 `50%`）与绝对值（如 `3` 行/列）。未声明尺寸的节点将均分剩余空间。
-*   **边框维度 `[]`**：支持 `box`（默认）、`line`（单顶线）、`none`（无边框）。
-引擎采用类似 Flexbox 的分配算法：优先扣除绝对尺寸，剩余空间按百分比分配，彻底消灭像素缝隙。
-
-### 3. IPC 定向局部刷新
-外部脚本执行完毕后，可通过 Unix Socket 调用 `stree update <窗口名>` 精准推送新数据。引擎仅重绘指定组件，绝不全量重绘，实现真正的零延迟局部刷新。
-
-### 4. 双轨制执行模型
-*   **默认模式**：引擎退出 Alternate Screen，交出 TTY 控制权。完美兼容 `vim`、`fzf`、`less` 等需要全屏接管的重型交互工具。
-*   **`@` 静默模式**：在绑定命令前加 `@`（如 `@switch-view.sh`）。引擎保留 TUI 状态，底层切断子进程的 fd 管道继承（杜绝死锁），配合 IPC 实现零闪烁、零卡顿的后台状态切换。
-
-### 5. 标签集样式引擎
-第四列（状态列）不再是单一字符串，而是逗号分隔的**标签集**（如 `live,note,inbox`）。样式引擎采用“后规则覆盖”机制，支持多维度样式的叠加与优先级控制，用极少的配置实现极其细腻的视觉反馈。
-
-### 6. 内存缓冲与零 I/O 预览
-移动光标时，若预览目标未发生变化，引擎直接复用内存缓存（`cached_entity_id`），绝不重复 fork 进程。万级节点下滚轮操作依然丝滑。
+| 文档 | 回答的问题 | 什么时候读 |
+| :--- | :--- | :--- |
+| **README.md**（本文件） | stree 是什么、怎么思考它、怎么跑通第一个应用 | 第一次接触 |
+| **CLI.md** | 每个参数的严格契约：完整文法、全量占位符表、内部指令全集、异步防死锁规则 | 写真实应用、查字段时 |
+| **MECHANISMS.md** | 声明语法为什么长这样、每个前缀的动机、容易踩的坑 | 声明写了没生效、想理解取舍时 |
+| **ARCHITECTURE.md** | 内核的每个技术决策背后的工程推演 | 读源码、做贡献时 |
 
 ---
 
-## 协议规范
+## 1. 30 秒心智模型
 
-### 实体数据流
-标准输入必须为 4 列制表符（`\t`）分隔的文本流：
+stree 的一切设计都源于一条职责边界：
+
+| 引擎负责（Rust，零延迟） | 外部脚本负责（你的业务） |
+| :--- | :--- |
+| 渲染、双缓冲 Diff、ANSI 透传 | 数据从哪来（`--tree` 的源命令） |
+| 焦点、选中、展开、滚动、输入缓冲 | 点了之后干什么（`--on` 绑定的命令） |
+| 布局计算、拖拽重组 | 数据什么时候变（脚本算完 IPC 推回来） |
+| 事件路由、异步执行框架 | 状态持久化、标记池、一切业务语义 |
+
+数据流是一个闭环：
+
+```text
+                    TSV 数据流（4 列）
+   你的脚本 ────────────────────────▶  stree 引擎
+      ▲                                  │
+      │  用户交互意图（key/鼠标）          │  渲染 TUI
+      │                                  ▼
+      └────── stree 执行你绑定的命令 ◀── 用户按键/点击
+              （或脚本主动 IPC 推数据）
+```
+
+引擎**不持有业务状态**：没有"这是文件还是进程"的概念，只有 ID、Display、Path、Tags 四列。重启即重置；持久化是脚本的责任。
+
+---
+
+## 2. 快速上手：三步跑通
+
+### 第 1 步：造数据
+
+任何能输出 4 列 TSV 的命令都是合法数据源（`awk`、`find`、`ps` 都行，这里用 heredoc 演示）：
+
+```bash
+mkdir -p /tmp/notes
+echo "# Ideas" > /tmp/notes/idea.md
+echo "# Rust"  > /tmp/notes/rust.md
+
+cat > /tmp/notes.tsv <<'EOF'
+notes   Notes   /tmp/notes      folder
+notes/idea.md   Ideas   /tmp/notes/idea.md      note,live
+notes/rust.md   Rust Notes      /tmp/notes/rust.md      note,live
+archive.md      Archive /tmp/notes/archive.md   archived
+EOF
+```
+
+四列依次是 **ID / Display / Path / Tags**（制表符分隔）：ID 是树形关联的主键，Display 给人看，Path 给机器用（透传给你的命令），Tags 给样式引擎匹配。
+
+### 第 2 步：造关联表（可选）
+
+没有它就是平铺列表；有了它，平铺列表变成可折叠的树：
+
+```bash
+cat > /tmp/notes-rel.tsv <<'EOF'
+notes   notes/idea.md
+notes   notes/rust.md
+EOF
+```
+
+两列：`Parent_ID \t Child_ID`。
+
+### 第 3 步：启动
+
+```bash
+stree \
+  --layout "vertical(horizontal(area(30%)[box,drag]:MainTree, area(70%)[box]:Preview), area(1)[none]:Status)" \
+  --relations /tmp/notes-rel.tsv \
+  --tree "MainTree:cat /tmp/notes.tsv" \
+  --view "nohover:Preview:cat {path}" \
+  --statusbar "Status:[{stree_idx}/{stree_visible}] {stree_display}" \
+  --on "enter=vim {path}"
+```
+
+逐行拆解：
+
+| 片段 | 含义 |
+| :--- | :--- |
+| `--layout "vertical(horizontal(...), area(1)[none]:Status)"` | 上方左右两个窗口（30% / 70%，左边框可拖拽），下方 1 行高的无边框状态栏 |
+| `--relations /tmp/notes-rel.tsv` | 父子关系表；删掉这行，树就退化成平铺列表 |
+| `--tree "MainTree:cat /tmp/notes.tsv"` | Tree 组件挂到 `MainTree` 窗口；`cat ...` 是数据源命令（启动与 SIGUSR1 热重载时执行） |
+| `--view "nohover:Preview:cat {path}"` | View 组件挂到 `Preview` 窗口；`nohover:` = 鼠标划过不抢焦点；`{path}` 每次选中变化替换为选中节点的 Path，异步执行 |
+| `--statusbar "Status:..."` | 状态栏挂到 `Status` 窗口；`{stree_idx}` / `{stree_visible}` 每帧替换 |
+| `--on "enter=vim {path}"` | 按回车用 vim 打开：stree 让出终端，vim 退出后自动恢复并重载数据（阻塞模式，§7） |
+
+> `area(1)[none]:Status` 的意义：布局语法把**几何尺寸 `()`** 与**视觉边框 `[]`** 解耦——1 行高的窗口不需要边框，带边框的窗口不该被边框吃掉内容高度，引擎自动扣除。这就是"正交声明"。
+
+按 `q` 退出，最终选中的 ID 会输出到 stdout——所以你可以写 `selected=$(stree ...)` 直接接住它，这就是 stree 与 shell 之间的最后一截管道。
+
+**新手第一个坑**：组件声明里的挂载名（`MainTree`、`Preview`、`Status`）必须与 `--layout` 里的窗口名**完全一致**。写错了不报错——组件对象存在，但找不到渲染位置，静默不显示。这是声明式的代价：错误不会崩，只会"没效果"。排查顺序永远是：先对名字，再查冒号切分（§5 的语法总览表）。
+
+---
+
+## 3. 数据协议
+
+### 3.1 实体数据流：4 列 TSV
+
 ```text
 ID \t Display \t Path \t Tags
 ```
-*   **ID**：全局唯一标识符，用于树形关联与状态记忆。
-*   **Display**：在树形列表中展示的纯文本。
-*   **Path**：业务负载。引擎不解析此字段，仅在触发快捷键时原样透传给外部命令。
-*   **Tags**：逗号分隔的标签集（如 `live,archived,idea`）。用于样式引擎匹配与业务层状态过滤。
 
-### 关联表
-通过 `--relations <file>` 传入父子关系文件，格式为 2 列 TSV：
+| 字段 | 约束 | 引擎行为 |
+| :--- | :--- | :--- |
+| **ID** | 非空，流内全局唯一 | 树形关联、选中记忆、IPC 定位的主键；重复 ID 保留最后一次出现 |
+| **Display** | 任意 UTF-8 | 逐字渲染，ANSI 颜色码原样透传（引擎解析 ANSI 是为了正确截断，不理解颜色含义） |
+| **Path** | 任意 UTF-8 | **不透明业务负载**：引擎不打开不解释，只在触发命令时通过 `{path}` 原样传递 |
+| **Tags** | 逗号分隔标签集 | 仅供样式引擎匹配，**绝对不参与搜索**（防止元数据匹配出"幽灵结果"） |
+
+**为什么是 TSV、为什么恰好 4 列**：制表符在自然文本中几乎不出现，无需转义，`awk`/`cut` 零成本处理；少于 4 列表达不了"树形交互"的完整语义，多于 4 列意味着引擎开始理解业务——违背零业务侵入。这是协议的"最小完备"边界。
+
+**防御性规则**：字段首尾空白强制 trim；空 ID 静默跳过；少于 4 列的行静默跳过；首行若为 `VERSION:x` 版本头则跳过。
+
+### 3.2 关联表：从平铺到树
+
 ```text
 Parent_ID \t Child_ID
 ```
-引擎根据此表在内存中构建离散的树形拓扑。未在任何关系中作为子节点出现的 ID，将自动成为根节点。
+
+- 未在任何关系中作为**子节点**出现的 ID 自动成为根节点（按字母序排列）。
+- 环引用会被截断并记录警告（这是渲染安全防御，不是业务校验）。
 
 ---
 
-## 布局与组件语法
+## 4. 布局声明
 
-### 布局字符串
-语法：`area(size)[border]:Name`
-*   `size`：`50%`（百分比）或 `3`（绝对行数/列数）。留空则参与剩余空间均分。
-*   `border`：`box`（默认）、`line`、`none`。留空默认为 `box`。
-*   `Name`：组件挂载的唯一标识符。
+### 4.1 基本语法
 
-**示例**：
+```text
+horizontal(子节点, 子节点, ...)   垂直/水平容器，递归嵌套
+area(size)[border,drag]:Name      叶子窗口
+```
+
+| 部分 | 取值 | 说明 |
+| :--- | :--- | :--- |
+| `size` | `50%` / `3` / `auto:5` / `40,15` / 留空 | 百分比 / 绝对行列数 / 自适应高度（fallback 5 行）/ 二维绝对（浮动层专用）/ 留空则均分剩余空间 |
+| `border` | `box`（默认）/ `line` / `none` | `line` 只有顶线（适合状态栏），`none` 完全无边框 |
+| `drag` | 可选 | 允许该边框被鼠标拖拽。**相邻两个窗口都要声明**才能拖它们之间的分割线 |
+| `Name` | 任意字符串 | 窗口名，组件挂载的锚点。**不能含 `:`**，建议 `a-zA-Z0-9_-` |
+
+**示例**（来自快速上手）：
+
 ```text
 vertical(
-  horizontal(area(50%):MainTree, area(50%):Preview),
+  horizontal(area(30%)[box,drag]:MainTree, area(70%)[box]:Preview),
   area(1)[none]:Status
 )
 ```
-*解析：外层垂直布局。上方为水平布局（左侧 MainTree 占 50%，右侧 Preview 占 50%）；下方为绝对高度 1 行、无边框的 Status 区域。*
 
-### 组件挂载
-*   `--tree "Name:reload_script.sh"`：挂载树形组件，并绑定数据源脚本（用于初始化与 SIGUSR1 热重载）。
-*   `--view "Name:command_template"`：挂载预览组件。支持占位符，享受内存缓存。
-*   `--statusbar "Name:format_template"`：挂载状态栏。支持引擎内置变量与外部注入变量。
+### 4.2 多图层与浮动窗口
+
+每条 `--layout` 是一个图层，声明顺序即 Z 轴渲染顺序：
+
+```bash
+--layout "vertical(horizontal(area(50%):A, area(50%):B))"      # 第 0 层：全屏主界面
+--layout "|@(10%,15%) area(80%,70%)[box]:HelpMenu"             # 第 1 层：初始隐藏的浮动窗
+```
+
+- 浮动窗口用 `@(x,y)` 声明**左上角锚点**，`area(w,h)` 声明**宽×高**——和基础窗口"area 是 flexbox 分配份额"的语义不同，这是刻意的：浮动窗不属于文档流，它需要绝对定位。
+- `|` 前缀 = 启动时隐藏，配合 `__SHOW_LAYOUT__` / `__TOGGLE_LAYOUT__` 内部指令显示。
+- 浮动窗自己声明 `[drag]` 即可四边拉伸（不需要邻居配合，因为它没有邻居）。
 
 ---
 
-## 上下文占位符
+## 5. 组件声明
 
-在 `--view`、`--bind` 和 `--statusbar` 的命令模板中，支持以下占位符：
+四种组件，都用"挂载名"对齐到布局窗口。**先看语法总览**——这是唯一需要背的规则：
 
-| 占位符 | 说明 |
+| Flag | 文法 | 冒号切分规则 |
+| :--- | :--- | :--- |
+| `--tree` | `[前缀]* Name:SourceCmd` | 前缀循环剥离；名字 = 第一个剩余冒号之前；**命令段冒号安全** |
+| `--view` | `[前缀]* Name:CmdTemplate` | 同上 |
+| `--input` | `[instant:][search:] Name[Target]:Prompt:[@]Template` | 固定切两刀；**Prompt 不能含 `:`**；模板段冒号安全 |
+| `--statusbar` | `Name:FormatTemplate` | 同 `--tree` |
+| `--on` | `Where:What=Do` | 等号左侧按**最后一个**冒号切（Where 可含冒号） |
+
+**通用约束**：组件名 / 窗口名 / keymap 名不能含 `:`；`keymap:` 与 `search-scope:` 的值也不能含 `:`；末段（命令、模板）冒号安全。违反不报错，直接解析错乱——这是声明语法目前最大的坑，命名守规矩就能完全避开。
+
+### 5.1 前缀池（9 个，各组件只认自己的）
+
+| 前缀 | 适用 | 作用 |
+| :--- | :--- | :--- |
+| `nohover:` | Tree, View | 鼠标悬停不夺焦（滚轮仍可滚动）。防误触 |
+| `nofocus:` | Tree, View | 完全不可聚焦（Tab/方向键/悬停/点击全跳过）。纯展示面板 |
+| `click:` | Tree | 单击节点即触发 `click` 信号（默认需双击或 Enter 触发 `confirm`） |
+| `focus:` | Tree | 获得键盘焦点时触发 `focus` 信号 |
+| `nomark:` | Tree | 关闭引擎内置的 `__marked__` 标签渲染（标记完全交给你自己的脚本时用） |
+| `keymap:` | Tree, View | 声明 Keymap 继承链，如 `keymap:default+bookmarks`（见 §6.4） |
+| `instant:` | Input | 瞬时模式：任意字符键立即提交，专为 y/n 确认设计。**必须写在 `search:` 之前** |
+| `search:` | Input | 实时搜索模式：输入时引擎原生模糊过滤目标 Tree，不执行提交模板 |
+| `search-scope:` | Tree | 搜索范围：`all`（默认）/ `id` / `display` / `path`，可逗号组合。Tags 永不参与 |
+
+> 注意：`--input` **只支持** `instant:` 和 `search:` 两个前缀。写了 `nofocus:`/`keymap:` 会被当成组件名的一部分，直接解析错乱。
+
+### 5.2 `--tree`：树形数据组件
+
+```bash
+--tree "[前缀]* Name:SourceCmd"
+```
+
+`SourceCmd` 在**启动时和 SIGUSR1 热重载时**执行，stdout 必须是 4 列 TSV。树的一切交互状态（选中、展开、搜索过滤）由引擎内存管理，零 I/O。
+
+### 5.3 `--view`：预览组件
+
+```bash
+--view "[nohover:][nofocus:][keymap:chain] Name:CmdTemplate"
+```
+
+- Tree 选中变化时**异步**执行命令（后台线程 + mpsc 通道），大文件预览不卡 UI。
+- **防抖**：选中 ID 未变直接复用内存缓冲，万级节点滚动零 fork。
+- **竞态保护**：慢命令返回时校验目标 ID，过期结果丢弃。
+- `{width}` / `{height}` 展开为内容区实际尺寸（已扣边框），可用来生成自适应宽度的输出。
+
+### 5.4 `--statusbar`：状态栏
+
+```bash
+--statusbar "Name:FormatTemplate"
+```
+
+模板里的 `{stree_*}` 占位符每帧替换（全量占位符表见 §8）。Input 激活时状态栏的物理区域被"视觉劫持"——底层组件照常运转，只是渲染槽位临时让给输入框。
+
+### 5.5 `--input`：输入组件
+
+```bash
+--input "[instant:][search:] Name[Target]:Prompt:[@]Template"
+```
+
+- `Name[Target]`：组件名 + 劫持目标，**方括号紧跟名字，中间无冒号**。目标是某个窗口名（通常是状态栏）：`SearchInput[Status]`。
+- `Prompt`：提示语，**不能含 `:`**。支持占位符：`{stree_targets}`（有选中=1）、`{stree_idx}`、`{stree_total}`、`{stree_visible}`、`{stree_var_KEY}`。
+- `[@]Template`：提交时执行的命令。`@` = 静默异步执行（输入交互需要引擎保持前台响应，所以提交脚本几乎总该带 `@`）。
+- 两种特殊模式：`instant:`（任意键即提交，y/n 场景）；`search:`（实时过滤 `Target` 窗口的 Tree，此模式可省略模板）。
+- 输入框空了再按 Backspace = `Esc` 退出。
+
+```bash
+--input "search:SearchInput[Status]:/" \
+--input "instant:QuitConfirm[Status]:Quit? (y/n):@${BIN_PATH}/brain-quit {input}" \
+```
+
+---
+
+## 6. 事件绑定与交互
+
+### 6.1 `--on`：一切的枢纽
+
+```bash
+--on "Where:What=Do"
+```
+
+- **Where** 是作用域（可空）。空 = 全局；写组件名 = 只在该组件聚焦时生效；写 keymap 名 = 只在声明了该 keymap 的组件上生效。
+- **What** 是按键（`enter`、`ctrl-d`、`?`）或信号（`select`、`confirm`、`quit_request`...）。
+- **Do** 是行为：以 `__` 开头 = 引擎内部指令（零进程开销，内存直改状态）；否则 = 外部命令（shell 执行，支持占位符）。
+
+```bash
+--on "enter=vim {path}"                        # 全局按键 → 外部命令
+--on "q=__EXIT__"                              # 全局按键 → 内部指令（其实已是默认）
+--on "MainTree:e=__EXPAND__"                   # 组件作用域：只对 MainTree 生效
+--on "quit_request=__ACTIVATE_INPUT__ QuitConfirm"   # 信号 → 弹出 y/n 确认
+--on "F1=__TOGGLE_LAYOUT__ HelpMenu"           # 内部指令切换浮动层
+```
+
+**解析规则**：`Where:What` 按**最后一个冒号**切。这允许作用域名本身含冒号（`--on "A:B:enter=do"` 的 Where 是整个 `A:B` 字符串），也意味着绑定可以写给"还不存在的组件"而不会报错——运行时找不到这个作用域就自然不触发。
+
+**信号池（8 个）**：
+
+| 信号 | 触发时机 | 备注 |
+| :--- | :--- | :--- |
+| `select` | Tree 高亮移动 | 防抖 200ms：快速滚 10 项只触发 1 次，保护你的预览脚本 |
+| `click` | 单击节点 | 需 Tree 声明 `click:` |
+| `confirm` | 双击 或 Enter | 树的"确认"语义 |
+| `right_click` | 右键单击/拖拽 | 连续触发，适合"刷漆式"批量标记 |
+| `focus` | 获得键盘焦点 | 需 Tree 声明 `focus:` |
+| `blur` | 失去键盘焦点 | 适合保存草稿类临时状态 |
+| `load` | 引擎启动后 / IPC 刷新 Tree 后 | **小心**：load 绑定的命令若再推 update 给同一棵树，会形成循环 |
+| `quit_request` | Esc 在最干净状态下按下 | 引擎拒绝自作主张退出，把决定权交给你的脚本 |
+
+**常用内部指令**（全集见 [CLI.md](./CLI.md) §4.6）：
+
+| 指令 | 行为 |
 | :--- | :--- |
-| `{id}` | 当前光标高亮选中节点的 ID |
-| `{path}` | 当前光标高亮选中节点的 Path |
-| `{window}` | 当前触发事件的窗口名称 |
-| `{width}` | 当前 View 窗口的内部物理宽度（字符数） |
-| `{height}` | 当前 View 窗口的内部物理高度（行数） |
-| `{input}` | Input 组件提交时用户输入的字符串 |
-| `{stree_visible}` | 当前焦点树可见节点数 |
-| `{stree_total}` | 当前焦点树总节点数 |
-| `{stree_idx}` | 当前选中节点在可见列表中的索引 |
-| `{stree_var_KEY}` | 外部脚本通过 `@set-var KEY VALUE` 注入的自定义变量 |
+| `__EXIT__` / `__ESC__` | 退出 / 级联回退（关输入→关浮动层→清搜索→quit_request） |
+| `__UP__` / `__DOWN__` / `__TOP__` / `__BOTTOM__` | 移动选中项 |
+| `__EXPAND__` / `__ENTER__` | 展开/折叠 / 展开并触发 confirm |
+| `__SCROLL_HALF_UP__` / `__SCROLL_HALF_DOWN__` | 半屏滚动（vim 风格，步长 = 可见行数一半） |
+| `__SCROLL_LEFT__` / `__SCROLL_RIGHT__` | 水平滚 5 字符 |
+| `__ACTIVATE_INPUT__ Name` | 激活输入框（劫持目标窗口） |
+| `__SHOW_LAYOUT__` / `__HIDE_LAYOUT__` / `__TOGGLE_LAYOUT__ Name` | 控制图层显隐 |
+| `__CYCLE_LAYER__` / `__TAB__` / `__FOCUS_*__` | 焦点切换 |
+| `__NOOP__` | 吞噬按键：精准屏蔽全局绑定在某些组件上的穿透 |
 
----
+### 6.2 默认键位
 
-## 双轨制执行与快捷键
-
-快捷键绑定语法：`--bind "key=command"`
-
-### 默认模式（全屏交互）
-```bash
---bind "enter=vi {path}"
-```
-按下 Enter 时，`stree` 会隐藏 TUI，将终端控制权交给 `vi`。`vi` 退出后，`stree` 恢复并自动触发数据源重载。
-
-### `@` 静默模式（零延迟切换）
-```bash
---bind "ctrl-t=@switch-view.sh"
-```
-按下 Ctrl-T 时，`stree` **不会**退出 TUI。`switch-view.sh` 在后台静默执行（其 stdout/stderr 被丢弃以切断管道死锁）。脚本执行完毕后，可通过 IPC 推送新数据，实现无闪烁的视图切换。
-
----
-
-## IPC 定向更新与变量注入
-
-`stree` 在启动时会创建一个 Unix Socket，并将其路径暴露在环境变量 `$STREE_SOCK` 中。
-外部脚本可以通过以下命令向引擎发送指令：
-
-```bash
-# 1. 重新生成数据并推送到 MainTree 窗口 (局部零延迟刷新)
-./generate-data.sh | stree update MainTree
-
-# 2. 直接推送纯文本到 Preview 窗口
-echo "Hello World" | stree update Preview
-
-# 3. 向状态栏注入自定义变量 (配合占位符 {stree_var_GIT_BRANCH} 使用)
-stree update "@set-var GIT_BRANCH main"
-```
-引擎接收到 IPC 数据后，仅解析并更新目标组件的状态，随后触发该组件的局部重绘，绝不全量重绘。
-
----
-
-## 样式引擎
-
-通过 `--status-col` 配置标签到样式的映射规则。语法为 `pattern=style`，多个规则用逗号分隔。
-
-**示例**：
-```bash
---status-col "live=white,archived=gray,note=blue,inbox=cyan,^fail.*=red,bold"
-```
-*   **精确匹配**：`live=white`（当 Tags 中包含 `live` 时，文字变白）。
-*   **正则匹配**：`^fail.*=red`（当 Tags 中包含以 `fail` 开头的标签时，文字变红）。
-*   **样式叠加**：`bold` 可附加在颜色后。
-*   **优先级**：规则从左到右匹配，**后命中的规则覆盖先命中的规则**。因此，应将最高优先级的样式（如 `archived`）放在最后。
-
----
-
-## 交互范式
-
-### 键盘导航 (Vim 范式)
 | 按键 | 行为 |
 | :--- | :--- |
-| `j` / `k` | 上下移动光标 (在 View 窗口则滚动内容) |
-| `g` / `G` | 跳转到顶部 / 底部 |
-| `h` / `l` | 折叠 / 展开当前节点 |
-| `Space` | 标记/取消标记 (V4.0 建议绑定外部脚本管理 `MARK_POOL`，引擎不再内置多选状态) |
-| `Tab` | 在多个非 Status 窗口间切换焦点 |
-| `/` | 进入搜索模式 (内存级实时过滤，保留树形层级) |
-| `Esc` | 智能级联回退 (关输入框 -> 关浮动窗 -> 清搜索 -> 触发 `quit_request` 信号) |
-| `q` | 退出程序 (退出时将最终选中的 ID 输出到 stdout) |
+| `j`/`k`（或方向键） | 上下移动（Tree 移光标，View 滚内容） |
+| `Ctrl-D` / `Ctrl-U` | 半屏滚动（vim 风格） |
+| `h`/`l`（或左右方向键） | 展开/折叠 |
+| `g` / `G` | 跳顶 / 跳底 |
+| `H` / `L` | 水平滚动 |
+| `Enter` | 展开/折叠 + confirm |
+| `Tab` / `Ctrl-T` | 组件间切换焦点 / 跨图层切换 |
+| `Ctrl-H/J/K/L` | 方向焦点切换（空间距离最近） |
+| `Esc` | 智能级联回退，最干净状态时广播 `quit_request` |
+| `q` | 退出（最终选中 ID 输出到 stdout） |
 
-### 鼠标支持
-*   **左键单击**：选中节点 / 切换窗口焦点。
-*   **左键双击**：展开/折叠节点。
-*   **右键单击/拖拽**：连续触发 `right_click` 信号。配合外部脚本可实现“刷漆式”极速批量标记。
-*   **滚轮**：直接滚动当前鼠标悬停的窗口内容（即使它没有键盘焦点），批量移动防卡顿。
+注意两点历史变更：**多选标记已外置**（V4.0 起引擎不持有标记状态，`Space` 不再内置——用 `--on` 绑定你自己的标记脚本管理标记池）；**搜索不是内置键**（声明一个 `search:` Input，再把某个键绑到 `__ACTIVATE_INPUT__` 才有 `/` 体验）。
+
+### 6.3 鼠标
+
+| 操作 | 行为 |
+| :--- | :--- |
+| 悬停 | 切换焦点（`nohover:` / `nofocus:` 组件免疫） |
+| 左键单击 | 选中 / 切换焦点 |
+| 左键双击 | 展开/折叠 + confirm |
+| 右键拖拽 | 连续触发 `right_click` 信号 |
+| 滚轮 | **直接作用于悬停的窗口**（即使它没有键盘焦点），每次 `--scroll-step` 行 |
+
+### 6.4 Keymap 继承链
+
+同一个键在不同组件里应该干不同的事——`h` 在文件树里是"折叠"，在帮助窗里可能是"翻页"。Keymap 机制就是为此而生：
+
+```bash
+--view "keymap:float:HelpMenu:cat HELP.md"          # HelpMenu 窗口用名为 float 的键位表
+--on "float:j=__SCROLL_HALF_DOWN__"                 # 给 float 表绑定按键
+```
+
+查找顺序（从高到低）：**组件名作用域绑定**（`--on "HelpMenu:e=..."`，永远最优先——它是你显式声明的，切 keymap 不会清掉）→ 组件声明的 keymap 链（从右往左）→ 全局默认表。
+
+模态隔离：Input 激活或焦点在浮动层时，引擎切换为**严格查找**——只查当前 keymap 链，阻断向全局默认的回退穿透。这就是"在搜索框按 `h` 不会误触底层文件树"的保证，不需要手写 `__NOOP__` 防火墙（当然，精准拦截仍可用 `__NOOP__`）。
 
 ---
 
-## 架构红线
+## 7. 双轨制执行模型
 
-`stree` 引擎严格遵守以下架构宪法，任何违背这些原则的代码变更都将被视为架构退化：
-1.  **绝不硬编码业务路径或命令**。
-2.  **绝不内嵌业务校验逻辑**（如 DAG 环检测、数据去重）。
-3.  **绝不读取业务专属缓存文件**（所有数据必须通过标准流或 IPC 注入）。
-4.  **绝不持久化任何状态**（引擎是无状态的纯函数映射，重启即重置）。
-5.  **提供机制，不提供策略**（引擎提供标签匹配机制，但不定义标签的业务语义）。
+终端只有一个，引擎和外部命令都想拥有它。stree 的解法是两条轨道：
+
+| 模式 | 写法 | 终端控制权 | 适用 |
+| :--- | :--- | :--- | :--- |
+| **默认（阻塞）** | `--on "enter=vim {path}"` | 交给子进程 | 全屏交互工具：vim、less、fzf |
+| **静默（`@`）** | `--on "ctrl-t=@switch.sh"` | 引擎保留，命令进后台线程 | 状态变更：归档、标记、推送消息 |
+
+**为什么 `@` 模式必须重定向 /dev/null**：如果后台子进程继承了管道写端，引擎主线程会永远等不到 EOF——这是经典的 fd 继承死锁。stree 静默模式下切断 stdin/stdout/stderr 继承并用 `.status()` 收尸，从机制上杜绝。
+
+**铁律**：阻塞模式脚本里**严禁调用 `stree update`**——引擎主线程在等你退出，你推的 IPC 没人处理，双向等待，终端卡死。阻塞脚本只改底层数据文件，退出后引擎自动重载。静默脚本则相反：它就该用 IPC 实时推送 UI 反馈。完整契约见 [CLI.md](./CLI.md) §10（**写真实业务前必读**）。
 
 ---
 
-## 安装与编译
+## 8. IPC 与状态注入
+
+引擎启动时创建 Unix Socket，路径暴露在 `$STREE_SOCK`。外部脚本据此反向操控 UI：
+
+```bash
+# 1. 局部刷新：重建 MainTree 内存结构 + 广播选中 + 触发 load
+./generate-data.sh | stree update MainTree
+
+# 2. 直接推送纯文本到 View 缓冲区
+echo "Loading..." | stree update Preview
+
+# 3. 状态栏临时消息（3 秒过期）
+echo "[ERR] file locked" | stree update Status
+
+# 4. 系统指令（@ 开头，必须整体加双引号）
+stree update "@select MainTree file_001"     # 强制选中（恢复空间记忆）
+stree update "@title LeftTree $PWD"          # 动态改边框标题（仅 Tree）
+stree update "@set-var MARKED_COUNT 5"       # 注入变量 → {stree_var_MARKED_COUNT}
+stree update "@layout-show HelpMenu"         # 显示浮动层
+stree update "@exit"                         # 请求优雅退出
+```
+
+这是"双向异步闭环"：引擎通过**信号**向外广播状态，脚本通过 **IPC** 向内操控 UI，二者在代码层完全解耦——相当于终端里的无头浏览器。
+
+**View 图形透传**：`printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel img.jpg) | stree update Preview` 可向 View 推送 Sixel/Kitty 图形字节流。有严格的体积契约（≤200KB，防止 PTY 背压卡死主线程），详见 [CLI.md](./CLI.md) §6.1。
+
+### 常用状态占位符
+
+状态栏与模板可用的 `{stree_*}` 占位符（40 余个，全表见 [CLI.md](./CLI.md) §5.1）：
+
+| 占位符 | 含义 |
+| :--- | :--- |
+| `{stree_idx}` / `{stree_visible}` / `{stree_total}` | 选中行号（1-based）/ 可见节点数 / 总节点数 |
+| `{stree_id}` / `{stree_display}` / `{stree_path}` / `{stree_tags}` | 选中节点的四字段 |
+| `{stree_search}` | 当前搜索词 |
+| `{stree_scroll_v}` / `{stree_view_v}` | Tree / View 的纵向滚动偏移 |
+| `{stree_focus}` / `{stree_mouse}` / `{stree_drag}` | 焦点窗口名 / 鼠标 ON/OFF / 拖拽状态 |
+| `{stree_var_KEY}` | `@set-var` 注入的外部变量 |
+
+命令模板里的业务占位符：`{id}` `{path}` `{display}` `{tags}` `{window}` `{input}` `{width}` `{height}` `{event}`。其中 `{ids}`/`{paths}` 等同于 `{id}`/`{path}`（含空格自动引号包裹）——**永远跟随当前高亮项**，标记池由你的脚本自管。
+
+---
+
+## 9. 样式引擎
+
+### `--status-col`：标签 → 样式
+
+```bash
+--status-col "live=white,archived=gray,^fail.*=red,bold,__marked__=#c93b3b"
+```
+
+- Tags 按逗号拆分，任一标签命中规则即生效。
+- 含 `^` `*` `.` `+` `?` `[` 的模式自动编译为正则，失败降级精确匹配。
+- 颜色支持 8 个命名色 + 灰阶变体 + TrueColor（`#a9b5d5` / `#fff`）；`bold` 可叠加。
+- **后命中覆盖先命中**——想让它赢，就把它写后面。
+- 内置规则：`__marked__` → `red,bold`。
+
+### `--ui-colors`：框架配色
+
+```bash
+--ui-colors "border_focused=#a9b5d5,border_unfocused=#565d7e,selected_bg=#242838,..."
+```
+
+11 个键一次性声明（边框/视图/状态栏/输入框/选中底色/错误提示/空数据），只支持 TrueColor，见 [CLI.md](./CLI.md) §7.2。
+
+---
+
+## 10. 架构红线
+
+这些原则是 stree 内核的宪法，任何违反的变更都视为架构退化：
+
+1. **不硬编码业务语义**：引擎只理解 ID、Display、Path、Tags。不理解"文件"、"归档"、"进程"。
+2. **易失状态**：引擎严格管理 UI 状态但不持久化，重启即重置。持久化是业务层的责任。
+3. **提供机制，不提供策略**：提供标签匹配机制但不定义标签含义；提供 `@` 静默机制但不定义命令逻辑。
+4. **主循环纯洁性**：主循环只消耗在纯计算上，任何可能阻塞的物理操作剥离到子进程或后台线程。
+5. **模态隔离纯视觉化**：弹窗与输入覆盖只是渲染槽位临时替换，后端状态永远运转，不暂停、不快照。
+6. **结构防御属于渲染安全**：ID 去重、环截断、饱和运算、尺寸 clamp 是渲染器自保手段，不属于业务校验——业务正确性永远由脚本负责。
+
+---
+
+## 11. 性能特征
+
+| 场景 | 表现 | 机制 |
+| :--- | :--- | :--- |
+| 万级节点树滚动 | 丝滑（零 I/O） | `cached_entity_id` 防抖，内存缓存命中 |
+| 鼠标滚轮连续滚动 | 单次 fork | 批量位移合并，N 次滚动仅触发 1 次广播 |
+| 预览大文件 | UI 不卡顿 | View 命令进后台线程，竞态保护丢弃过期结果 |
+| `@` 静默切换 | < 5ms | 无 TTY 交接，无 Alternate Screen 切换 |
+| 拖拽分割线 | 60fps | 运行时 AST 重组 + 覆盖注入，无重排闪烁 |
+| 搜索过滤 | 内存级实时 | 纯内存遍历，无 I/O |
+
+已知限制：SIGUSR1 全局重载会重新执行**所有** Tree 的源命令，超大数据集请用 `stree update <窗口名>` 定向刷新。
+
+---
+
+## 12. 安装与编译
 
 ```bash
 git clone https://github.com/fajknli/stree.git
@@ -191,6 +468,8 @@ cd stree
 cargo build --release
 # 二进制位于 target/release/stree
 ```
+
+无第三方 TUI 库依赖——渲染层直接基于 `crossterm` 原语手写，主循环单线程同步，无异步运行时。设计推演见 [ARCHITECTURE.md](./ARCHITECTURE.md)。
 
 ---
 

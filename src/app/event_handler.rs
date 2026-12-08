@@ -280,10 +280,18 @@ impl Engine {
     }
     pub fn prepare_key_binding_args_keymap(&self, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
         let (cmd_template_args, is_silent) = self.key_bindings.get_keymap(keymaps, key)?;
-        let tree_name = self.get_active_tree_name()?;
-        let tree_state = if let Some(Component::Tree(t)) = self.components.get(&tree_name) { t } else { return None; };
-        let selected_entity = tree_state.get_selected_entity();
-        let (ids_str, paths_str) = self.get_target_strings(&tree_name);
+
+        // 【P1-1】绑定查找与占位符上下文解耦：无 Tree 的布局也能触发内部命令。
+        // 只有真正包含 {id}/{path} 的脚本命令才会拿到空字符串。
+        let tree_name = self.get_active_tree_name();
+        let tree_comp = tree_name.as_deref().and_then(|n| self.components.get(n));
+        let (selected_entity, ids_str, paths_str) = if let Some(Component::Tree(t)) = tree_comp {
+            let (ids, paths) = self.get_target_strings(tree_name.as_deref().unwrap());
+            (t.get_selected_entity(), ids, paths)
+        } else {
+            (None, String::new(), String::new())
+        };
+
         let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
         let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &term_width.to_string(), &term_height.to_string(), "", None);
         let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
@@ -410,7 +418,7 @@ impl Engine {
         rows: u16,
         scroll_step: u8,
     ) {
-        for (rect, name, _border, _z) in sorted_rects.iter() {
+        for (rect, name, border, _z) in sorted_rects.iter() {
             let in_x = mouse_event.column >= rect.start_col && mouse_event.column < rect.start_col + rect.width;
             let in_y = mouse_event.row >= rect.start_row && mouse_event.row < rect.start_row + rect.height;
             if !in_x || !in_y { continue; }
@@ -457,9 +465,12 @@ impl Engine {
                     let click_to_fire = if let Some(Component::Tree(t)) = self.components.get(name) { t.click_to_fire } else { false };
                     let (target_idx, clicked_id, visible_len, tree_name) =
                     if let Some(Component::Tree(t)) = self.components.get(name) {
-                        let max_rows = (rect.height as usize).saturating_sub(2);
+                        // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
+                        let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                        let max_rows = inner_h as usize;
+                        let top_offset = match border { BorderStyle::None => 0, _ => 1 };
                         let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
-                        let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row).saturating_sub(1) as usize;
+                        let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row.saturating_add(top_offset)) as usize;
                         let is_valid_click = target_idx < t.visible_ids.len();
                         let clicked_id = if is_valid_click { Some(t.visible_ids[target_idx].clone()) } else { None };
                         (target_idx, clicked_id, t.visible_ids.len(), name.to_string())

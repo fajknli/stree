@@ -28,7 +28,8 @@ pub fn draw_tree_window(
     for i in start..end {
         let id = &tree.visible_ids[i];
         let depth = tree.visible_depths[i];
-        let entity = &tree.dataset.entity_map[id];
+        // 【P2-5】IPC 坏数据防御：entity 不在 dataset 里就跳过该行，避免 panic
+        let entity = match tree.dataset.entity_map.get(id) { Some(e) => e, None => continue };
         let is_selected = tree.selected_id.as_deref() == Some(id.as_str());
 
         let mut display = String::with_capacity(depth * 2 + entity.display.len() + 5);

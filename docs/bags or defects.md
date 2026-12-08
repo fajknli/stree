@@ -1,6 +1,6 @@
-1. quit size < |@(25%,25%) area(75%,75%) floating window will reverse background's color (it will turn that bright) after quit the |@ floating window, but if |@(2%,2%) area(98%,98%) it won't reverse the color after open and quit the floating window
+1. [fixed]quit size < |@(25%,25%) area(75%,75%) floating window will reverse background's color (it will turn that bright) after quit the |@ floating window, but if |@(2%,2%) area(98%,98%) it won't reverse the color after open and quit the floating window
 
-2.
+2. [cann't fixed, record it on doc]
 
     --view "nohover:nofocus:keymap:float:HelpMenu:cat ${BIN_PATH}/HELP.md" \
     --view "nohover:CompiledView:${BIN_PATH}/brain-compile-selected {path}" \
