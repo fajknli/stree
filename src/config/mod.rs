@@ -38,6 +38,7 @@ impl BindConfig {
             ("left", "__EXPAND__"), ("h", "__EXPAND__"), ("right", "__EXPAND__"), ("l", "__EXPAND__"),
             ("g", "__TOP__"), ("G", "__BOTTOM__"),
             ("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__"),
+            ("ctrl-d", "__SCROLL_HALF_DOWN__"), ("ctrl-u", "__SCROLL_HALF_UP__"),
             ("enter", "__ENTER__"),
             ("ctrl-h", "__FOCUS_LEFT__"), ("ctrl-l", "__FOCUS_RIGHT__"),
             ("ctrl-k", "__FOCUS_UP__"), ("ctrl-j", "__FOCUS_DOWN__"),

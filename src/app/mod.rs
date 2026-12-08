@@ -74,8 +74,6 @@ pub enum InternalCommand {
     ToggleLayout(String),
     ShowLayout(String),
     HideLayout(String),
-    ScrollLeft,
-    ScrollRight,
     FocusLeft,
     FocusRight,
     FocusUp,
@@ -84,6 +82,10 @@ pub enum InternalCommand {
     CloseOverlay(String),  // 新增
     CloseTopOverlay,       // 新增
     Noop,
+    ScrollLeft,
+    ScrollRight,
+    ScrollHalfUp,
+    ScrollHalfDown,
 }
 
 impl InternalCommand {
@@ -108,6 +110,8 @@ impl InternalCommand {
             ("__HIDE_LAYOUT__", Some(name)) => Some(Self::HideLayout(name)),
             ("__SCROLL_LEFT__", None) => Some(Self::ScrollLeft),
             ("__SCROLL_RIGHT__", None) => Some(Self::ScrollRight),
+            ("__SCROLL_HALF_UP__", None) => Some(Self::ScrollHalfUp),
+            ("__SCROLL_HALF_DOWN__", None) => Some(Self::ScrollHalfDown),
             ("__FOCUS_LEFT__", None) => Some(Self::FocusLeft),
             ("__FOCUS_RIGHT__", None) => Some(Self::FocusRight),
             ("__FOCUS_UP__", None) => Some(Self::FocusUp),

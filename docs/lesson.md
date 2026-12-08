@@ -861,3 +861,826 @@ Bug 产生的根源：
 穿透是配置查找的回退：它为了让你少写配置而存在。
 最佳实践：保持当前的“穿透”机制，只在 Bookmarks 这种特殊组件里，用 __NOOP__ 拦截掉 h、l 等会引起冲突的危险键。这就是兼顾“配置简洁”与“状态安全”的终极解法！
 
+----
+
+你贴的 23 个文件已经够判断了，不需要再补源码。先给结论，再按你的三个问题逐条对齐，最后才是代码。
+
+---
+
+## 0. 一句话结论
+
+**stree 不是一个“tree 查看器”，而是一个“用 DSL 拼装终端工作台”的小框架。** 它的滚动机制不是你猜的 A/B/C 单选，而是：
+
+- **View = A**：有真正的 `scroll_offset` 状态；
+- **Tree = B**：只有 `selected_idx` 是权威，`v_scroll` 是渲染时推导出来的缓存；
+- **C 不成立**。
+
+这直接决定了半屏滚动的补丁方向：**Tree 不能只改 `v_scroll`，必须“选中项 + 视口”一起动；View 只动视口。**
+
+---
+
+## 1. 这个项目是什么（我读到的设计意图）
+
+### 1.1 数据流
+
+```
+stdin / IPC / --tree "Name:cmd"
+        │
+        ▼
+Dataset(entities, relations)
+        │
+        ▼
+TreeState(selected_idx, expanded_ids, visible_ids)
+        │  select
+        ▼
+Layout DSL ──► calc_all_rects ──► ViewState(cmd_template)
+        │                              │ async exec + PID kill
+        ▼                              ▼
+BindConfig(key → command) ──► ViewContent ──► render_all
+        │
+        ▼
+InternalCommand / shell ──► Engine 状态变更 ──► dirty + diff 渲染
+```
+
+核心对象只有五个：
+
+| 对象 | 职责 | 关键点 |
+|---|---|---|
+| `Engine` | 状态容器 + 事件编排 + 异步通道 | 所有 `impl Engine` 分散在 `mod/navigation/data_loader/event_handler` |
+| `Component` | `Tree / View / StatusBar / Input` | enum + `HashMap<String, Component>`，字符串命名 |
+| `LayoutLayer / LayoutNode` | 声明式布局 + 每帧重算 + 拖拽改 AST | 支持 FullScreen / 浮动 / z-index / Auto 高度 |
+| `BindConfig` | 按键 → 命令字符串 | 支持作用域、keymap 继承链、signal 绑定 |
+| `ui::render_all` | 双缓冲 diff + 局部刷新 | `PREV_BUFFER / CURR_BUFFER` 是 thread_local |
+
+### 1.2 为什么这样设计（我的理解）
+
+1. **配置即协议。** 布局是 DSL，按键是 `key=command`，状态栏是 `{stree_*}` 占位符，IPC 是 `@select` / `@layout-show`。整个应用本质上是一个小解释器，用户不改 Rust 就能拼出不同的工作台。代价是“字符串标识”和“加一个内部命令要改好几处”。
+
+2. **每帧重算布局。** 因为布局是运行时可变的：拖拽改尺寸、浮动窗口、图层显隐、`Auto` 高度。与其维护增量几何，不如每帧从 AST + overrides 重算一遍，终端尺寸小，成本可接受。双缓冲 diff 负责把“重算”变成“只刷变化的格子”。
+
+3. **组件用 enum + HashMap，而不是 trait object。** 因为跨组件行为太多：焦点、滚动、选中广播、脏标记。enum 的 exhaustive match 比 dynamic dispatch 更容易保证“每种组件都处理到了”。代价是 `match Component::Tree/View` 在很多地方重复。
+
+4. **预览异步 + PID 管理。** 预览命令可能很慢（bat、图片生成器），新选中项必须杀掉旧进程，否则会有孤儿进程和旧内容覆盖新内容。`cached_entity_id` + `is_loading` + `pending_view_reload` 就是为此设计的。
+
+5. **焦点防线 + pending 模式。** `is_unfocusable`、`is_hover_immune`、`focus_history`、`pending_blur`、`pending_selection_changed` 这些都是从 TUI 焦点边界里“打补丁”长出来的：hover 抢焦、StatusBar 不可聚焦、图层隐藏后恢复焦点、同一帧内多次变更合并成一次广播。
+
+**所以：设计是自洽的，取舍是清楚的。滚动是它少数还没有统一抽象的子系统。**
+
+---
+
+## 2. 回答你的三个问题
+
+### ① 现有滚动机制是什么样？
+
+**答案：View 是 A，Tree 是 B，C 不成立。**
+
+#### View：真正的视口 offset
+
+`src/app/view.rs`：
+
+```rust
+pub struct ViewState {
+    pub scroll_offset: usize,
+    pub max_offset: usize,
+    pub rect_height: u16,
+    ...
+}
+```
+
+- `update_view_rects` 每帧根据 `rect_height` 和文本行数计算 `max_offset = lines - max_rows`；
+- `render_view_comp` 渲染时再 `min(max_offset)` 收口一次；
+- 鼠标滚轮走 `scroll_target_up/down(name, n)`，**只动 `scroll_offset`**；
+- 键盘 `↑/↓` 在 View 上也是只动 `scroll_offset`（`navigation.rs` 的 `move_up/move_down`）。
+
+#### Tree：光标驱动，`v_scroll` 只是缓存
+
+`src/app/tree.rs`：
+
+```rust
+pub struct TreeState {
+    pub selected_idx: usize,
+    pub v_scroll: usize,
+    ...
+}
+```
+
+关键在 `src/ui/mod.rs` 的 `render_tree_comp`：
+
+```rust
+let max_rows = renderer.content_height() as usize;
+t.v_scroll = calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
+```
+
+而 `calc_scroll_offset` 的规则是（`src/ui/mod.rs:212`）：
+
+```rust
+if visible_count <= max_rows { return 0; }
+let max_offset = visible_count - max_rows;
+if selected_idx < current_offset {
+    selected_idx
+} else if selected_idx >= current_offset + max_rows {
+    selected_idx - max_rows + 1
+} else {
+    current_offset
+}.min(max_offset)
+```
+
+翻译成人话：
+
+- 选中项在视口上方 → 视口跳到选中项；
+- 选中项在视口下方 → 视口跳到 `selected_idx - max_rows + 1`；
+- 选中项还在视口内 → **视口保持不动**；
+- 最后 clamp 到 `max_offset`。
+
+所以 `v_scroll` 是“带迟滞的派生缓存”，不是权威状态。**你直接改 `v_scroll`，下一帧渲染会被 `calc_scroll_offset` 拉回去。** 这就是为什么 Tree 没有“只滚视口、不动选中项”的通道。
+
+#### 鼠标滚轮在 Tree/View 上语义相反
+
+`src/app/event_handler.rs` 的 `handle_content_click`：
+
+```rust
+Some(Component::Tree(_)) => {
+    ...
+    MouseEventKind::ScrollUp => { self.move_up_n(scroll_step as usize); }
+    MouseEventKind::ScrollDown => { self.move_down_n(scroll_step as usize); }
+}
+Some(Component::View(_)) => {
+    MouseEventKind::ScrollUp => { self.scroll_target_up(name, scroll_step as usize); }
+    MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usize); }
+}
+```
+
+- Tree 滚轮 → 动 **选中项**；
+- View 滚轮 → 动 **视口**。
+
+这和你推荐的“Tree 选中驱动、View 视口驱动”完全一致，所以半屏键应该沿用这个分工。
+
+---
+
+### ② 滚动语义：视口滚还是光标跳？
+
+**结论：你的推荐是对的，但 Tree 的“视口跟随”必须显式同步 `v_scroll`，不能只改 `selected_idx`。**
+
+#### 为什么只改 `selected_idx` 不够
+
+假设 `len=100`，`max_rows=27`，当前 `idx=0`，`v_scroll=0`。
+
+**朴素做法**：`selected_idx += 13` → `idx=13`，`v_scroll` 还是 0。
+
+下一帧 `calc_scroll_offset(13, 100, 27, 0)`：
+
+- `13 >= 0 + 27`？否；
+- 落入 `else` → 返回 `current_offset = 0`。
+
+结果：**高亮从第 0 行跳到第 13 行，但内容一行没滚。** 用户看到的是“光标跳了”，不是“半屏滚了”。
+
+#### 正确做法：选中项和视口同加/同减
+
+```rust
+new_idx   = clamp(idx ± half)
+candidate = clamp(v_scroll ± half)
+v_scroll  = calc_scroll_offset(new_idx, len, max_rows, candidate)
+```
+
+还是上面的例子：
+
+- `new_idx = 13`，`candidate = 13`；
+- `calc_scroll_offset(13, 100, 27, 13)`：`13 >= 13` 且 `13 < 40` → 返回 `13`。
+
+结果：内容滚上去 13 行，高亮还在屏幕第 0 行。**这才是 vim Ctrl+D 的手感。**
+
+#### 边界行为
+
+- 到底部：`idx` clamp 到 `len-1`，`v_scroll` clamp 到 `max_offset`；高亮会往屏幕下方移动，因为内容已经滚不动了。这和 vim 到底部一样。
+- 到顶部：`idx` clamp 到 0，`v_scroll` clamp 到 0。
+- `max_rows` 为 0 或列表为空：直接返回，不做任何事。
+- 搜索过滤后：`len` 用 `visible_ids.len()`，步长按过滤后的列表算，正确。
+
+#### View 的语义
+
+View 没有“选中项”概念，直接：
+
+```rust
+scroll_offset = clamp(scroll_offset ± half, 0, max_offset)
+```
+
+`max_offset` 每帧由 `update_view_rects` 根据当前 `rect_height` 和文本行数计算，所以是动态的。
+
+---
+
+### ③ 键位
+
+**Ctrl+D / Ctrl+U 默认是空的，不冲突。**
+
+默认绑定表在 `src/config/mod.rs:34`：
+
+```rust
+("q", "__EXIT__"), ("esc", "__CLOSE_TOP_OVERLAY__"),
+("tab", "__CYCLE_LAYER__"),
+("up", "__UP__"), ("k", "__UP__"), ("down", "__DOWN__"), ("j", "__DOWN__"),
+...
+("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__"),
+("enter", "__ENTER__"),
+("ctrl-h", "__FOCUS_LEFT__"), ("ctrl-l", "__FOCUS_RIGHT__"),
+("ctrl-k", "__FOCUS_UP__"), ("ctrl-j", "__FOCUS_DOWN__"),
+```
+
+- 没有 `ctrl-d` / `ctrl-u`。
+- foot 的 `Ctrl+Shift+U/D` 是另一个 `KeyEvent`：`Char('U') + CONTROL | SHIFT`，和 `Char('u') + CONTROL` 不是同一个键；`parse_key_desc` 只在 `modifiers == SHIFT` 时归一化字母大小写，`CONTROL` 不会被吃掉。所以不冲突。
+- 全屏 raw mode 下 Ctrl+D 不会触发 shell 的 EOF：stree 读的是 crossterm 事件，不是行缓冲。
+- 输入框激活时，`handle_key_event` 的 overlay 防线会丢弃全局绑定，让按键落到 `handle_input_key`，所以**在输入框里按 Ctrl+D 不会误滚**。这个现有行为刚好保护了半屏键。
+
+**加在哪**：`BindConfig::new()` 默认表 + `InternalCommand` 枚举 + `from_args` + `handle_key_event` 的 match + 一个 Engine 方法。不要写死在 `main.rs` 的事件循环里。
+
+---
+
+## 3. 哪里值得改（按优先级）
+
+### P0：直接影响这个需求
+
+**P0-1. Tree 的滚动状态是渲染时推导的，不是权威状态。**
+
+`render_tree_comp` 每帧写 `t.v_scroll`，`handle_content_click` 又独立重算一遍 offset。结果是：
+
+- 任何“程序化滚动视口”都会在下一帧被覆盖；
+- 点击映射和渲染用的 offset 可能不一致（尤其是非 Box 边框）。
+
+**建议**：把 `calc_scroll_offset` 从渲染阶段移到 update 阶段（类似 `update_view_rects`），让 `v_scroll` 成为权威字段；渲染只读不写。长期可以抽一个 `Scrollable` / `ScrollIntent` 抽象。
+
+**P0-2. 滚动逻辑重复了 6 份。**
+
+`move_up`、`move_down`、`move_up_n`、`move_down_n`、`scroll_target_up`、`scroll_target_down`，每个都是“Tree 动选中 / View 动视口”的同一段分支。半屏滚动会是第 7 份。**建议**：至少收口成一个 `scroll_focused(&mut self, amount, all_rects)` 或 `ScrollAction` 枚举，Tree/View 各实现一次。
+
+**P0-3. 鼠标滚轮在 Tree 上走的是 focus，不是 hover 目标。**
+
+`handle_content_click` 的 Tree 分支调用 `move_up_n`，而 `move_up_n` 用的是 `self.focus.current`。如果鼠标悬停的是另一个 Tree（尤其是 `no_hover` 的树），滚轮会滚错树。View 分支用的是 `scroll_target_up(name, ...)`，是正确的。**建议**：Tree 分支改成 `scroll_target_up(name, scroll_step)`。
+
+### P1：健壮性
+
+**P1-1. 无 Tree 的布局会丢失所有按键绑定。**
+
+`prepare_key_binding_args_keymap` 里：
+
+```rust
+let tree_name = self.get_active_tree_name()?;
+```
+
+如果没有任何 Tree，`get_active_tree_name()` 返回 `None`，整个绑定查找直接返回 `None`，连 `q` 都不生效。如果你支持纯 View 布局，这是个实际 bug；如果不支持，建议启动时直接报错，而不是静默失效。
+
+**P1-2. keymap 继承链在 `default` 和 `default+foo` 下行为不一致。**
+
+`get_keymaps_for`：
+
+- `keymap:default` → `[Some(comp_name), None]`；
+- `keymap:default+foo` → `[Some("foo"), None]`，**组件名作用域丢了**。
+
+如果这是有意的，建议文档化；如果不是，建议统一成 `[Some(comp_name), Some("foo"), None]`。
+
+**P1-3. 字符串引用没有启动校验。**
+
+Layout 窗口名、组件名、keymap scope 都是 `String`，写错不会编译报错，只会在运行时“没反应”。建议启动时做一次引用校验，把警告写进 `last_error` 或 statusbar。
+
+**P1-4. `handle_content_click` 的点击映射硬编码了 Box 边框。**
+
+```rust
+let max_rows = (rect.height as usize).saturating_sub(2);
+let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row).saturating_sub(1) as usize;
+```
+
+`2` 和 `1` 只对 `BorderStyle::Box` 成立；`[line]` 的纵向开销是 1，`[none]` 是 0。渲染用的是 `border.overhead()`，点击映射却硬编码，非 Box 边框下最后一行可能点不到。**建议**：统一用 `layout::content_size` 和边框的 `offset_y`。
+
+### P2：可维护性 / UX
+
+**P2-1. `InternalCommand` 加一个命令要改 4 处。**
+
+默认表、枚举、`from_args`、`handle_key_event` 的 match。命令少的时候可以接受；如果后面还要加整页滚、百分比跳转，建议用命令表或宏。
+
+**P2-2. `max_offset` 有两个来源。**
+
+`update_view_rects` 算一次，`render_view_comp` 又算一次。现在每帧都更新，所以不会出错，但属于“双源真相”。建议只留一处。
+
+**P2-3. 滚动边界没有单测。**
+
+`calc_scroll_offset` 的 0 行、选中在两端、offset 超 max、half-page 的 clamp 都值得补测试。现在只有 config 和 tree 的 select 测试。
+
+**P2-4. 没有滚动条/位置提示。**
+
+半屏滚动会让“我在列表哪里”更容易丢失。statusbar 已经暴露了 `{stree_scroll_v}`、`{stree_view_v}`、`{stree_idx}`、`{stree_visible}`，可以先把这些加到默认状态栏；长期可以在 Tree 右侧画一个简单 scrollbar。
+
+**P2-5. 小问题。**
+
+- `draw_tree_window` 直接 `tree.dataset.entity_map[id]`，IPC 坏数据可能 panic，建议 `get` + skip；
+- `h_scroll` 没有上限，滚过头会整行空白；
+- `pending_blur` 是单槽，同一帧内焦点连续变两次会丢一次 blur 信号；
+- `handle_mouse_event` 过长，z-order 命中、边缘拖拽、内容点击可以继续拆。
+
+---
+
+## 4. 半屏滚动怎么落地（设计级）
+
+### 4.1 步长
+
+```text
+content_h = 当前聚焦窗口的内容区高度
+          = rect.height - border.overhead().1
+half     = max(1, content_h / 2)
+```
+
+- LeftTree 27 行 → `half = 13`
+- Preview 19 行 → `half = 9`
+
+`content_h` 用 `layout::content_size(rect, border).1`，和 `WindowRenderer::content_height()` 完全同源；View 也可以直接用 `v.rect_height`，它就是 `inner_h`。
+
+### 4.2 分支
+
+| 组件 | 动作 |
+|---|---|
+| Tree | `new_idx = clamp(idx ± half)`；`candidate = clamp(v_scroll ± half)`；`v_scroll = calc_scroll_offset(new_idx, len, content_h, candidate)`；更新 `selected_id`；`mark_dirty` + `pending_selection_changed` |
+| View | `scroll_offset = clamp(scroll_offset ± half, 0, max_offset)`；`mark_dirty` |
+| 其他 | 直接返回 |
+
+### 4.3 事件流走一遍（do-play）
+
+```text
+Ctrl+D
+  → main.rs: event::read()
+  → Engine::handle_key_event()
+  → get_active_keymaps()            // focus → keymap 链
+  → key_bindings.get_keymap()       // 命中 ctrl-d
+  → InternalCommand::from_args()    // __SCROLL_HALF_DOWN__
+  → match → scroll_half_page(false, all_rects)
+  → Tree: idx += 13, v_scroll += 13
+  → calc_scroll_offset() 收口
+  → mark_dirty() + pending_selection_changed
+  → flush_pending_updates()
+  → broadcast_selection_changed()   // View 重新加载
+  → render_all()
+  → render_tree_comp() 使用新的 v_scroll
+```
+
+### 4.4 涉及文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/app/mod.rs` | `InternalCommand` 加 `ScrollHalfUp` / `ScrollHalfDown`；`from_args` 加两个字符串 |
+| `src/config/mod.rs` | 默认表加 `ctrl-d` / `ctrl-u` |
+| `src/app/event_handler.rs` | match 分发到 `scroll_half_page` |
+| `src/app/navigation.rs` | 实现 `scroll_half_page` |
+
+### 4.5 验收清单
+
+1. 树展开到 >27 行，聚焦 Tree，按一次 Ctrl+D：
+   - 高亮索引 +13；
+   - 视口 offset +13；
+   - 高亮在屏幕上的行号不变（除非接近底部）。
+2. 连续按 Ctrl+D 到底：
+   - 高亮停在最后一项；
+   - 视口停在 `max_offset`；
+   - 再按不动。
+3. Ctrl+U 反向，到顶后不动。
+4. 聚焦 Preview（19 行），按 Ctrl+D：
+   - 内容上移 9 行；
+   - Tree 选中项不变。
+5. 打开搜索输入框，按 Ctrl+D：
+   - 不滚动，输入框正常接收/忽略按键。
+6. 缩放终端：
+   - 下一次 Ctrl+D 使用新的 `half`。
+7. 搜索过滤后：
+   - 步长按过滤后的列表长度算。
+
+---
+
+## 5. 最后才是代码
+
+下面是最小补丁，按顺序贴。
+
+### 5.1 `src/app/mod.rs` — 加内部命令
+
+在 `enum InternalCommand` 里，`ScrollRight` 后面加：
+
+```rust
+    ScrollLeft,
+    ScrollRight,
+    ScrollHalfUp,
+    ScrollHalfDown,
+```
+
+在 `impl InternalCommand` 的 `from_args` 里，`__SCROLL_RIGHT__` 后面加：
+
+```rust
+            ("__SCROLL_LEFT__", None) => Some(Self::ScrollLeft),
+            ("__SCROLL_RIGHT__", None) => Some(Self::ScrollRight),
+            ("__SCROLL_HALF_UP__", None) => Some(Self::ScrollHalfUp),
+            ("__SCROLL_HALF_DOWN__", None) => Some(Self::ScrollHalfDown),
+```
+
+### 5.2 `src/config/mod.rs` — 加默认键
+
+在 `BindConfig::new()` 的 `defaults` 里，`("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__")` 后面加：
+
+```rust
+            ("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__"),
+            ("ctrl-d", "__SCROLL_HALF_DOWN__"), ("ctrl-u", "__SCROLL_HALF_UP__"),
+```
+
+### 5.3 `src/app/event_handler.rs` — 分发
+
+在 `handle_key_event` 的 `InternalCommand` match 里，`ScrollRight` 后面加：
+
+```rust
+                    InternalCommand::ScrollLeft => self.scroll_left(),
+                    InternalCommand::ScrollRight => self.scroll_right(),
+                    InternalCommand::ScrollHalfUp => self.scroll_half_page(true, all_rects),
+                    InternalCommand::ScrollHalfDown => self.scroll_half_page(false, all_rects),
+```
+
+### 5.4 `src/app/navigation.rs` — 实现
+
+在 `scroll_target_down` 后面、`impl Engine` 结束前加：
+
+```rust
+    /// 半屏滚动：
+    /// - Tree：vim 式光标跳 + 视口同步，尽量保持选中项的屏幕行不变
+    /// - View：纯视口滚动
+    pub fn scroll_half_page(
+        &mut self,
+        up: bool,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)],
+    ) {
+        self.last_error = None;
+
+        let focused_name = match &self.focus.current {
+            Focus::Component(n) => n.clone(),
+            Focus::None => return,
+        };
+
+        // 与 WindowRenderer::content_height() 同源：rect.height - 边框纵向开销
+        let content_h = all_rects.iter()
+            .find(|(_, n, _, _)| n == &focused_name)
+            .map(|(rect, _, border, _)| crate::layout::content_size(rect, *border).1 as usize)
+            .unwrap_or(0);
+        if content_h == 0 { return; }
+
+        let half = (content_h / 2).max(1);
+        let is_tree = matches!(self.components.get(&focused_name), Some(Component::Tree(_)));
+
+        if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
+            let len = t.visible_ids.len();
+            if len == 0 { return; }
+
+            let max_offset = len.saturating_sub(content_h);
+            let base = t.selected_idx.min(len - 1);
+            let new_idx = if up {
+                base.saturating_sub(half)
+            } else {
+                (base + half).min(len - 1)
+            };
+            let candidate = if up {
+                t.v_scroll.saturating_sub(half)
+            } else {
+                t.v_scroll.saturating_add(half).min(max_offset)
+            };
+
+            t.selected_idx = new_idx;
+            t.selected_id = Some(t.visible_ids[new_idx].clone());
+            // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
+            t.v_scroll = crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate);
+        } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
+            if up {
+                v.scroll_offset = v.scroll_offset.saturating_sub(half);
+            } else {
+                v.scroll_offset = v.scroll_offset.saturating_add(half).min(v.max_offset);
+            }
+        } else {
+            return;
+        }
+
+        self.mark_dirty(&focused_name);
+        if is_tree {
+            self.pending_selection_changed = Some(focused_name);
+        }
+    }
+```
+
+### 5.5 顺手可修（可选，不属于半屏滚动）
+
+`src/app/event_handler.rs` 的 Tree 滚轮分支，把 `move_up_n` / `move_down_n` 改成 hover 目标：
+
+```rust
+MouseEventKind::ScrollUp => { self.scroll_target_up(name, scroll_step as usize); }
+MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usize); }
+```
+
+这样 Tree 和 View 的滚轮语义一致：**滚谁动谁**，不会因为 `no_hover` 或鼠标没移动而滚错树。
+
+---
+
+### 总结
+
+- 你的三个判断里，**① 需要修正**：Tree 是 B，不是 A；`v_scroll` 是渲染缓存，不是权威 offset。
+- **② 完全正确**：Tree 光标跳 + 视口同步，View 纯视口滚；但 Tree 必须同时改 `selected_idx` 和 `v_scroll`，否则只是高亮跳。
+- **③ 正确**：Ctrl+D / Ctrl+U 空闲，加在配置默认表 + `InternalCommand` + `handle_key_event` + `Engine` 方法即可。
+- 补丁本身很小（4 个文件），但它暴露了滚动子系统“双轨制 + 渲染期写状态 + 6 份重复逻辑”的债。半屏滚动可以先这么落地，后续建议按 P0-1 / P0-2 做一次收口。
+
+---
+
+先回应你的设计前提：**“不想把 stree 做成状态机，逻辑在脚本里，stree 只负责渲染”**——这个前提很重要，它直接改变了几条建议的优先级。下面我按“只修 correctness bug 和 cheap wins，不做架构纯洁性重构”来评估，没有一条建议要求你把 stree 改成状态机。
+
+## 总表
+
+| # | 项目 | 结论 | 工作量 | 一句话理由 |
+|---|---|---|---|---|
+| 1 | 每帧重算 AST + overrides | 不做 | 0 | 现状合理，你也不想动 overrides |
+| 2 | Tree 滚动权威状态 | 不做 | 0 | 当前“selection 权威 + viewport 派生”符合渲染层定位 |
+| 3 | 统一 7 份滚动逻辑 | 看路线图 | 30-60 分钟 / 1-2 小时 | 只有还要加滚动命令才值得 |
+| 4 | 鼠标滚轮走 hover | 已修 | — | 正确 |
+| 5 | 无 Tree 布局丢按键 | 修 | 15 分钟 | 真实的 correctness bug |
+| 6 | keymap 继承不一致 | 修，先定优先级 | 15-30 分钟 | 组件名作用域只在 default 时生效 |
+| 7 | 启动引用校验 | 看用户群 | 30-60 分钟 | 自己用可延后，给别人用值得做 |
+| 8 | 点击映射硬编码 Box | 修 | 20-30 分钟 | `[line]`/`[none]` 下会点错行 |
+| 9 | InternalCommand 改 4 处 | 不做 | — | 显式、类型安全，不是坏味道 |
+| 10 | max_offset 双源 | 修 | 10 分钟 | 保留 ViewState，渲染器只读 |
+| 11 | 滚动边界单测 | 延后 | 20-30 分钟 | 下次动滚动时顺手补 |
+| 12 | 滚动条 | 先不做 | 1-2 小时 | 先用 statusbar 占位符 |
+| 13 | 小问题 | 只修 panic | 5 分钟 | 其他按需 |
+
+---
+
+## 1. 每帧重算 AST + overrides
+
+**同意，不做。** 我那段是在解释“为什么你现在的设计是合理的”，不是建议改。AST + overrides 的增量维护只会增加复杂度，终端尺寸下每帧重算的成本可以接受。保持现状。
+
+---
+
+## 2. P0-1：Tree 滚动要不要变成权威状态？
+
+**不需要。你现在的模型已经是“权威 selection + 派生 viewport”的混合体，只是没有命名。**
+
+准确地说：
+
+- `selected_idx` 是唯一权威；
+- `v_scroll` 在**选中项可见的范围内**是权威的——渲染器的 `calc_scroll_offset` 会保持它不动；
+- 一旦选中项跑出视口，渲染器才把它纠正回来。
+
+所以它不是“纯派生”，也不是“纯权威”，而是“**有约束的权威**”：约束就是“选中项必须可见”。
+
+半屏补丁里写 `v_scroll`，本质是给渲染器一个 hint：“我想让内容滚半屏”。只要选中项还在视口内，渲染器就会尊重这个 hint；如果不在，它会覆盖。**这不是第二个真相，因为渲染器永远有权纠正它。**
+
+你问“能不能既渲染时推导，又是权威状态”——可以，而且你现在就是这样。不需要再加状态，只需要把这个不变量写清楚：
+
+> `v_scroll` 是一个“受 selection 约束的视口缓存”：selection 可见时它说了算，selection 不可见时渲染器纠正它。
+
+**唯一要注意的**：半屏滚动的手感依赖 `calc_scroll_offset` 的“可见就保持”策略。如果以后你把它改成“始终把选中项居中”，半屏的手感就会变。建议在 `calc_scroll_offset` 旁边加一句注释，说明半屏滚动依赖这个 hysteresis。
+
+什么时候才需要真正的权威 viewport？只有两种情况：
+
+1. 你要“不动选中项、只滚视口”（但你已经选择 Tree 选中驱动，所以不需要）；
+2. 你要外部 IPC `@scroll` 直接控制视口（这是新 feature，不是现在的债）。
+
+**结论：保持现状，补注释即可。**
+
+---
+
+## 3. P0-2：统一 7 份滚动逻辑，值不值得？
+
+**先看它到底重复在哪。**
+
+现在这 7 个方法的骨架完全一样：
+
+1. 取目标组件（聚焦的，或指定的 name）；
+2. 如果是 Tree → 动 `selected_idx` / `v_scroll`；
+3. 如果是 View → 动 `scroll_offset`；
+4. `mark_dirty`；
+5. Tree 的话设置 `pending_selection_changed`。
+
+区别只有三个维度：**目标是谁**（focused / named）、**动多少**（1 行 / n 行 / 半屏）、**组件类型**（Tree / View）。
+
+**统一方案**大概是一个 `ScrollAmount`（`Lines(n)` 或 `HalfPage`）加一个 `scroll_component(name, amount, all_rects)`。`move_up` 就是 `Lines(1)`，`move_up_n` 就是 `Lines(n)`，`scroll_target_*` 就是指定 name，`scroll_half_page` 就是 `HalfPage`。
+
+**工作量**：
+
+- 全量统一：约 1-2 小时，改动 100-150 行，风险中低（每条路径都能手动测）。
+- 轻量方案：只抽一个私有 helper，公开方法保留为 thin wrapper，约 30-60 分钟。
+
+**值不值得**：
+
+- 如果你后面还会加**整页滚、百分比跳转、平滑滚动**，值得现在统一，否则第 8、第 9 份复制会继续长。
+- 如果半屏是最后一个滚动命令，**不值得**。每份复制只有 10-20 行，维护成本可控。
+- 你的哲学是“引擎薄、逻辑在脚本”，所以我不建议为了 DRY 做大重构。**轻量 helper 就够了，甚至可以不动。**
+
+**结论：看路线图；不急。**
+
+---
+
+## 4. P0-3：鼠标滚轮走 hover
+
+**你修对了。** 改成 `scroll_target_up(name, ...)` / `scroll_target_down(name, ...)` 之后：
+
+- 滚轮动的是鼠标下面的那棵树，不是聚焦的那棵；
+- `scroll_target_*` 会给 named tree 设置 `pending_selection_changed`，所以会触发预览刷新——这是 selection-driven 的预期行为；
+- 和 View 分支的 `scroll_target_*` 语义一致了。
+
+点击映射的 border 问题还在，见下面第 8 点。
+
+---
+
+## 5. P1-1：无 Tree 布局会丢失所有按键绑定
+
+**你的直觉是对的：keybinding 应该独立于 layout。当前代码是“查找绑定”和“构建占位符上下文”耦合了。**
+
+具体来说：
+
+- `get_keymap` 本身不需要 Tree；
+- 但 `prepare_key_binding_args_keymap` 在查到绑定之后，用 `get_active_tree_name()?` 去构建 `{id}` / `{path}` 的上下文；
+- 那个 `?` 在没有 Tree 时返回 `None`，导致**整个绑定被丢弃**，连 `q`、`tab`、`ctrl-d` 都不工作。
+
+这不是设计意图，是实现上的 accidental coupling。
+
+**正确做法**：先查绑定，再**可选地**构建上下文。没有 Tree 就用空字符串。只有真正用到 `{id}` / `{path}` 的命令会拿到空值；`q` / `tab` / `ctrl-d` 这种不需要选中项的命令应该正常工作。
+
+**工作量**：约 15 分钟。**值得修，这是 correctness bug。**
+
+---
+
+## 6. P1-2：keymap 继承链
+
+你定义的语义很清楚，我复述一遍：
+
+- 未设置 / `keymap:default` → 默认表；
+- `keymap:foo` → 从零开始的新 keymap，清空默认绑定；
+- `keymap:default+foo` → 以 default 为基础，foo 覆盖冲突键，foo 不用重写通用 motion。
+
+这个模型是自洽的。当前代码**基本符合**，但有一个不一致：
+
+- `keymap:default` 会把“组件名作用域”放进链里；
+- `keymap:default+foo` 和 `keymap:foo` 都不会。
+
+结果是：同一个组件，换成 `keymap:default+foo` 之后，`ComponentName:key=...` 这种绑定可能突然失效。
+
+**你需要先决定一件事**：组件名作用域是“默认表的一部分”，还是一个独立的 local layer？
+
+我建议把它当作**独立的 local layer，永远优先**，因为它最具体：
+
+- `keymap:default` → 组件名 > 全局默认；
+- `keymap:foo` → 组件名 > foo；
+- `keymap:default+foo` → 组件名 > foo > 全局默认。
+
+这样三种写法的行为一致，而且“foo 覆盖 default 冲突键”的语义也成立。
+
+**工作量**：约 15-30 分钟。**值得统一，但先定优先级。**
+
+---
+
+## 7. P1-3：启动引用校验
+
+**不是校验引号，是校验“名字对不对得上”。**
+
+引号丢失是 `split_args` / `parse_binding` 的事；现在 invalid binding 会被静默忽略，那是另一个小问题。
+
+我说的是这些情况：
+
+- `--layout "area(30%):LeftTree"`，但组件叫 `--tree "Tree:..."` → 窗口名 `LeftTree` 没有对应组件，渲染出来是空的或者没反应；
+- `--tree "keymap:foo:..."`，但没有任何 `--on "foo:..."` 绑定 → foo 是空 keymap，这棵树没有按键；
+- `--on "TreeA:enter=..."`，但组件叫 `Tree` → 绑定永远不会触发；
+- statusbar 写了 `{stree_xxx}`，但 metrics 里没有这个键 → 显示原样字符串。
+
+这些现在都是“静默失效”，排查起来很烦。启动时扫一遍，把警告放进 `last_error` 或 statusbar，成本约 30-60 分钟。
+
+**值不值得**：如果配置只你自己维护，可以延后；如果给别人用，值得做。
+
+---
+
+## 8. P1-4：点击映射硬编码 Box 边框
+
+**对，应该跟 border 走，不该硬编码。**
+
+现在 `handle_content_click` 里：
+
+- `max_rows = rect.height - 2`，只对 `Box` 成立；
+- `target_idx = ... saturating_sub(1)`，只对有 1 行上边框的 `Box` / `Line` 成立。
+
+但渲染器用的是 `border.overhead()`：
+
+- `Box` → 纵向开销 2，顶部偏移 1；
+- `Line` → 纵向开销 1，顶部偏移 1；
+- `None` → 纵向开销 0，顶部偏移 0。
+
+所以 `[line]` 下最后一行可能点不到，`[none]` 下会错两行。
+
+**正确做法**：
+
+- 内容高度用 `rect.height - border.overhead().1`；
+- 顶部偏移用 `Box | Line => 1, None => 0`（就是 `WindowRenderer` 的 `offset_y`）；
+- 最好抽一个 `border_metrics(border)` 给渲染和点击共用，避免下次又写一遍。
+
+**工作量**：约 20-30 分钟。**值得修，这是 correctness bug。**
+
+---
+
+## 9. P2-1：InternalCommand 加一个命令要改 4 处
+
+**这不是 bad smell，是扩展成本。**
+
+“命令表”就是一个 `(字符串, 函数)` 的列表，加命令只加一行；“宏”就是用 `macro_rules!` 同时生成 enum、`from_args` 和 match，少写重复代码。
+
+但代价是：
+
+- 命令表失去 enum 的 exhaustive check，新增变体时编译器不会提醒你漏了哪个 match；
+- 宏增加一层抽象，调试和阅读成本更高。
+
+你的项目是“脚本驱动逻辑”，内部命令集应该保持很小。4 处编辑是**显式、类型安全**的成本，比引入宏更合适。等内部命令超过大约 20 个，再考虑命令表。
+
+**结论：不做。**
+
+---
+
+## 10. P2-2：max_offset 保留哪一个？
+
+**保留 `ViewState.max_offset`，在 `update_view_rects` 里更新，渲染器只读它。**
+
+理由：
+
+- `move_down_n` / `scroll_target_down` 在**渲染之前**就需要 clamp，所以状态必须留在 `ViewState`；
+- `update_view_rects` 每帧在事件处理之前运行，拥有布局真相；
+- 渲染器应该是纯消费者，不应该自己再推导一遍。
+
+如果担心 stale，渲染器可以保留一个防御性的 `min`，但不要从零重算。这样双源变单源，行为不变。
+
+**工作量**：约 10 分钟。**值得做，小清理。**
+
+---
+
+## 11. P2-3：滚动边界单测
+
+**可以延后，但半屏补丁是好时机，因为数学还在你脑子里。**
+
+如果补，建议 3-4 个用例：
+
+- `calc_scroll_offset`：0 行、选中在顶部、选中在底部、offset 超过 max；
+- half-page：27 → 13、19 → 9、顶部/底部 clamp、空列表。
+
+**工作量**：约 20-30 分钟。**不急，但很便宜。**
+
+---
+
+## 12. P2-4：滚动条 / 位置提示
+
+**先不做滚动条，用 statusbar 占位符最便宜。**
+
+你已经有：
+
+- `{stree_scroll_v}`：树的视口 offset；
+- `{stree_view_v}`：View 的 offset；
+- `{stree_idx}` / `{stree_visible}`：选中位置 / 可见总数。
+
+把这些放进 statusbar，用户就能知道“我在哪里”，成本几乎为 0。
+
+如果以后真要做滚动条：
+
+- **位置**：内容区最右 1 列最简单；画在 border 上会和拖拽、边框字符冲突，不建议。
+- **显示条件**：只在 `len > max_rows` 时显示，短内容不浪费那一列。
+- **配置**：用组件前缀 `scrollbar:`，和 `nohover:` / `nofocus:` 一致；默认关闭，opt-in。放在 layout DSL 的 `[scrollbar]` 也可以，但 layout 是几何，组件行为放组件前缀更合适。
+- **工作量**：约 1-2 小时（Tree + View + 配置 + 测试）。
+
+**结论：先用 statusbar；用户真的迷路再加。**
+
+---
+
+## 13. P2-5：那些小问题，哪些该修？
+
+逐个说：
+
+- **`draw_tree_window` 直接 `entity_map[id]`**：**修**。5 分钟，`get` + skip，防止 IPC 坏数据 panic。虽然 `visible_ids` 正常情况下和 dataset 同源，但防御成本太低，没理由不修。
+- **`h_scroll` 没有上限**：**小修或延后**。至少在 selection change / reload 时 reset Tree 的 `h_scroll`（View 已经在 `broadcast_selection_changed` 里 reset 了，Tree 没有）。或者 clamp 到最长可见行宽度。低优先级，不影响正确性，只是滚过头会空白。
+- **`pending_blur` 单槽**：**看情况**。只有你大量使用 `blur=` 信号时才值得改成 `VecDeque`；否则同一帧内焦点连续变两次的概率很低，不动也没事。
+- **`handle_mouse_event` 过长**：**不要为了 cosmetic 拆**。现在的 `handle_drag_motion` / `handle_content_click` / `handle_mouse_hover` 已经把主要职责分开了，剩下的是 z-order 命中和拖拽初始化，继续拆收益不大。除非你要加更多鼠标功能。
+
+**结论：只修 panic；其他按需。**
+
+---
+
+## 按你的设计前提，最小集
+
+**必做（correctness）：**
+
+1. P1-1：无 Tree 时不要丢绑定；
+2. P1-4：点击映射跟 border 走；
+3. P2-5 的 `entity_map[id]` panic。
+
+**顺手（cheap win）：**
+
+4. P1-2：统一 keymap 优先级；
+5. P2-2：`max_offset` 单源。
+
+**不做：**
+
+- P0-1 权威 viewport；
+- P0-2 大统一；
+- P2-1 命令表 / 宏；
+- P2-4 滚动条（先用 statusbar）。
+
+**延后：**
+
+- P2-3 单测（下次动滚动时补）。
+
+你的“逻辑在脚本、stree 只渲染”的前提是对的。**P0-1 不是债，而是这个前提的自然结果**；真正需要修的是那些“名字对不上”和“border 假设”的 correctness bug，而不是把引擎改成状态机。

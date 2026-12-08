@@ -72,6 +72,8 @@ impl Engine {
                     InternalCommand::HideLayout(name) => self.set_layout_visible(&name, false),
                     InternalCommand::ScrollLeft => self.scroll_left(),
                     InternalCommand::ScrollRight => self.scroll_right(),
+                    InternalCommand::ScrollHalfUp => self.scroll_half_page(true, all_rects),
+                    InternalCommand::ScrollHalfDown => self.scroll_half_page(false, all_rects),
                     InternalCommand::CycleLayer => self.cycle_layer(all_rects),
                     InternalCommand::FocusLeft => self.focus_direction("left", all_rects),
                     InternalCommand::FocusRight => self.focus_direction("right", all_rects),
@@ -507,8 +509,8 @@ impl Engine {
                                 }
                             }
                         }
-                        MouseEventKind::ScrollUp => { self.move_up_n(scroll_step as usize); }
-                        MouseEventKind::ScrollDown => { self.move_down_n(scroll_step as usize); }
+                        MouseEventKind::ScrollUp => { self.scroll_target_up(name, scroll_step as usize); }
+                        MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usize); }
                         MouseEventKind::Up(_) => {
                             self.drag.resize_target = None;
                             self.mark_dirty(&tree_name);

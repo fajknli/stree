@@ -400,4 +400,66 @@ impl Engine {
             self.mark_dirty(name);
         }
     }
+
+    /// 半屏滚动：
+    /// - Tree：vim 式光标跳 + 视口同步，尽量保持选中项的屏幕行不变
+    /// - View：纯视口滚动
+    pub fn scroll_half_page(
+        &mut self,
+        up: bool,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)],
+    ) {
+        self.last_error = None;
+
+        let focused_name = match &self.focus.current {
+            Focus::Component(n) => n.clone(),
+            Focus::None => return,
+        };
+
+        // 与 WindowRenderer::content_height() 同源：rect.height - 边框纵向开销
+        let content_h = all_rects.iter()
+            .find(|(_, n, _, _)| n == &focused_name)
+            .map(|(rect, _, border, _)| crate::layout::content_size(rect, *border).1 as usize)
+            .unwrap_or(0);
+        if content_h == 0 { return; }
+
+        let half = (content_h / 2).max(1);
+        let is_tree = matches!(self.components.get(&focused_name), Some(Component::Tree(_)));
+
+        if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
+            let len = t.visible_ids.len();
+            if len == 0 { return; }
+
+            let max_offset = len.saturating_sub(content_h);
+            let base = t.selected_idx.min(len - 1);
+            let new_idx = if up {
+                base.saturating_sub(half)
+            } else {
+                (base + half).min(len - 1)
+            };
+            let candidate = if up {
+                t.v_scroll.saturating_sub(half)
+            } else {
+                t.v_scroll.saturating_add(half).min(max_offset)
+            };
+
+            t.selected_idx = new_idx;
+            t.selected_id = Some(t.visible_ids[new_idx].clone());
+            // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
+            t.v_scroll = crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate);
+        } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
+            if up {
+                v.scroll_offset = v.scroll_offset.saturating_sub(half);
+            } else {
+                v.scroll_offset = v.scroll_offset.saturating_add(half).min(v.max_offset);
+            }
+        } else {
+            return;
+        }
+
+        self.mark_dirty(&focused_name);
+        if is_tree {
+            self.pending_selection_changed = Some(focused_name);
+        }
+    }
 }
