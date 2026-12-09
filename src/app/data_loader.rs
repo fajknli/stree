@@ -179,6 +179,7 @@ impl Engine {
                 crate::signal::request_quit();
                 true
             }
+            "@ping" => true,
             "@layout-reset" => {
                 self.window_rect_overrides.clear();
                 self.auto_overrides.clear();

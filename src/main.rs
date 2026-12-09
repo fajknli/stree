@@ -1,11 +1,27 @@
 // src/main.rs
+//
+// v1 daemon + attach 增量（对照原文件的改动点）：
+// 1. `--daemon <key>`：父进程拉起 setsid 子进程，等注册表出现可 ping 的条目后退出（透传退出码）；
+//    子进程跳过 stdin、无 TTY、跑 daemon 专用主循环。
+// 2. `stree attach <key>`：投影——把当前终端变成 daemon 的屏幕
+//    （键盘/resize 上行，渲染帧下行；Ctrl-Q 本地脱离）。
+// 3. `stree ls`：读注册表 + ping 探活。
+// 4. `stree update --key <key>`：从注册表解析 sock，跨 shell 操作 daemon。
+// 5. 前台路径一行未动。
+//
+// v1 为什么不动渲染结构（对照源码核实，2a 手术推迟到 Phase 3 多投影时再做）：
+// - buffer.rs diff_and_flush 每帧开头强制 SGR 复位 → 帧自带对齐能力；
+// - ui/mod.rs render_all 在 prev_rects 为空时 force_full → 新投影 = 清 prev_rects 即全量帧；
+// - CURR/PREV buffer 尺寸不符自动重建 → 投影 resize 后布局/缓冲自愈。
 
 mod app;
+mod attach; // ← 新增
 mod config;
 mod exec;
 mod ipc;
 mod layout;
 mod protocol;
+mod registry; // ← 新增
 mod search;
 mod signal;
 mod style;
@@ -66,27 +82,59 @@ struct Cli {
     scroll_step: u8,
     #[arg(long, default_value_t = 1000)]
     max_lines: usize,
+
+    /// 无头守护模式：以 key 注册到注册表。父进程等 daemon 就绪后退出（退出码透传）。
+    /// 数据集必须由 --tree "Name:cmd" 提供（daemon 跳过 stdin）。
+    #[arg(long = "daemon")]
+    daemon: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    Update { target: String },
+    Update {
+        target: String,
+        /// 指定 daemon key（从注册表解析 sock）；不指定则用 $STREE_SOCK
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// 列出注册表中的 stree 实例（ping 探活）
+    Ls,
+    /// 投影：连上 daemon，把当前终端变成它的屏幕
+    Attach {
+        key: String,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Update { target }) = cli.command {
-        return ipc::run_ctrl_command(&target);
+    if let Some(Commands::Update { target, key }) = cli.command {
+        return ipc::run_ctrl_command(&target, key.as_deref());
+    }
+    if let Some(Commands::Ls) = cli.command {
+        return cmd_ls();
+    }
+    if let Some(Commands::Attach { key }) = cli.command {
+        return attach::run_attach_client(&key);
     }
 
+    // ---- daemon 拆分：父进程只负责拉起 + 等就绪 + 透传退出码；子进程真正当 daemon ----
+    if let Some(key) = cli.daemon.clone() {
+        if std::env::var("STREE_DAEMON_CHILD").is_err() {
+            return spawn_daemon_and_wait(&key);
+        }
+    }
+    let daemon_key: Option<String> = cli.daemon.clone();
+
     let original_hook = std::panic::take_hook();
+    let hook_key = daemon_key.clone();
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = terminal::disable_raw_mode();
         let _ = stdout().execute(DisableMouseCapture);
         let _ = stdout().execute(terminal::LeaveAlternateScreen);
         let _ = stdout().execute(crossterm::cursor::Show);
         if let Ok(sock_path) = std::env::var("STREE_SOCK") { let _ = std::fs::remove_file(sock_path); }
+        if let Some(k) = &hook_key { let _ = registry::remove(k, std::process::id()); }
         original_hook(panic_info);
     }));
 
@@ -106,7 +154,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let key_bindings = config::BindConfig::parse(&cli.ons);
 
-    let full_dataset = if std::io::stdin().is_terminal() {
+    // 【daemon 修复】无头模式跳过 stdin：nohup / ssh 无终端 / 管道未关闭的父进程
+    // 会让 read_to_string 永久阻塞。数据集一律由 --tree "Name:cmd" 提供（照旧同步执行，与前台一致）。
+    let full_dataset = if daemon_key.is_some() {
+        protocol::Dataset::new()
+    } else if std::io::stdin().is_terminal() {
         protocol::Dataset::new()
     } else {
         let mut input = String::new();
@@ -139,6 +191,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !focused_name.is_empty() {
             engine.select_id(&focused_name, id);
         }
+    }
+
+    // ---- daemon 分支：无 TTY；注册表条目在 Engine 就绪后才写入 ----
+    if let Some(key) = &daemon_key {
+        let attach_server = attach::AttachServer::new()?;
+        registry::register(&registry::Entry {
+            key: key.clone(),
+            pid: std::process::id(),
+            sock: ipc_server.socket_path.clone(),
+            attach_sock: attach_server.socket_path.clone(),
+            started_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        })?;
+        return run_daemon_loop(engine, ipc_server, style_engine, attach_server, key);
     }
 
     stdout().execute(terminal::EnterAlternateScreen)?;
@@ -373,6 +441,197 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(app::Component::Tree(t)) = engine.components.get(name) {
             if let Some(id) = &t.selected_id { println!("{}", id); }
         }
+    }
+    Ok(())
+}
+
+// ============================================================
+// daemon 侧（新增，前台代码一行未动）
+// ============================================================
+
+/// 父进程：setsid 拉起子进程，等它注册并可 ping，然后退出（透传退出码）。
+/// 幂等：同 key 已有活实例时直接成功返回。
+fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if registry::lookup_alive(key)?.is_some() {
+        println!("[stree-daemon] '{}' already running", key);
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(&exe);
+    for arg in std::env::args_os().skip(1) {
+        cmd.arg(arg);
+    }
+    cmd.env("STREE_DAEMON_CHILD", "1")
+        .stdin(std::process::Stdio::null());
+
+    // setsid：脱离 controlling terminal。tmux kill-session 的 SIGHUP 传不到子进程。
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn()?;
+
+    // 就绪判定 = 注册表条目 ping 得通（即 Engine 已就绪）。
+    // 慢数据源可放大：STREE_DAEMON_READY_TIMEOUT=120（秒）。
+    let ready_timeout: u64 = std::env::var("STREE_DAEMON_READY_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    let started = std::time::Instant::now();
+
+    loop {
+        if registry::lookup_alive(key)?.is_some() {
+            // daemon 已注册且可达；父进程退出，子进程由 init 接管。
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            // 子进程先死（参数错/解析失败/源命令失败）：透传退出码
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        if started.elapsed() > Duration::from_secs(ready_timeout) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "[stree-daemon] '{}' 未在 {}s 内完成注册（数据源太慢可设 STREE_DAEMON_READY_TIMEOUT）",
+                key, ready_timeout
+            ).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// daemon 主循环：前台循环的变体。
+/// 与前台的差异只有三处：
+/// 1. 无 crossterm::terminal::size() —— 尺寸来自投影上报（v1 默认 80x24）；
+/// 2. 无 event::poll —— 键盘来自投影上行，在布局真相算完之后处理（与前台事件位置对应）；
+/// 3. 渲染输出装帧下发（attach），无投影时丢弃。
+fn run_daemon_loop(
+    mut engine: app::Engine,
+    ipc_server: ipc::IpcServer,
+    style_engine: style::StyleEngine,
+    mut attach: attach::AttachServer,
+    daemon_key: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // v1 默认虚拟尺寸；投影 attach 后由其上报的真实尺寸覆盖
+    let mut columns: u16 = 80;
+    let mut rows: u16 = 24;
+    engine.prev_term_size = (columns, rows);
+    engine.mark_all_dirty();
+
+    // 帧输出桶：渲染字节先落这里，再由 AttachServer 装帧下发
+    let mut frame_out: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+    'main_loop: loop {
+        if signal::check_and_clear_quit() { break 'main_loop; }
+
+        if signal::check_and_clear_reload() {
+            engine.overlay_stack.clear();
+            engine.trigger_reload();
+        }
+
+        ipc_server.try_accept_and_process(|target, data| {
+            engine.handle_ipc_update(target, data, columns, rows);
+        });
+
+        engine.drain_async_channels(columns, rows);
+
+        // ---- attach：收新投影 + 上行消息 ----
+        if attach.accept_pending() {
+            // 新投影终端是空屏：清 prev_rects → 本次渲染强制全量帧（ui/mod.rs force_full 路径）
+            engine.prev_rects.clear();
+        }
+        let (mut pending_keys, resize) = attach.drain_upstream();
+        if let Some((c, r)) = resize {
+            if c > 0 && r > 0 && (c, r) != (columns, rows) {
+                // 与前台 resize 路径逐行对应（原主循环 L172-177）
+                columns = c;
+                rows = r;
+                engine.window_rect_overrides.clear();
+                engine.prev_term_size = (columns, rows);
+                engine.prev_rects.clear();
+                engine.mark_all_dirty();
+            }
+        }
+
+        // ==========================================
+        // 布局系统：与前台逐行对应
+        // ==========================================
+        engine.precalculate_auto_sizes(rows);
+        let mut all_rects = engine.calc_all_rects(columns, rows);
+        engine.rebuild_draggable_edges(columns, rows);
+        engine.process_drag_frame(&mut all_rects, columns, rows);
+
+        let mut view_rects_info = std::collections::HashMap::new();
+        for (rect, name, border, _z) in all_rects.iter() {
+            if let Some(app::Component::View(_)) = engine.components.get(name) {
+                let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
+            }
+        }
+        engine.update_view_rects(view_rects_info);
+
+        // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
+        for k in pending_keys.drain(..) {
+            if engine.handle_key_event(&k, &all_rects, columns, rows) {
+                break 'main_loop;
+            }
+        }
+
+        // 与前台一致：事件/数据更新可能清过 prev_rects，渲染前重算布局真相
+        if engine.prev_rects.is_empty() {
+            all_rects = engine.calc_all_rects(columns, rows);
+        }
+
+        engine.expire_status_messages();
+        engine.flush_pending_updates(columns, rows);
+        engine.update_status_bars(columns, rows, &all_rects);
+        engine.process_async_view_updates(columns, rows);
+        engine.initialize_if_needed(columns, rows);
+
+        let mut ctx = ui::RenderCtx {
+            engine: &mut engine,
+            style_engine: &style_engine,
+            term_size: ui::TermSize { columns, rows },
+        };
+        frame_out.clear();
+        ui::render_all(&mut ctx, &all_rects, &mut frame_out)?;
+
+        // 帧下发（无投影时内部直接返回；空转帧被过滤）
+        attach.send_frame(&frame_out);
+
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    // 清理：socket + attach socket + 注册表条目
+    let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
+    attach.cleanup();
+    let _ = registry::remove(daemon_key, std::process::id());
+    Ok(())
+}
+
+/// `stree ls`：注册表全量 + ping 探活。
+fn cmd_ls() -> Result<(), Box<dyn std::error::Error>> {
+    let entries = registry::list()?;
+    println!("{:<16} {:<8} {:<6} {}", "KEY", "PID", "STATE", "SOCK");
+    if entries.is_empty() {
+        println!("(registry empty)");
+        return Ok(());
+    }
+    for (e, alive) in entries {
+        println!(
+            "{:<16} {:<8} {:<6} {}",
+            e.key,
+            e.pid,
+            if alive { "Alive" } else { "STALE" },
+            e.sock
+        );
     }
     Ok(())
 }

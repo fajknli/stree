@@ -1,0 +1,833 @@
+diff -ruN stree_pristine/src/app/event_handler.rs stree/src/app/event_handler.rs
+--- a/src/app/event_handler.rs	2026-12-09 11:48:40.773198885 +0000
++++ b/src/app/event_handler.rs	2026-12-09 11:51:34.850294159 +0000
+@@ -43,7 +43,22 @@
+         if let Some((full_cmd_args, is_silent)) = binding_opt {
+             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
+                 match internal_cmd {
+-                    InternalCommand::Exit => return true, // 通知 main_loop 退出
++                    // 【动词拆分】两套动词表按进程形态各归各，互为未知指令：
++                    // 前台认 __EXIT__；daemon 认 __DAEMON_EXIT__。走错形态的动词不执行、不消失，
++                    // 状态栏提示一句让操作者知道为什么"按了没反应"。
++                    InternalCommand::Exit => {
++                        if self.is_daemon {
++                            self.set_status_notice("__EXIT__ 仅限前台使用；daemon 退出请用 __DAEMON_EXIT__");
++                        } else {
++                            return true; // 通知 main_loop 退出
++                        }
++                    }
++                    InternalCommand::DaemonExit => {
++                        if self.is_daemon {
++                            return true; // 通知 daemon 主循环退出 → 统一 daemon_shutdown
++                        }
++                        self.set_status_notice("__DAEMON_EXIT__ 仅限 daemon 使用；前台退出请用 __EXIT__");
++                    }
+                     InternalCommand::Esc => {
+                         self.handle_esc_action(all_rects, columns, rows);
+                     }
+diff -ruN stree_pristine/src/app/mod.rs stree/src/app/mod.rs
+--- a/src/app/mod.rs	2026-12-09 11:48:40.773198885 +0000
++++ b/src/app/mod.rs	2026-12-09 11:51:34.850294159 +0000
+@@ -62,6 +62,10 @@
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum InternalCommand {
+     Exit,
++    /// daemon 专属退出动词（__DAEMON_EXIT__）。
++    /// 【动词拆分】前台认 __EXIT__、daemon 认 __DAEMON_EXIT__，互为"非本形态动词"：
++    /// 不是删掉旧动词，而是按进程身份各归各，走各自的主循环退出路径。
++    DaemonExit,
+     Esc,
+     Tab,
+     Up,
+@@ -95,6 +99,7 @@
+         let val = args.get(1).cloned();
+         match (cmd, val) {
+             ("__EXIT__", None) => Some(Self::Exit),
++            ("__DAEMON_EXIT__", None) => Some(Self::DaemonExit),
+             ("__ESC__", None) => Some(Self::Esc),
+             ("__TAB__", None) => Some(Self::Tab),
+             ("__UP__", None) => Some(Self::Up),
+@@ -220,6 +225,9 @@
+     pub layout_blueprint: Vec<String>,
+     pub overlay_stack: Vec<OverlayLayer>, // 【新增】统一覆盖栈
+     pub custom_vars: HashMap<String, String>,
++    /// 进程形态标志：true = --daemon 无头模式。
++    /// 用于动词分派（__EXIT__ / __DAEMON_EXIT__）与 runner 的终端操作门控。
++    pub is_daemon: bool,
+ }
+ 
+ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, &str) {
+@@ -529,6 +537,7 @@
+             layout_blueprint: layout_strings,
+             overlay_stack: Vec::new(), // 【新增】初始化
+             custom_vars: HashMap::new(),
++            is_daemon: false, // main.rs 的 daemon 分支会显式置 true
+         };
+ 
+         engine.is_initialized = false;
+@@ -1078,6 +1087,19 @@
+         }
+     }
+ 
++    /// 状态栏临时提示（3 秒过期，复用 @message 系统命令的展示通道）。
++    /// daemon 下被忽略的动词用它告知 attach 端"发生了什么"，而不是无声吞掉按键。
++    pub fn set_status_notice(&mut self, msg: &str) {
++        let expire = std::time::Instant::now() + std::time::Duration::from_secs(3);
++        for comp in self.components.values_mut() {
++            if let Component::StatusBar(s) = comp {
++                s.message = Some(msg.to_string());
++                s.message_expire = Some(expire);
++            }
++        }
++        self.mark_all_dirty();
++    }
++
+     /// 清理过期的状态栏临时消息
+     pub fn expire_status_messages(&mut self) {
+         let mut status_expired = false;
+diff -ruN stree_pristine/src/attach.rs stree/src/attach.rs
+--- a/src/attach.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/attach.rs	2026-12-09 11:51:34.853294179 +0000
+@@ -1,9 +1,9 @@
+ // src/attach.rs
+ //
+ // 投影管线 v1（单投影）：
+-// - daemon 侧 AttachServer：bind /tmp/stree_attach_<pid>.sock，单客户端槽位。
++// - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，单客户端槽位。
+ //   新客户端 → 引擎 prev_rects 清空 → 下一次渲染强制全量帧（ui/mod.rs 的 force_full 路径）；
+-//   每个 tick 把渲染字节装帧下发；上行只有 键盘 + resize（鼠标/拖拽 = Phase 3）。
++//   每个 tick 把渲染字节装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
+ // - 客户端 run_attach_client：自己的 TTY 进 raw mode + alternate screen，
+ //   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。
+ //
+@@ -12,6 +12,8 @@
+ // 上行消息：[type u8] + payload
+ //   type 1 = Key:    [kind u8][modifiers u8][code_tag u8](+ Char: [u32 LE utf-32])
+ //   type 2 = Resize: [cols u16 LE][rows u16 LE]
++//   type 3 = Sync:   无 payload。客户端检测到 epoch/seq 断号/乱序时发送；
++//            daemon 收到后置 pending_full，下一帧（含空转帧）走 Full 通道对齐状态。
+ //
+ // 为什么 v1 不需要动 buffer 结构（对照源码核实）：
+ // - buffer.rs diff_and_flush 每次调用开头强制 SetAttribute(Reset)：帧自带 SGR 复位，
+@@ -32,6 +34,7 @@
+ 
+ const UP_TYPE_KEY: u8 = 1;
+ const UP_TYPE_RESIZE: u8 = 2;
++const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
+ 
+ const MAX_PAYLOAD: usize = 16 * 1024 * 1024; // STREE_GRAPHIC 上限 4MB，留余量
+ 
+@@ -83,10 +86,13 @@
+     if payload.len() < 3 {
+         return None;
+     }
++    // 【加固】kind 只接受明确定义的编码；非法值丢弃而不是兜底成 Release
++    // （畸形上行字节伪装成 Release 会让引擎把"按下"当"抬起"处理）
+     let kind = match payload[0] {
+         0 => KeyEventKind::Press,
+         1 => KeyEventKind::Repeat,
+-        _ => KeyEventKind::Release,
++        2 => KeyEventKind::Release,
++        _ => return None,
+     };
+     let modifiers = KeyModifiers::from_bits_truncate(payload[1]);
+     let code = match payload[2] {
+@@ -144,7 +150,10 @@
+ impl AttachServer {
+     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+         let pid = std::process::id();
+-        let socket_path = format!("/tmp/stree_attach_{}.sock", pid);
++        // 【还债】attach socket 落受控运行目录（0700），不再裸放共享 /tmp 顶层
++        let socket_path = crate::runtime::path_in_runtime(&format!("stree_attach_{}.sock", pid))?
++            .to_string_lossy()
++            .to_string();
+         let _ = std::fs::remove_file(&socket_path); // 清陈旧残留
+         let listener = UnixListener::bind(&socket_path)?;
+         listener.set_nonblocking(true)?;
+@@ -248,6 +257,12 @@
+                     resize = Some((cols, rows));
+                     consumed += 5;
+                 }
++                UP_TYPE_SYNC => {
++                    // 【@sync 断号自愈】客户端发现 epoch/seq 失步 → 请求全量。
++                    // 置 pending_full：下一帧走 Full 通道（空转帧也放行，见 send_frame）。
++                    self.pending_full = true;
++                    consumed += 1;
++                }
+                 _ => {
+                     consumed += 1; // 未知类型：丢一个字节自愈
+                 }
+@@ -266,13 +281,14 @@
+     }
+ 
+     /// 把渲染字节装帧下发。空转帧（只有复位+隐藏光标）不下发，
+-    /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）。
++    /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
++    /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
+     pub fn send_frame(&mut self, payload: &[u8]) {
+         if self.client.is_none() {
+             return;
+         }
+         let is_idle = payload == IDLE_PAYLOAD;
+-        if is_idle && !self.last_sent_show {
++        if is_idle && !self.last_sent_show && !self.pending_full {
+             return; // 空转帧过滤
+         }
+ 
+@@ -356,7 +372,7 @@
+ ) -> Result<String, Box<dyn std::error::Error>> {
+     // 下行：独立线程做阻塞式定长读帧，经通道交给主循环
+     let reader = sock.try_clone()?;
+-    let (tx, rx) = std::sync::mpsc::channel::<(u8, Option<Vec<u8>>)>();
++    let (tx, rx) = std::sync::mpsc::channel::<(u8, u32, u32, Option<Vec<u8>>)>();
+     std::thread::spawn(move || {
+         let mut reader = reader;
+         let mut header = [0u8; 14];
+@@ -364,24 +380,27 @@
+             match reader.read_exact(&mut header) {
+                 Ok(_) => {
+                     let ftype = header[1];
++                    // 【@sync】把 epoch/seq 一起交给主循环做断号检测
++                    let fepoch = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
++                    let fseq = u32::from_be_bytes([header[6], header[7], header[8], header[9]]);
+                     let len = u32::from_be_bytes([
+                         header[10], header[11], header[12], header[13],
+                     ]) as usize;
+                     if len > MAX_PAYLOAD {
+-                        let _ = tx.send((0, None));
++                        let _ = tx.send((0, 0, 0, None));
+                         break;
+                     }
+                     let mut payload = vec![0u8; len];
+                     if reader.read_exact(&mut payload).is_err() {
+-                        let _ = tx.send((ftype, None));
++                        let _ = tx.send((ftype, fepoch, fseq, None));
+                         break;
+                     }
+-                    if tx.send((ftype, Some(payload))).is_err() {
++                    if tx.send((ftype, fepoch, fseq, Some(payload))).is_err() {
+                         break;
+                     }
+                 }
+                 Err(_) => {
+-                    let _ = tx.send((0, None));
++                    let _ = tx.send((0, 0, 0, None));
+                     break;
+                 }
+             }
+@@ -389,6 +408,15 @@
+     });
+ 
+     let mut reason = String::from("detached");
++    // 【@sync 断号自愈】下行帧序号跟踪：
++    // - Full 帧无条件接受，重置对齐状态；
++    // - Diff 帧要求 (epoch, seq) 连续，否则丢弃本帧并发 Sync 请求，
++    //   等 daemon 置 pending_full 后的下一帧 Full 对齐（空转帧也会放行，见 send_frame）。
++    // - sync_requested 防抖：请求发出后到 Full 到达前不重复请求。
++    let mut have_sync = false;
++    let mut cur_epoch: u32 = 0;
++    let mut last_seq: u32 = 0;
++    let mut sync_requested = false;
+     loop {
+         // 1. 键盘 / resize 上行
+         if event::poll(Duration::from_millis(20))? {
+@@ -414,15 +442,37 @@
+         }
+ 
+         // 2. 帧下行
+-        while let Ok((ftype, msg)) = rx.try_recv() {
++        while let Ok((ftype, fepoch, fseq, msg)) = rx.try_recv() {
+             match msg {
+                 Some(bytes) => {
+                     if ftype == FRAME_TYPE_REJECT {
+                         reason = String::from_utf8_lossy(&bytes).trim().to_string();
+                         return Ok(reason);
+                     }
+-                    out.write_all(&bytes)?;
+-                    out.flush()?;
++                    if ftype == FRAME_TYPE_FULL {
++                        // Full 帧无条件接受并重置对齐状态（新投影首帧 / @sync 应答都走这里）
++                        cur_epoch = fepoch;
++                        last_seq = fseq;
++                        have_sync = true;
++                        sync_requested = false;
++                        out.write_all(&bytes)?;
++                        out.flush()?;
++                    } else if !have_sync || fepoch != cur_epoch {
++                        // 未对齐或换了 epoch：Diff 不可用，丢弃并请求全量
++                        if !sync_requested {
++                            send_sync(sock)?;
++                            sync_requested = true;
++                        }
++                    } else if fseq == last_seq.wrapping_add(1) {
++                        // 正常连续 Diff
++                        last_seq = fseq;
++                        out.write_all(&bytes)?;
++                        out.flush()?;
++                    } else if !sync_requested {
++                        // 断号 / 重复 / 乱序：丢弃本帧，请求全量重同步
++                        send_sync(sock)?;
++                        sync_requested = true;
++                    }
+                 }
+                 None => {
+                     reason = String::from("daemon closed the connection");
+@@ -433,3 +483,10 @@
+     }
+     Ok(reason)
+ }
++
++/// 【@sync】上行重同步请求：单字节消息（daemon 收到后置 pending_full）。
++fn send_sync(sock: &UnixStream) -> std::io::Result<()> {
++    let mut s = sock;
++    s.write_all(&[UP_TYPE_SYNC])?;
++    s.flush()
++}
+diff -ruN stree_pristine/src/config/mod.rs stree/src/config/mod.rs
+--- a/src/config/mod.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/config/mod.rs	2026-12-09 11:51:34.851294166 +0000
+@@ -207,6 +207,22 @@
+         }
+         None
+     }
++
++    /// 【动词拆分】daemon 模式键表：全局键位里绑着 __EXIT__ 的格子一律翻译成 __DAEMON_EXIT__
++    /// （默认 q、以及用户显式写的 q=__EXIT__ 都是"想用 q 退出"，daemon 下翻译成自己的动词）。
++    /// 作用域键位与其它绑定不碰 —— daemon 下未翻译的 __EXIT__ 在分派处忽略并提示。
++    pub fn remap_quit_for_daemon(&mut self) {
++        let key = KeyBindingKey(KeyCode::Char('q'), KeyModifiers::NONE);
++        if let Some(map) = self.bindings.get_mut(&None) {
++            let should_remap = map
++                .get(&key)
++                .map(|(args, _)| args.len() == 1 && args[0] == "__EXIT__")
++                .unwrap_or(false);
++            if should_remap {
++                map.insert(key, (vec!["__DAEMON_EXIT__".to_string()], false));
++            }
++        }
++    }
+ }
+ 
+ fn parse_binding(input: &str) -> Option<ParsedBinding> {
+@@ -452,6 +468,46 @@
+     }
+ 
+     #[test]
++    fn test_remap_quit_for_daemon() {
++        let press_q = KeyEvent {
++            code: KeyCode::Char('q'),
++            modifiers: KeyModifiers::NONE,
++            kind: crossterm::event::KeyEventKind::Press,
++            state: crossterm::event::KeyEventState::NONE,
++        };
++
++        // 默认键位：q=__EXIT__ 被翻译成 __DAEMON_EXIT__
++        let mut config = BindConfig::parse(&[]);
++        config.remap_quit_for_daemon();
++        let binding = config.get_scoped(None, &press_q).unwrap();
++        assert_eq!(binding.0, vec!["__DAEMON_EXIT__"]);
++
++        // 用户显式 q=__EXIT__ 同样翻译（语义："想用 q 退出"）
++        let mut config2 = BindConfig::parse(&["q=__EXIT__".to_string()]);
++        config2.remap_quit_for_daemon();
++        let binding2 = config2.get_scoped(None, &press_q).unwrap();
++        assert_eq!(binding2.0, vec!["__DAEMON_EXIT__"]);
++
++        // 用户显式 q=别的命令 不受影响
++        let mut config3 = BindConfig::parse(&["q=echo hi".to_string()]);
++        config3.remap_quit_for_daemon();
++        let binding3 = config3.get_scoped(None, &press_q).unwrap();
++        assert_eq!(binding3.0, vec!["echo", "hi"]);
++
++        // 其它键位不受影响
++        let press_w = KeyEvent {
++            code: KeyCode::Char('w'),
++            modifiers: KeyModifiers::NONE,
++            kind: crossterm::event::KeyEventKind::Press,
++            state: crossterm::event::KeyEventState::NONE,
++        };
++        let mut config4 = BindConfig::parse(&["w=__EXIT__".to_string()]);
++        config4.remap_quit_for_daemon();
++        let binding4 = config4.get_scoped(None, &press_w).unwrap();
++        assert_eq!(binding4.0, vec!["__EXIT__"]);
++    }
++
++    #[test]
+     fn test_split_args_with_quotes() {
+         let args = split_args("vi '/tmp/my note.md'");
+         assert_eq!(args, vec!["vi", "/tmp/my note.md"]);
+diff -ruN stree_pristine/src/ipc.rs stree/src/ipc.rs
+--- a/src/ipc.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/ipc.rs	2026-12-09 11:51:34.851294166 +0000
+@@ -17,7 +17,11 @@
+     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+         let pid = std::process::id();
+         // 【修复】强制基于当前 PID 生成路径，防止外部环境变量污染导致 Socket 冲突
+-        let socket_path = format!("/tmp/stree_{}.sock", pid);
++        // 【还债】socket 落在受控运行目录（${XDG_RUNTIME_DIR:-/tmp/stree-$UID}，0700），
++        // 不再裸放共享 /tmp 顶层
++        let socket_path = crate::runtime::path_in_runtime(&format!("stree_{}.sock", pid))?
++            .to_string_lossy()
++            .to_string();
+ 
+         // 防线1：启动预删
+         let _ = std::fs::remove_file(&socket_path);
+diff -ruN stree_pristine/src/layout/parser.rs stree/src/layout/parser.rs
+--- a/src/layout/parser.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/layout/parser.rs	2026-12-09 11:51:34.851294166 +0000
+@@ -239,6 +239,12 @@
+             ',' if depth_paren == 0 && depth_bracket == 0 => {
+                 if let Some(child) = parse_node(&s[start..i]) {
+                     children.push(child);
++                } else {
++                    // 【还债】不再静默吞字：片段解析失败必须留痕，否则界面直接少一块却无从排查
++                    let seg = s[start..i].trim();
++                    if !seg.is_empty() {
++                        eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
++                    }
+                 }
+                 start = i + 1;
+             }
+@@ -249,6 +255,11 @@
+     if start < s.len() {
+         if let Some(child) = parse_node(&s[start..]) {
+             children.push(child);
++        } else {
++            let seg = s[start..].trim();
++            if !seg.is_empty() {
++                eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
++            }
+         }
+     }
+ 
+@@ -277,22 +288,50 @@
+             let w_str = size_str[..comma_pos].trim();
+             let h_str = size_str[comma_pos+1..].trim();
+             if let (Some(w_pct), Some(h_pct)) = (w_str.strip_suffix('%'), h_str.strip_suffix('%')) {
+-                Some(WindowSize::Percent2D(parse_percent_to_mille(w_pct)?, parse_percent_to_mille(h_pct)?))
++                match (parse_percent_to_mille(w_pct), parse_percent_to_mille(h_pct)) {
++                    (Some(w), Some(h)) => Some(WindowSize::Percent2D(w, h)),
++                    _ => {
++                        eprintln!("[stree-layout] 错误：百分比尺寸无效 '({},{})': {}", w_str, h_str, s);
++                        return None;
++                    }
++                }
+             } else {
+-                let w = w_str.parse::<u16>().ok()?;
+-                let h = h_str.parse::<u16>().ok()?;
+-                Some(WindowSize::Absolute2D(w, h))
++                match (w_str.parse::<u16>(), h_str.parse::<u16>()) {
++                    (Ok(w), Ok(h)) => Some(WindowSize::Absolute2D(w, h)),
++                    _ => {
++                        eprintln!("[stree-layout] 错误：绝对尺寸无效 '({},{})': {}", w_str, h_str, s);
++                        return None;
++                    }
++                }
+             }
+         } else if let Some(p_str) = size_str.strip_suffix('%') {
+-            Some(WindowSize::Percent(parse_percent_to_mille(p_str)?))
++            match parse_percent_to_mille(p_str) {
++                Some(v) => Some(WindowSize::Percent(v)),
++                None => {
++                    eprintln!("[stree-layout] 错误：百分比尺寸无效 '{}': {}", p_str, s);
++                    return None;
++                }
++            }
+         } else if size_str == "auto" {
+             Some(WindowSize::Auto(1)) // 【新增】默认 fallback 高度为 1
+         } else if let Some(auto_str) = size_str.strip_prefix("auto:") {
+-            Some(WindowSize::Auto(auto_str.parse::<u16>().ok()?)) // 【新增】支持 auto:5
++            match auto_str.parse::<u16>() {
++                Ok(v) => Some(WindowSize::Auto(v)),
++                None => {
++                    eprintln!("[stree-layout] 错误：auto 高度无效 'auto:{}': {}", auto_str, s);
++                    return None;
++                }
++            }
+         } else if size_str.is_empty() {
+             None
+         } else {
+-            Some(WindowSize::Absolute(size_str.parse::<u16>().ok()?))
++            match size_str.parse::<u16>() {
++                Ok(v) => Some(WindowSize::Absolute(v)),
++                None => {
++                    eprintln!("[stree-layout] 错误：尺寸无效 '{}': {}", size_str, s);
++                    return None;
++                }
++            }
+         };
+         (&rest[close + 1..], sz)
+     } else {
+@@ -317,7 +356,14 @@
+     };
+ 
+     let name = if let Some(colon_pos) = rest_after_border.find(':') {
+-        rest_after_border[colon_pos + 1..].trim().to_string()
++        let n = rest_after_border[colon_pos + 1..].trim().to_string();
++        // 【还债】窗口名吞嵌套语法的静默降级：名字里出现布局语法字符
++        // （括号/逗号/未闭合容器）几乎必然是写错了，明确报错而不是吞成窗口名。
++        if n.contains('(') || n.contains('[') || n.contains(')') || n.contains(']') || n.contains(',') {
++            eprintln!("[stree-layout] 错误：窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'", n, s);
++            return None;
++        }
++        n
+     } else {
+         format!("area_{}", match &size {
+             Some(WindowSize::Percent(p)) => format!("{}pct", p),
+diff -ruN stree_pristine/src/main.rs stree/src/main.rs
+--- a/src/main.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/main.rs	2026-12-09 11:51:34.848294146 +0000
+@@ -22,6 +22,7 @@
+ mod layout;
+ mod protocol;
+ mod registry; // ← 新增
++mod runtime; // ← 新增：运行目录（${XDG_RUNTIME_DIR:-/tmp/stree-$UID}，0700）
+ mod search;
+ mod signal;
+ mod style;
+@@ -35,6 +36,10 @@
+ use std::time::Duration;
+ use std::io::{self, stdout, Read, Write, IsTerminal};
+ 
++/// 本进程 IPC socket 路径的显式持有点（panic hook 清理用）。
++/// 【还债】退出清理不再依赖 $STREE_SOCK 环境变量（可能被外部改动/缺失）。
++static SOCKET_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++
+ #[derive(Parser, Debug)]
+ #[command(author, version, about, long_about = None)]
+ struct Cli {
+@@ -128,17 +133,24 @@
+ 
+     let original_hook = std::panic::take_hook();
+     let hook_key = daemon_key.clone();
++    let hook_is_daemon = daemon_key.is_some();
+     std::panic::set_hook(Box::new(move |panic_info| {
+-        let _ = terminal::disable_raw_mode();
+-        let _ = stdout().execute(DisableMouseCapture);
+-        let _ = stdout().execute(terminal::LeaveAlternateScreen);
+-        let _ = stdout().execute(crossterm::cursor::Show);
+-        if let Ok(sock_path) = std::env::var("STREE_SOCK") { let _ = std::fs::remove_file(sock_path); }
++        // 【收紧】终端恢复仅在前台（掌握 TTY 控制）时执行；
++        // daemon 无 TTY，控制序列只会写进重定向的日志/继承 stdout，纯污染。
++        if !hook_is_daemon {
++            let _ = terminal::disable_raw_mode();
++            let _ = stdout().execute(DisableMouseCapture);
++            let _ = stdout().execute(terminal::LeaveAlternateScreen);
++            let _ = stdout().execute(crossterm::cursor::Show);
++        }
++        // socket 清理走显式持有路径，不再依赖 $STREE_SOCK 环境变量
++        if let Some(p) = SOCKET_PATH.get() { let _ = std::fs::remove_file(p); }
+         if let Some(k) = &hook_key { let _ = registry::remove(k, std::process::id()); }
+         original_hook(panic_info);
+     }));
+ 
+     let ipc_server = ipc::IpcServer::new()?;
++    let _ = SOCKET_PATH.set(ipc_server.socket_path.clone());
+     std::env::set_var("STREE_SOCK", ipc_server.socket_path.clone());
+ 
+     if let Err(e) = signal::init_signal_handler() {
+@@ -152,7 +164,13 @@
+         cli.layouts.clone()
+     };
+ 
+-    let key_bindings = config::BindConfig::parse(&cli.ons);
++    let mut key_bindings = config::BindConfig::parse(&cli.ons);
++    // 【动词拆分】daemon 认自己的退出动词：默认键位 q 从 __EXIT__ 改绑 __DAEMON_EXIT__。
++    // 用户显式写的绑定不碰 —— daemon 下 __EXIT__ 会在分派处按"非本形态动词"忽略并提示。
++    let is_daemon_mode = daemon_key.is_some();
++    if is_daemon_mode {
++        key_bindings.remap_quit_for_daemon();
++    }
+ 
+     // 【daemon 修复】无头模式跳过 stdin：nohup / ssh 无终端 / 管道未关闭的父进程
+     // 会让 read_to_string 永久阻塞。数据集一律由 --tree "Name:cmd" 提供（照旧同步执行，与前台一致）。
+@@ -195,6 +213,7 @@
+ 
+     // ---- daemon 分支：无 TTY；注册表条目在 Engine 就绪后才写入 ----
+     if let Some(key) = &daemon_key {
++        engine.is_daemon = true;
+         let attach_server = attach::AttachServer::new()?;
+         registry::register(&registry::Entry {
+             key: key.clone(),
+@@ -465,6 +484,16 @@
+     cmd.env("STREE_DAEMON_CHILD", "1")
+         .stdin(std::process::Stdio::null());
+ 
++    // 【stdio 策略】daemon 无 TTY：stdout/stderr 重定向到运行目录日志（追加），
++    // 同步阻塞命令的输出 / panic 信息都有落盘处可查；打开失败则保持继承（旧行为）。
++    let log_path = runtime::path_in_runtime(&format!("stree_daemon_{}.log", runtime::sanitize_key(key)))?;
++    if let Ok(log_file) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
++        let stderr_file = log_file.try_clone()?;
++        cmd.stdout(std::process::Stdio::from(log_file));
++        cmd.stderr(std::process::Stdio::from(stderr_file));
++    }
++    eprintln!("[stree-daemon] 日志: {}", log_path.display());
++
+     // setsid：脱离 controlling terminal。tmux kill-session 的 SIGHUP 传不到子进程。
+     {
+         use std::os::unix::process::CommandExt;
+@@ -499,8 +528,8 @@
+             let _ = child.kill();
+             let _ = child.wait();
+             return Err(format!(
+-                "[stree-daemon] '{}' 未在 {}s 内完成注册（数据源太慢可设 STREE_DAEMON_READY_TIMEOUT）",
+-                key, ready_timeout
++                "[stree-daemon] '{}' 未在 {}s 内完成注册（数据源太慢可设 STREE_DAEMON_READY_TIMEOUT；日志见 {}）",
++                key, ready_timeout, log_path.display()
+             ).into());
+         }
+         std::thread::sleep(Duration::from_millis(50));
+@@ -609,11 +638,19 @@
+         std::thread::sleep(Duration::from_millis(16));
+     }
+ 
+-    // 清理：socket + attach socket + 注册表条目
+-    let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
++    // 统一收口：socket（显式持有路径，不依赖 $STREE_SOCK）+ attach socket + 注册表条目。
++    // 触发源：__DAEMON_EXIT__ / IPC @exit / SIGINT / SIGTERM —— 全部汇聚到主循环 break 后的这里。
++    daemon_shutdown(&ipc_server, &mut attach, daemon_key);
++    Ok(())
++}
++
++/// daemon 唯一的 shutdown 例程：unlink IPC socket → 清 attach → 注销注册表。
++/// 谁调用主循环退出，谁就走这里；panic 路径另有 hook 里的兜底清理（同一批路径）。
++fn daemon_shutdown(ipc_server: &ipc::IpcServer, attach: &mut attach::AttachServer, daemon_key: &str) {
++    let _ = std::fs::remove_file(&ipc_server.socket_path);
+     attach.cleanup();
+     let _ = registry::remove(daemon_key, std::process::id());
+-    Ok(())
++    eprintln!("[stree-daemon] '{}' 已退出并完成清理", daemon_key);
+ }
+ 
+ /// `stree ls`：注册表全量 + ping 探活。
+diff -ruN stree_pristine/src/registry.rs stree/src/registry.rs
+--- a/src/registry.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/registry.rs	2026-12-09 11:51:34.854294185 +0000
+@@ -1,14 +1,15 @@
+ // src/registry.rs
+ //
+ // 进程注册表：JSON Lines + flock（flock 用 libc，Cargo.toml 需加 libc = "0.2"）。
+-// 一行一个实例，字段按固定顺序写入：
+-//   {"key":"dev","pid":12345,"sock":"/tmp/stree_12345.sock","attach_sock":"","started_at":1765000000}
++// 一行一个实例，字段按固定顺序写入（sock 路径在受控运行目录下）：
++//   {"key":"dev","pid":12345,"sock":"<runtime>/stree_12345.sock","attach_sock":"<runtime>/stree_attach_12345.sock","started_at":1765000000}
+ //
+ // 规则：
+ // - 条目只在 Engine 初始化完成后写入（防"ping 得通但引擎没就绪"的窗口）；
+ // - 探活 = 真连 sock 发 @ping（引擎真正可达才算 Alive，光看 pid 不够）；
+ // - pid 已死的条目在读取时顺手清掉（/proc/<pid> 不存在）；
+ // - 不引 serde：字段固定顺序，手写最小解析，坏行直接跳过。
++// - 默认位置 = 运行目录（runtime::path_in_runtime），$STREE_REGISTRY 可覆盖。
+ 
+ use std::fs::{File, OpenOptions};
+ use std::io::{Read, Seek, SeekFrom, Write};
+@@ -21,14 +22,16 @@
+     pub key: String,
+     pub pid: u32,
+     pub sock: String,
+-    pub attach_sock: String, // Phase 2 预留，v1 恒为空
++    pub attach_sock: String, // v1 已在注册时填入 attach socket 路径（run_daemon_loop 分支），attach 客户端据此连接
+     pub started_at: u64,     // unix 秒
+ }
+ 
+-fn registry_path() -> PathBuf {
+-    std::env::var("STREE_REGISTRY")
+-        .map(PathBuf::from)
+-        .unwrap_or_else(|_| PathBuf::from("/tmp/stree_registry.jsonl"))
++fn registry_path() -> std::io::Result<PathBuf> {
++    if let Ok(p) = std::env::var("STREE_REGISTRY") {
++        return Ok(PathBuf::from(p));
++    }
++    // 【还债】注册表落受控运行目录（0700），不再裸放共享 /tmp 顶层
++    crate::runtime::path_in_runtime("stree_registry.jsonl")
+ }
+ 
+ // ---------- 行编码 / 解析 ----------
+@@ -84,14 +87,20 @@
+     let start = s.find(marker)? + marker.len();
+     let bytes = s.as_bytes();
+     let mut i = start;
++    // 【加固】必须看到闭引号才算解析成功；转义符出现在末尾/闭引号缺失时
++    // 返回 None，而不是返回越界的 pos 让调用方切片 panic（坏行防御）
++    let mut closed = false;
+     while i < bytes.len() {
+         match bytes[i] {
+             b'\\' => i += 2,
+-            b'"' => break,
++            b'"' => {
++                closed = true;
++                break;
++            }
+             _ => i += 1,
+         }
+     }
+-    if i > bytes.len() {
++    if !closed || i > bytes.len() {
+         return None;
+     }
+     Some((unesc(&s[start..i]), i + 1))
+@@ -133,7 +142,7 @@
+         .read(true)
+         .write(true)
+         .truncate(false)
+-        .open(registry_path())?;
++        .open(registry_path()?)?;
+     let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+     unsafe { libc::flock(file.as_raw_fd(), op) };
+     let res = f(&mut file);
+@@ -156,7 +165,7 @@
+     })
+ }
+ 
+-/// 移除自己（key + pid 双匹配）。@exit / SIGINT / panic hook 都走这里。
++/// 移除自己（key + pid 双匹配）。__DAEMON_EXIT__ / @exit / SIGINT / SIGTERM / panic hook 都走这里。
+ pub fn remove(key: &str, pid: u32) -> std::io::Result<()> {
+     with_flock(true, |file| {
+         file.seek(SeekFrom::Start(0))?;
+diff -ruN stree_pristine/src/runner.rs stree/src/runner.rs
+--- a/src/runner.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/runner.rs	2026-12-09 11:51:34.848294146 +0000
+@@ -21,6 +21,39 @@
+     _columns: u16,
+     _rows: u16,
+ ) {
++    let is_daemon = engine.is_daemon;
++
++    if is_daemon && !is_silent {
++        // 【daemon 门控】daemon 无本地 TTY：非静默分支里的"挂起 TUI 让出终端"四连
++        // （disable_raw_mode / LeaveAlternateScreen / mouse / cursor）无从谈起，
++        // 写给继承 stdout 只会污染日志。终端操作整段跳过，其余语义保留 ——
++        // 同步阻塞照旧（status() 等命令跑完），命令照样执行、效果照样发生。
++        // stdin 显式断粮：真正交互式的命令（vim/less）读到 EOF 立刻退出，不会挂死；
++        // stdout/stderr 继承 daemon 的日志流（spawn_daemon_and_wait 已重定向）。
++        let status = Command::new(&full_cmd_args[0])
++            .args(&full_cmd_args[1..])
++            .stdin(Stdio::null())
++            .status();
++
++        match status {
++            Ok(s) => {
++                if !s.success() {
++                    engine.last_error = Some(format!("Command exited with code {}", s.code().unwrap_or(-1)));
++                }
++            }
++            Err(e) => {
++                engine.last_error = Some(format!("Failed to execute: {}", e));
++            }
++        }
++
++        // 与前台非静默分支一致：命令结束后同步刷新引擎状态（前台版 L78-83）
++        refresh_engine_state(engine, _columns, _rows);
++        engine.mark_all_dirty();
++        engine.prev_rects.clear();
++        // daemon 无 crossterm 事件源，drain_terminal_events 无意义，跳过。
++        return;
++    }
++
+     if is_silent {
+         // 【防死锁修复】静默执行必须放入后台线程，绝不能用 status() 阻塞主线程！
+         let tx = engine.async_exec_tx.clone();
+diff -ruN stree_pristine/src/runtime.rs stree/src/runtime.rs
+--- a/src/runtime.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/src/runtime.rs	2026-12-09 11:41:20.524502338 +0000
+@@ -0,0 +1,69 @@
++// src/runtime.rs
++//
++// 运行时基础目录：所有 socket / 注册表 / 日志的统一存放地。
++//
++// 规则（还债清单"收紧运行目录权限"）：
++// - 目录 = ${XDG_RUNTIME_DIR:-/tmp/stree-$UID}：XDG 标准位优先，无 XDG 时退回
++//   按用户隔离的 /tmp 子目录，不再共享 /tmp 顶层；
++// - 目录属主必须是当前用户（防共享目录下的 socket 劫持 / 注册表注入）；
++// - 权限一律收紧到 0700。
++
++/// 返回（并保证存在）运行时基础目录。失败即 fail-fast：调用方直接退出。
++pub fn runtime_dir() -> std::io::Result<std::path::PathBuf> {
++    let uid = unsafe { libc::getuid() };
++
++    let dir = match std::env::var("XDG_RUNTIME_DIR") {
++        Ok(v) if !v.trim().is_empty() => std::path::PathBuf::from(v.trim()),
++        _ => std::path::PathBuf::from(format!("/tmp/stree-{}", uid)),
++    };
++
++    match std::fs::metadata(&dir) {
++        Ok(md) => {
++            use std::os::unix::fs::MetadataExt;
++            if md.uid() != uid {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::PermissionDenied,
++                    format!(
++                        "[stree] 运行目录 {} 属主不是当前用户(uid {})，拒绝使用（安全检查失败）",
++                        dir.display(),
++                        uid
++                    ),
++                ));
++            }
++        }
++        Err(_) => {
++            std::fs::create_dir_all(&dir)?;
++        }
++    }
++
++    // 一律收紧到 0700（已存在但权限放宽过的目录也被收紧）
++    use std::os::unix::fs::PermissionsExt;
++    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
++
++    Ok(dir)
++}
++
++/// 运行目录下的固定名文件路径（socket / 注册表 / 日志等）。
++pub fn path_in_runtime(name: &str) -> std::io::Result<std::path::PathBuf> {
++    Ok(runtime_dir()?.join(name))
++}
++
++/// daemon key → 安全文件名片段：只保留字母数字与 -_. ，其余替换为 '_'。
++pub fn sanitize_key(key: &str) -> String {
++    key.chars()
++        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_sanitize_key() {
++        assert_eq!(sanitize_key("dev"), "dev");
++        assert_eq!(sanitize_key("my.key_1"), "my.key_1");
++        assert_eq!(sanitize_key("../evil"), "___evil");
++        assert_eq!(sanitize_key("a b/c"), "a_b_c");
++    }
++}
+diff -ruN stree_pristine/src/signal.rs stree/src/signal.rs
+--- a/src/signal.rs	2026-12-09 11:48:40.774198891 +0000
++++ b/src/signal.rs	2026-12-09 11:51:34.848294146 +0000
+@@ -8,10 +8,13 @@
+ pub fn init_signal_handler() -> Result<(), Box<dyn std::error::Error>> {
+     #[cfg(unix)]
+     {
+-        use signal_hook::consts::{SIGUSR1, SIGINT};
++        use signal_hook::consts::{SIGUSR1, SIGINT, SIGTERM};
+         use signal_hook::iterator::Signals;
+ 
+-        let mut signals = Signals::new(&[SIGUSR1, SIGINT])?;
++        // 【补齐】SIGTERM 是 kill <pid> / 进程管理器的默认信号：
++        // 不接住就会绕过清理路径，留下僵尸注册表条目与 socket 残骸。
++        // SIGINT / SIGTERM 同走 SHOULD_QUIT —— 与 __DAEMON_EXIT__ / @exit 汇聚成统一退出路径。
++        let mut signals = Signals::new(&[SIGUSR1, SIGINT, SIGTERM])?;
+         std::thread::spawn(move || {
+             for sig in signals.forever() {
+                 match sig {
+@@ -20,6 +23,11 @@
+                         eprintln!("[SIGNAL] 收到 SIGUSR1，标记重载");
+                     }
+                     SIGINT => {
++                        eprintln!("[SIGNAL] 收到 SIGINT，标记退出");
++                        SHOULD_QUIT.store(true, Ordering::SeqCst);
++                    }
++                    SIGTERM => {
++                        eprintln!("[SIGNAL] 收到 SIGTERM，标记退出");
+                         SHOULD_QUIT.store(true, Ordering::SeqCst);
+                     }
+                     _ => {}
