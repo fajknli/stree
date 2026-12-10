@@ -22,6 +22,7 @@ mod ipc;
 mod layout;
 mod protocol;
 mod registry; // ← 新增
+mod runtime; // ← 新增：运行目录（${XDG_RUNTIME_DIR:-/tmp/stree-$UID}，0700）
 mod search;
 mod signal;
 mod style;
@@ -34,6 +35,10 @@ use crossterm::{terminal, ExecutableCommand};
 use crossterm::event::{self, Event, EnableMouseCapture, DisableMouseCapture};
 use std::time::Duration;
 use std::io::{self, stdout, Read, Write, IsTerminal};
+
+/// 本进程 IPC socket 路径的显式持有点（panic hook 清理用）。
+/// 【还债】退出清理不再依赖 $STREE_SOCK 环境变量（可能被外部改动/缺失）。
+static SOCKET_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -103,6 +108,10 @@ enum Commands {
     Attach {
         key: String,
     },
+    /// 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）
+    Kill {
+        key: String,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -117,6 +126,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Commands::Attach { key }) = cli.command {
         return attach::run_attach_client(&key);
     }
+    if let Some(Commands::Kill { key }) = cli.command {
+        return cmd_kill(&key);
+    }
 
     // ---- daemon 拆分：父进程只负责拉起 + 等就绪 + 透传退出码；子进程真正当 daemon ----
     if let Some(key) = cli.daemon.clone() {
@@ -128,17 +140,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let original_hook = std::panic::take_hook();
     let hook_key = daemon_key.clone();
+    let hook_is_daemon = daemon_key.is_some();
     std::panic::set_hook(Box::new(move |panic_info| {
-        let _ = terminal::disable_raw_mode();
-        let _ = stdout().execute(DisableMouseCapture);
-        let _ = stdout().execute(terminal::LeaveAlternateScreen);
-        let _ = stdout().execute(crossterm::cursor::Show);
-        if let Ok(sock_path) = std::env::var("STREE_SOCK") { let _ = std::fs::remove_file(sock_path); }
+        // 【收紧】终端恢复仅在前台（掌握 TTY 控制）时执行；
+        // daemon 无 TTY，控制序列只会写进重定向的日志/继承 stdout，纯污染。
+        if !hook_is_daemon {
+            let _ = terminal::disable_raw_mode();
+            let _ = stdout().execute(DisableMouseCapture);
+            let _ = stdout().execute(terminal::LeaveAlternateScreen);
+            let _ = stdout().execute(crossterm::cursor::Show);
+        }
+        // socket 清理走显式持有路径，不再依赖 $STREE_SOCK 环境变量
+        if let Some(p) = SOCKET_PATH.get() { let _ = std::fs::remove_file(p); }
         if let Some(k) = &hook_key { let _ = registry::remove(k, std::process::id()); }
         original_hook(panic_info);
     }));
 
     let ipc_server = ipc::IpcServer::new()?;
+    let _ = SOCKET_PATH.set(ipc_server.socket_path.clone());
     std::env::set_var("STREE_SOCK", ipc_server.socket_path.clone());
 
     if let Err(e) = signal::init_signal_handler() {
@@ -153,6 +172,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let key_bindings = config::BindConfig::parse(&cli.ons);
+    // 【语义修正 v2.1】撤销 remap_quit_for_daemon：q 一律保持 __EXIT__（"关闭我的界面"）。
+    // daemon 下由 event_handler 分派处解释为断开当前投影（会话继续）；终结会话的键盘入口
+    // 只剩用户显式绑定的 __DAEMON_EXIT__，命令行入口是 stree kill <key>。
 
     // 【daemon 修复】无头模式跳过 stdin：nohup / ssh 无终端 / 管道未关闭的父进程
     // 会让 read_to_string 永久阻塞。数据集一律由 --tree "Name:cmd" 提供（照旧同步执行，与前台一致）。
@@ -195,6 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- daemon 分支：无 TTY；注册表条目在 Engine 就绪后才写入 ----
     if let Some(key) = &daemon_key {
+        engine.is_daemon = true;
         let attach_server = attach::AttachServer::new()?;
         registry::register(&registry::Entry {
             key: key.clone(),
@@ -465,6 +488,16 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     cmd.env("STREE_DAEMON_CHILD", "1")
         .stdin(std::process::Stdio::null());
 
+    // 【stdio 策略】daemon 无 TTY：stdout/stderr 重定向到运行目录日志（追加），
+    // 同步阻塞命令的输出 / panic 信息都有落盘处可查；打开失败则保持继承（旧行为）。
+    let log_path = runtime::path_in_runtime(&format!("stree_daemon_{}.log", runtime::sanitize_key(key)))?;
+    if let Ok(log_file) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let stderr_file = log_file.try_clone()?;
+        cmd.stdout(std::process::Stdio::from(log_file));
+        cmd.stderr(std::process::Stdio::from(stderr_file));
+    }
+    eprintln!("[stree-daemon] 日志: {}", log_path.display());
+
     // setsid：脱离 controlling terminal。tmux kill-session 的 SIGHUP 传不到子进程。
     {
         use std::os::unix::process::CommandExt;
@@ -499,8 +532,8 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "[stree-daemon] '{}' 未在 {}s 内完成注册（数据源太慢可设 STREE_DAEMON_READY_TIMEOUT）",
-                key, ready_timeout
+                "[stree-daemon] '{}' 未在 {}s 内完成注册（数据源太慢可设 STREE_DAEMON_READY_TIMEOUT；日志见 {}）",
+                key, ready_timeout, log_path.display()
             ).into());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -548,6 +581,12 @@ fn run_daemon_loop(
             engine.prev_rects.clear();
         }
         let (mut pending_keys, resize) = attach.drain_upstream();
+        // 【@sync 修复】@sync / 新投影请求全量时，本帧渲染必须走 force_full：
+        // 清 prev_rects → render_all 输出 SGR Reset + Clear All + 整屏字节，
+        // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
+        if attach.needs_full() {
+            engine.prev_rects.clear();
+        }
         if let Some((c, r)) = resize {
             if c > 0 && r > 0 && (c, r) != (columns, rows) {
                 // 与前台 resize 路径逐行对应（原主循环 L172-177）
@@ -584,6 +623,14 @@ fn run_daemon_loop(
             }
         }
 
+        // 【语义修正 v2.1】投影按 q（__EXIT__）→ 断开当前投影，daemon 存活、状态保留；
+        // 下一个 attach 接入时走 Full 帧重新对齐。
+        if engine.client_detach_requested {
+            engine.client_detach_requested = false;
+            eprintln!("[stree-attach] 投影请求退出（__EXIT__），断开连接，会话继续运行");
+            attach.kick_client();
+        }
+
         // 与前台一致：事件/数据更新可能清过 prev_rects，渲染前重算布局真相
         if engine.prev_rects.is_empty() {
             all_rects = engine.calc_all_rects(columns, rows);
@@ -609,11 +656,20 @@ fn run_daemon_loop(
         std::thread::sleep(Duration::from_millis(16));
     }
 
-    // 清理：socket + attach socket + 注册表条目
-    let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
+    // 统一收口：socket（显式持有路径，不依赖 $STREE_SOCK）+ attach socket + 注册表条目。
+    // 触发源：__DAEMON_EXIT__（显式绑定）/ stree kill <key>（SIGTERM）/ SIGINT / SIGTERM
+    // —— 全部汇聚到主循环 break 后的这里。投影按 q 只断开投影，不走这里。
+    daemon_shutdown(&ipc_server, &mut attach, daemon_key);
+    Ok(())
+}
+
+/// daemon 唯一的 shutdown 例程：unlink IPC socket → 清 attach → 注销注册表。
+/// 谁调用主循环退出，谁就走这里；panic 路径另有 hook 里的兜底清理（同一批路径）。
+fn daemon_shutdown(ipc_server: &ipc::IpcServer, attach: &mut attach::AttachServer, daemon_key: &str) {
+    let _ = std::fs::remove_file(&ipc_server.socket_path);
     attach.cleanup();
     let _ = registry::remove(daemon_key, std::process::id());
-    Ok(())
+    eprintln!("[stree-daemon] '{}' 已退出并完成清理", daemon_key);
 }
 
 /// `stree ls`：注册表全量 + ping 探活。
@@ -634,4 +690,30 @@ fn cmd_ls() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+
+/// `stree kill <key>`：按 key 找活实例，发 SIGTERM；daemon 收到后走统一 daemon_shutdown 收口
+/// （unlink socket + 清 attach + 注销注册表条目）。轮询确认退出，超时报错。
+fn cmd_kill(key: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let entry = registry::lookup_alive(key)?.ok_or_else(|| {
+        format!("[stree-kill] 没有活着的 daemon '{}'（用 stree ls 查看）", key)
+    })?;
+    let rc = unsafe { libc::kill(entry.pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    println!("[stree-kill] 已向 '{}' (pid {}) 发送 SIGTERM，等待退出…", key, entry.pid);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        // socket 被 daemon_shutdown unlink（或进程已死）→ ping 失败即收口完成
+        if !registry::ping(&entry.sock, std::time::Duration::from_millis(200)) {
+            println!("[stree-kill] '{}' 已退出并完成清理", key);
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(format!(
+        "[stree-kill] '{}' (pid {}) 5s 内未完成收口（信号已送达？日志见运行目录）",
+        key, entry.pid
+    ).into())
 }

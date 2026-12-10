@@ -62,6 +62,10 @@ pub struct OverlayLayer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InternalCommand {
     Exit,
+    /// daemon 会话终结动词（__DAEMON_EXIT__）。
+    /// 【语义修正 v2.1】__EXIT__ 与进程形态无关：前台退主循环，daemon 断开当前投影（会话继续）。
+    /// __DAEMON_EXIT__ 不自动绑定 —— 只在用户显式 `--on "x=__DAEMON_EXIT__"` 时存在。
+    DaemonExit,
     Esc,
     Tab,
     Up,
@@ -95,6 +99,7 @@ impl InternalCommand {
         let val = args.get(1).cloned();
         match (cmd, val) {
             ("__EXIT__", None) => Some(Self::Exit),
+            ("__DAEMON_EXIT__", None) => Some(Self::DaemonExit),
             ("__ESC__", None) => Some(Self::Esc),
             ("__TAB__", None) => Some(Self::Tab),
             ("__UP__", None) => Some(Self::Up),
@@ -220,6 +225,12 @@ pub struct Engine {
     pub layout_blueprint: Vec<String>,
     pub overlay_stack: Vec<OverlayLayer>, // 【新增】统一覆盖栈
     pub custom_vars: HashMap<String, String>,
+    /// 进程形态标志：true = --daemon 无头模式。
+    /// 用于动词分派（__EXIT__ / __DAEMON_EXIT__）与 runner 的终端操作门控。
+    pub is_daemon: bool,
+    /// 【语义修正 v2.1】daemon 收到 __EXIT__（投影按 q）时置位：
+    /// 主循环消费后断开当前投影连接，daemon 会话继续运行。
+    pub client_detach_requested: bool,
 }
 
 fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, &str) {
@@ -529,6 +540,8 @@ impl Engine {
             layout_blueprint: layout_strings,
             overlay_stack: Vec::new(), // 【新增】初始化
             custom_vars: HashMap::new(),
+            is_daemon: false, // main.rs 的 daemon 分支会显式置 true
+            client_detach_requested: false,
         };
 
         engine.is_initialized = false;
@@ -1076,6 +1089,19 @@ impl Engine {
             }
             self.mark_all_dirty();
         }
+    }
+
+    /// 状态栏临时提示（3 秒过期，复用 @message 系统命令的展示通道）。
+    /// daemon 下被忽略的动词用它告知 attach 端"发生了什么"，而不是无声吞掉按键。
+    pub fn set_status_notice(&mut self, msg: &str) {
+        let expire = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for comp in self.components.values_mut() {
+            if let Component::StatusBar(s) = comp {
+                s.message = Some(msg.to_string());
+                s.message_expire = Some(expire);
+            }
+        }
+        self.mark_all_dirty();
     }
 
     /// 清理过期的状态栏临时消息

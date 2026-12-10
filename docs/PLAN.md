@@ -1,269 +1,589 @@
-# PLAN.md — stree 无头化与投影：实施计划
+# PLAN.md — stree 无头化与投影：实施计划（v4 / plan3）
 
-> 目标形态：一个二进制、三个动词——前台（现状，冻结）→ `--daemon X`（无头权威）→ `attach X`（投影）；之后的中继与聚合全部搭 attach 协议的便车。
+> 目标形态：一个二进制、三个动词——前台（冻结）→ `--daemon X`（无头权威）→ `attach X`（投影）。
 >
-> 动机一句话：AI agent 时代的任务没有 TTY、活得比调用者久、从任意进程发起。普通 stree 的三个前台假设（有 TTY / `$STREE_SOCK` 私有寻址 / 谁看谁启动）在这个拓扑下全面碰壁。daemon 的不可替代增量收敛为两样：**公共寻址 + 免重推**。
+> **本版性质：状态对齐版 + 逐阶段展开版。**
+> v3 是"没读源码的计划"，v4 是"读完了源码、也跑过了 v1"的计划。
+> 本版除了对齐真实状态，还把每个 Phase 展开成"它解决什么问题、为什么存在、怎么做、怎么验、红线在哪"，
+> 让没读过前面讨论的人也能独立看懂每一阶段。
 
 ---
 
-## 0. 总 gate（开工判据）
+## 0. 先看这一页：现在到哪了
 
-1. 有没有“终端关了还得活，且带着引擎攒的状态”的真实任务？（AI 长跑、cron、agent 子任务）
-2. 有没有“查看器不是我启动的”需求？（换终端 attach、多窗口同看）
-
-- 两个都没有 → 全计划冻结。
-- 只有 1 → 做 Phase 0/1，到此为止。
-- 两个都有 → 进入 attach 的等待期：按 §6 手工模仿，**第三笔失败才开工 2a + Phase 2**。
-- Phase 3 尾巴按 §6 逐项计数，不打包。
-
-## 1. 三轴分账（写死，防止再混）
-
-| 轴 | 问题 | 归属 |
-| :--- | :--- | :--- |
-| 1 生命周期 | 进程死不死于终端会话 | `--daemon`，仅此而已 |
-| 2 状态权威 | 谁拥有真相、谁串行化写入 | 实例内已有（单写者事件循环），不新增 |
-| 3 视图复制 | 谁把真相镜像给谁 | attach 协议，来自投影，与 daemon 这个 flag 无关 |
-
-## 2. CLI 变更总表
-
-“冻结”的准确含义：**无参启动的 UI 行为与字节输出不变**。注册表写入是新增副作用，`--name` 是新增可选参数，二者都不改既有行为。
-
-| 命令 | 状态 | 说明 |
-| :--- | :--- | :--- |
-| `stree`（无参） | 冻结 | 无参行为与字节输出不变 |
-| `stree --name X` | 新增（前台可选） | 注册表命名；未命名前台在 `ls` 里可见，但不可 `-d` 寻址 |
-| `stree --daemon X` | 新增 | 无头权威：留引擎/socket/信号池/`@` 脚本/变量/布局 AST；**不运行**渲染循环、键鼠、TTY、阻塞脚本（渲染代码保留，2a 重构为按投影按需） |
-| `stree attach X` | 新增 | 投影：上行键鼠/终端能力/resize/`@sync`；下行收帧写 PTY；无状态、无 socket、无脚本 |
-| `stree ls [--json]` | 新增 | 扫描注册表 + ping，列实例（前台 + daemon）；`--json` 供 agent |
-| `stree update [-d X]` | 扩展 | 现状 `$STREE_SOCK` 行为不动；`-d X` 查注册表直连 |
-| 阻塞模式脚本 | daemon 下禁 | **启动时静态拒绝**：非 `@` 的外部命令绑定 → 不启动，列出违规项；错误写 log，有投影时推 statusbar |
-
-**寻址与注册表：**
-
-- base：`${XDG_RUNTIME_DIR:-/tmp/stree-$UID}`。目录 0700、校验 owner；校验失败 → 警告并回退 `/tmp`（日志写明实际 base，不静默）。
-- IPC socket：`$base/X.sock`；attach socket：`$base/X.attach.sock`（独立，见 Phase 2）。
-- 注册表：`$base/registry`，JSON Lines，一行一实例，flock 保护读改写。
-- 实例名：`[a-zA-Z0-9_-]{1,64}`（sockaddr 108 字节预算）。
-- bind 失败 → 先 connect 探活：活着 → 报 name taken；死了 → unlink 重绑。
-- **ping 是真相，registry 只是 hint**（PID 会复用）。
-- 发现顺序：`-d X` 与 `attach X` 都先查注册表；注册表缺失时回退约定路径（仅 daemon 有约定路径）。
-
-## 3. 阶段
-
-### Phase 0 — 寻址与发现（1-2 天，前置债）
-
-- 注册：前台和 daemon 一律写 `{name, type, pid, sock, attach, started_at, tty, cwd}`；退出清理；崩溃残留由 ping 判定。
-- 命名：前台 `--name` 可选；未命名注册为 `<pid>`，`ls` 显示 tty/pid，不可 `-d` 寻址。
-- `stree ls`：扫描 + `@ping`（300ms 超时，超时标 `STALE`，不删条目）；表格 + `--json`。
-- `@ping`：新增系统指令，处理完返回，不改状态。
-- 注册失败策略：前台 → 进屏前 stderr 警告一次并继续；daemon → 致命（可寻址是它的存在理由）。
-
-**验收：**
-
-```bash
-# 固定 base，两边一致；env -i 证明不依赖任何 stree 环境变量
-BASE=/tmp/stree-test-$$; mkdir -p "$BASE"; chmod 700 "$BASE"
-printf 'a\tA\tp\t\n' > /tmp/min.tsv
-
-env -i PATH="$PATH" XDG_RUNTIME_DIR="$BASE" \
-  stree --daemon notes --tree "main:cat /tmp/min.tsv"
-env -i PATH="$PATH" XDG_RUNTIME_DIR="$BASE" stree ls | grep notes
-echo ping | env -i PATH="$PATH" XDG_RUNTIME_DIR="$BASE" \
-  stree update -d notes Status
-
-# 前台命名可发现
-tmux new-session -d -s fm -x 80 -y 24 \
-  "stree --name fm --tree 'main:cat /tmp/min.tsv'"
-stree ls | grep fm
+```
+Phase 0   注册表与发现          ✅ 已完成
+Phase 1   --daemon 无头权威     ✅ 已完成
+Phase 2   attach v1（单投影）   ✅ 已完成并验收
+Phase 2a  渲染重构              ❌ 当前欠账（下一步）
+Phase 3   多投影与交互尾巴      ⬜ 未开始（需 2a 先做）
+Phase 2 完整版  队列/写线程/背压/hello   ⬜ 未开始（2a 之后）
+Phase 4   中继（跨机器 fan-out）         ⬜ 未开始（场景触发）
+Phase 5   聚合（一屏看 N 个 daemon）     ⬜ 未开始（场景触发）
 ```
 
-### Phase 1 — `--daemon X`（2-3 天，减法）
+**一句话现状**：daemon 能起、能被找到、能被 attach、能 detach、能被 kill、断号能自愈。
+**一句话欠账**：渲染仍是进程级单例（单屏假设），这是 2a 要解决的，也是多投影/背压/性能的地基。
 
-- **不运行**：渲染循环、双缓冲输出、键鼠解析、TTY 管理、阻塞模式。代码不删——渲染管线在 2a 重构为按投影按需运行。
-- 留：引擎、socket、8 信号池、`--on`、`@` 调度、变量池、布局 AST（不求值——没有终端尺寸）。
-- 生命周期：**re-exec + setsid**。`stree --daemon X` 用 `current_exe()` 拉起 `--daemon-child X`；`pre_exec` 里 `setsid`，stdio 指向 log 或 `/dev/null`；父进程等 socket 就绪再 `exit 0`，就绪前捕获子进程 stderr，失败时打印并非零退出。**不 fork**（Rust 带线程 fork 是隐患），**不 chdir**（`@` 脚本依赖启动 cwd），保留环境变量。
-- `@` 脚本继承指向 daemon 自己的 `STREE_SOCK`，否则 daemon 下所有 `stree update` 打到别处或失败。
-- 阻塞绑定：启动时扫描所有 `--on`，非 `@` 的外部命令绑定 → 拒绝启动并列出。daemon 无屏可借，不能等触发时才报。
-- 数据源失败：首次加载失败 → 非零退出；运行期 reload 失败 → 活着，log + statusbar（有投影时）。
-- 日志：`--log FILE` 可选；默认丢弃 stderr；长跑进程要有大小上限或轮转。
-- 退出：`@exit` / SIGINT / SIGTERM → 清理 socket + registry；SIGKILL 残留由 ping 判定。
+---
 
-**契约措辞（改文档不改行为）：**
+## 1. 三个角色、两层代码、一个二进制
 
-§10 的“阻塞脚本严禁调 IPC”**不能删除，只能限定在前台模式**。前台仍有阻塞脚本，死锁场景仍在。改写口径：“daemon 模式下阻塞脚本被拒绝，因此 §10.1 仅适用于前台。”
+### 1.1 三个角色
 
-**v1 拍板项：**
-
-| 决定 | 选择 | 理由 |
+| 角色 | 是什么 | 今天的状态 |
 | :--- | :--- | :--- |
-| daemon 下 `--view` 预览 | lazy：首个投影 attach 后按它的尺寸触发；之前不跑 | 无投影时 `{width}/{height}` 无定义 |
-| 阻塞脚本 | 启动即拒 | 无屏可借，静默降级是撒谎 |
-| 布局 AST 求值 | 投影上报尺寸时 | daemon 无终端尺寸 |
+| 前台 stree | 你现在用的样子，行为冻结 | ✅ 不动 |
+| daemon stree | 同一台引擎，拔掉终端，插上 socket | ✅ 已实现 |
+| attach stree | 把 daemon 的画面搬进本地终端的小客户端 | ✅ 已实现（单投影） |
 
-**验收：**
+**关键理解**：这三个不是三个程序，是**同一个二进制的三个动词**。`stree`、`stree --daemon X`、`stree attach X` 跑的是同一份代码，走不同分支。
 
+### 1.2 两层代码
+
+整个代码库只切一刀：
+
+- **CORE（内核）**：树、数据源、布局、`@` 脚本、IPC、信号池。**它不知道终端存在。**
+- **输出侧（front）**：前台 = 直接写终端（TtySink）；daemon = 把渲染字节编码成帧（FrameSink）+ 投影管理。
+
+attach 客户端在 front 之外，**不 import CORE**——这是它"永远小"的保证。
+
+### 1.3 为什么只切一刀、不拆二进制
+
+- 拆两个二进制 = 多一份发布、多一套版本对齐，收益为负。
+- 拆两个仓库 = attach 会慢慢 import CORE，变成第二个引擎。
+- **代码 2 层，磁盘 1 个二进制，运行时 3 个角色。** 记住这句就够。
+
+---
+
+## 2. 五个词，全文只用这五个
+
+| 词 | 意思 |
+| :--- | :--- |
+| 权威 authority | 拥有状态真相的那一个进程（daemon），串行化一切写入 |
+| 投影 projection | 一个 attach 客户端看到的画面。真相在 daemon，画面只是副本 |
+| 帧 frame | daemon 发给投影的一段字节 = 这一次画面变化 |
+| epoch | 第几轮"完整真相"。每次发全量帧 +1；epoch 变了，之前的缓存作废 |
+| seq | 这一轮里的第几帧。seq 断了，投影发 `@sync` 要全量 |
+
+---
+
+## 3. 三轴分账（防止概念再混）
+
+| 轴 | 问题 | 归属 | 今天状态 |
+| :--- | :--- | :--- | :--- |
+| 1 生命周期 | 进程死不死于终端会话 | `--daemon`，仅此而已 | ✅ re-exec + setsid |
+| 2 状态权威 | 谁拥有真相、谁串行化写入 | 实例内单写者事件循环，不新增 | ✅ 未变 |
+| 3 视图复制 | 谁把真相镜像给谁 | attach 协议，与 daemon 这个 flag 无关 | ✅ v1 单投影 |
+
+**为什么写死这三轴**：因为过去容易把"daemon"和"多投影"混在一起谈。daemon 只解决轴 1（生命周期），多投影是轴 3（视图复制），两者独立。
+
+§2 词汇表 epoch “每次发全量帧 +1” 与 v1 不符：v1 只在新投影 attach 时 +1，@sync/resize 只置 pending_full、同 epoch 发 Full。§5.2 写的是目标语义，别混。
+
+---
+
+## 4. 每个 Phase 是干什么的（核心章节）
+
+下面每个 Phase 都按同一个模板：**它解决什么问题 → 为什么在这个位置 → 做什么 → 怎么验 → 红线**。
+
+### Phase 0 — 注册表与发现（✅ 已完成）
+
+**它解决什么问题**：让任何 stree 实例能被"找到、ping 通、列出来"。
+在 Phase 0 之前，每个 stree 只知道自己的 `$STREE_SOCK`，别的进程找不到它。没有"发现"，attach 和 `stree update --key` 都无从谈起。
+
+**为什么排在最前**：它是纯增量，不碰渲染，是最安全的地基。attach 和跨 shell 操作都依赖"找到实例"这第一件事。
+
+**做什么**：
+1. 定运行目录 `${XDG_RUNTIME_DIR:-/tmp/stree-$UID}`，0700，校验属主。
+2. 注册表文件 `stree_registry.jsonl`，JSON Lines，一行一实例，flock 保护读改写。
+3. `@ping` 系统指令：处理完即返回，不改状态；超时标 `STALE`，不删条目。
+4. 注册与清理：启动写条目，正常退出删行，SIGKILL 残留靠 ping 判定。
+5. `stree ls`：扫描注册表 + 逐个 ping，表格输出。
+
+**怎么验**：起一个 daemon，`stree ls` 能看到；`stree update --key X` 能推数据；kill 后 `ls` 显示 STALE 或条目被清。
+
+**红线**：前台无参行为与字节输出冻结；注册失败只 stderr 警告一次并继续。
+
+---
+
+### Phase 1 — `--daemon X` 无头权威（✅ 已完成）
+
+**它解决什么问题**：证明"没有终端，引擎也能活"。
+这是整个计划最反直觉的一步：**先证明引擎不依赖终端，再谈把画面搬走**。顺序反了会把两件事耦在一起，调不动。
+
+**为什么排第二**：daemon 是"权威"的载体。没有 daemon，"投影"没有源头。但 daemon 本身**不渲染**——这是 Phase 1 的核心减法。
+
+**做什么**：
+1. 生命周期 **re-exec + setsid**：父进程用 `current_exe()` 拉起带 `STREE_DAEMON_CHILD` 的子进程；子进程 `setsid` 脱离控制终端；父进程等注册表就绪再退出，透传退出码。**不 fork**（Rust 带线程 fork 是隐患），**不 chdir**（`@` 脚本依赖启动 cwd）。
+2. 主循环"绕过"渲染：保留引擎、socket、信号、`@` 调度、变量、布局 AST（不求值——没有终端尺寸）；跳过渲染循环、双缓冲输出、键鼠解析、TTY 管理。**代码不删**。
+3. **跳过 stdin**：daemon 分支不读 stdin（`nohup`/ssh 无终端/管道未关闭会永久阻塞）。数据集由 `--tree "Name:cmd"` 提供。
+4. `@` 脚本继承指向 daemon 自己的 `STREE_SOCK`。
+5. 阻塞绑定：daemon 无屏可借，非 `@` 外部命令绑定在 daemon 下执行时门控（跳过终端操作、stdin 断粮、同步等待保留）。
+6. 日志：子进程 stdout/stderr 重定向到 `<runtime>/stree_daemon_<key>.log`。
+7. 退出：`@exit` / SIGINT / SIGTERM / `stree kill` → 统一 `daemon_shutdown()`（unlink socket + 清 attach + 注销注册表）。
+
+**怎么验**：关终端（SIGHUP）后 daemon 仍 Alive；三个 daemon 并存；`@` 脚本回调 IPC 不死锁；`stree kill` 后无残留 socket。
+
+**红线**：本阶段不写一行渲染/网络帧代码；前台行为不变。
+
+---
+
+### Phase 2 — attach v1 单投影（✅ 已完成并验收）
+
+**它解决什么问题**：把 daemon 的画面搬进任意终端。
+Phase 1 证明了"daemon 能活但没有画面"；Phase 2 回答"画面怎么给出去"。
+
+**为什么在这个位置**：v1 只做**单投影、同步写、无队列**的最小可用版本。先把"字节能到、按键能回、断号能自愈"跑通，再谈多投影和背压。
+
+**做什么**（v1 实际实现）：
+1. FrameSink：daemon 把 `render_all` 的输出装帧，帧头 `version, type(full|diff), epoch, seq, len`。
+2. attach socket：独立于 IPC socket，落运行目录。
+3. attach 客户端：连 daemon → 收帧写 stdout → stdin 打包上行（键盘/resize）→ 本地管 raw mode / alt screen / 光标。
+4. 上行消息：`Key(1)` / `Resize(2)` / `Sync(3)`。
+5. `@sync` 断号自愈：客户端跟踪 `(epoch, seq)`，Full 帧无条件对齐，Diff 断号 → 发 `Sync` → daemon 置 `pending_full` → 下一帧 Full。
+6. 空转帧过滤：只有复位+隐藏光标的 tick 不发；有 `pending_full` 时放行。
+7. 单投影：第二个 attach 收到 `FRAME_TYPE_REJECT`，礼貌拒绝。
+
+**怎么验**（已验）：
+- 键盘操作下画面与前台一致；
+- 日志证明首帧 Full、按键后 Diff、不动时无帧；
+- `@sync` 链路通（人为丢帧后能恢复，画面不花）；
+- 重连后 Full 对齐；
+- 跨 shell `stree update --key` 推送可见。
+
+**v1 明确没做**（进 WAITING.md）：
+- 无背压：daemon 主循环同步 `send_frame`，慢投影 `write_all` 失败即踢；无队列、无写线程、无合帧。
+- diff 帧偏大（3–4KB/按键）：渲染粒度粗。
+- 无鼠标/拖拽上行：attach 里拖拽变终端文本选择。
+- 无多投影。
+- 无 hello / 能力协商；无 `projection_id`。
+- `stree ls --json`、`stree --name` 未实现。
+- `stree update` 用 `--key`，不是计划里写的 `-d`。
+
+**红线**：单投影起步；终端模式归投影；帧里永远没有模式切换字节。
+
+---
+
+### Phase 2a — 渲染重构（❌ 当前欠账，下一步）
+
+**它解决什么问题**：把"渲染结果写到哪"从"进程级单例直写"变成"每个输出目标一份上下文"。
+这是**整个计划唯一伤筋动骨的重构**，也是多投影、背压、diff 粒度、鼠标坐标翻译的共同地基。
+
+**为什么必须单列、且现在做**：
+- Phase 1 是**绕过**渲染（跳过、不碰）；
+- Phase 2 是**复用**渲染（把输出换成帧）；
+- 中间隔着一个隐藏的真重构：`PREV_BUFFER`/`CURR_BUFFER`/`CURSOR_POS` 从 thread_local 单例变成 per-sink context。
+- **当前状态是"Phase 2 做了、2a 没做"的顺序倒挂。** 单投影下恰好能跑（因为只有一个屏），但多投影/慢投影/性能都会立刻打在单例上。
+
+**它解决的真实病根（审查 §2 的 6 处）**：单屏假设不止住在 `ui/mod.rs` 的 buffer 单例，还渗在 CORE 组件状态里：
+1. `ViewState.rect_width/rect_height/max_offset` 每帧回写；
+2. 预览命令缓存键只有 entity id（不同尺寸投影拿不到按自己尺寸生成的预览）；
+3. `render_tree_comp` 渲染期回写 `t.v_scroll`；
+4. `precalculate_auto_sizes` → `auto_overrides` 按"某一屏"算；
+5. `prev_rects` / `dirty_components` 是全局脏标记；
+6. `render_view_comp` 的 `mem::take(Graphic)` + 帧尾放回（隐形契约）。
+
+**做什么**：
+1. 读代码，写 `CODE_MAP.md`，把职责钉到真实文件与行号。
+2. 加 `STREE_DUMP_FRAMES=<file>` 调试开关：每帧把 cell 内容落盘。
+3. 旧构建录基线：固定场景集（几种树形、几种尺寸、一组按键序列）。
+4. 抽 `RenderSink` trait；`CURR/PREV` 单例挪进 sink 持有的 `RenderContext`（buffer 对、尺寸、能力、`LAST_SENT`、已发送 SGR/光标）。
+5. 剥离上面 6 处屏幕状态（改只读或按 sink 拆）。
+6. 前台改走 TtySink。
+
+**怎么验**：
 ```bash
-# 存活：关终端（SIGHUP）后仍在
-tmux new-session -d -s d "stree --daemon notes --tree 'main:cat /tmp/min.tsv'"
-tmux kill-session -t d
-stree ls | grep notes
-echo ping | stree update -d notes Status
-
-# 三 daemon 并存
-for n in X Y Z; do stree --daemon "$n" --tree "main:cat /tmp/min.tsv"; done
-stree ls | grep -E '^(X|Y|Z)'
-
-# 阻塞绑定启动即拒
-stree --daemon bad --on "enter=cat"; echo $?    # 非零，错误列出 enter=cat
-
-# @ 脚本回调 IPC 不死锁（STREE_SOCK 已继承）
-stree --daemon ipc --tree "main:cat /tmp/min.tsv" \
-  --on "load=@sh -c 'echo hi | stree update Status'"
-sleep 1; stree ls | grep ipc                     # 仍存活
-```
-
-### Phase 2 — attach v1（约 1 周 + 2a，单投影起步）
-
-**先定死的四件事：**
-
-| 决定 | 选择 | 理由 |
-| :--- | :--- | :--- |
-| 帧编码 | **ANSI 字节流**。全量帧 = 清屏起手的整屏重绘字节；diff 帧 = 现有双缓冲 diff 本来要写 TTY 的字节 | 渲染管线只换输出 sink，复用最大；Sixel 天然透传 |
-| attach socket | 独立 `$base/X.attach.sock` | IPC 路径一个字节不动；attach 有自己的帧头、限额（建议 8MB）、无 2 秒超时 |
-| 终端模式 | 投影拥有 alternate screen / 鼠标 / 光标 | daemon 帧只含内容字节，不含终端模式切换 |
-| 帧头 | `version, type(full\|diff), epoch, seq, len` | 版本不匹配大声报错；epoch/seq 见下 |
-
-**按需渲染：** 无投影时零渲染；状态变化只置脏，不渲染。首个投影 attach 时按它的 viewport 全量渲染。
-
-**恢复语义：**
-
-- 全量帧 + `(epoch, seq)`，per-projection context 各自计数。
-- `epoch` 在每次全量帧时自增（attach / resize / `@sync` / 队列溢出）。
-- `seq` 由写线程在真正发出时分配——合帧、丢帧都不会产生 seq 空洞。
-- 投影检测断层/断线 → 发 `@sync` → daemon 回全量帧。
-
-**背压（红线 4）：**
-
-- 每投影有界队列 + 独立写线程 + 合帧。
-- 溢出时不丢 diff 了事：标记 context `needs-full`，下一帧发全量。
-- diff 对着“上次真正发出去的 buffer”算，不是“上次渲染的 buffer”；diff-emit 从渲染步骤挪到写线程。
-
-**hello 与输入：**
-
-- hello 上行：协议版本、`TERM`、`COLORTERM`、图形能力（Sixel/Kitty）、viewport `(w,h)`。
-- 输入带 `projection_id`，坐标按该投影的布局翻译（80x24 和 200x60 上 (10,5) 打中的不是同一个组件）。v1 单投影也把字段留好。
-- 多投影键盘：所有 attach 的键进 daemon 事件队列按到达序排队，单写者裁定；v1 不做焦点仲裁。
-
-**v1 限制：** 单投影；无焦点仲裁；resize 全量重发不求增量；无 detach；多投影 Sixel 路由留尾巴（单投影字节透传已可用）；daemon 退出 → 投影显示退出并非零退出。
-
-#### Phase 2a — 渲染上下文重构（Phase 2 前置，单列）
-
-- 抽 `RenderSink`：前台 `TtySink`，投影 `FrameSink`（每投影一个 context）。
-- context 持有：cell buffer 对、尺寸、终端能力、`LAST_SENT`，以及“已发送”的终端状态（光标位置、SGR）——这些跟 `LAST_SENT` 走，不能留在全局。
-- 这是 Phase 1“不运行渲染”与 Phase 2“按投影渲染”之间隐藏的真重构；不单列会低估 Phase 2。
-
-**验收（帧 dump，不抓 PTY 字节）：**
-
-```bash
-# 加调试开关（如 STREE_DUMP_FRAMES=<file>），每帧落盘 cell 内容
-# 旧构建与新构建同场景、同尺寸、同按键序列，dump 必须一致
 STREE_DUMP_FRAMES=/tmp/before.dump stree ...   # 旧构建
 STREE_DUMP_FRAMES=/tmp/after.dump  stree ...   # 新构建
-diff /tmp/before.dump /tmp/after.dump          # 应为空
+diff /tmp/before.dump /tmp/after.dump          # 必须为空
+```
+外加手动双尺寸冒烟（哪怕手工拼接）。
+
+**为什么用帧 dump 而不是抓 PTY 字节**：PTY 原始字节受时序和终端状态影响，不可回归；帧 dump 是确定性的。
+
+**红线**：这一阶段不写任何 daemon/attach 新功能。**行为不变是唯一目标**；谁想"顺手改进渲染"，打回去。
+
+---
+
+### Phase 3 — 多投影与交互尾巴（⬜ 需 2a 先做）
+
+**它解决什么问题**：从"一个投影"到"多个投影同时在线、能交互"。
+Phase 2 v1 是单投影；Phase 3 把"投影"从单数变成复数，并补上鼠标/拖拽/焦点。
+
+**为什么必须等 2a**：多投影 = 多个尺寸同时渲染 = 必须有 per-sink context。跳过 2a 直接做多投影，会打在单例 buffer 上，互相覆盖。
+
+**它包含的尾巴项（按触发条件逐项做，不打包）**：
+
+| 项 | 它解决什么 | 触发条件 |
+| :--- | :--- | :--- |
+| 多投影 | 第二个终端同时看同一个 daemon | 第二个投影真实出现 |
+| 多投影 resize 增量 | 不同尺寸投影各自全量重发太浪费 | 第二投影尺寸不同 |
+| 多投影 Sixel 路由 | 多人看图形（单投影字节透传已可用） | 有人多投影看图形 |
+| 鼠标/拖拽上行 | attach 里能悬停/拖拽，不再是文本选择 | 交互需求真实出现 |
+| 焦点仲裁 | 多人操作同一个 daemon 不打架 | 多人操作真的打架 |
+| 按尺寸缓存 View 命令 | 不同尺寸投影各拿各的预览 | 多尺寸投影并存 |
+| `prev_rects`/`dirty_components` 按 sink 拆 | 一个投影的脏不污染另一个 | 多投影 |
+| resize 去抖 | 拖终端窗口时全量重发过频 | 实测过频 |
+| render context 回收 | 反复 attach/detach 出现泄漏 | 实测泄漏 |
+| detach（前台变身 daemon） | v2 特性 | 另立项 |
+| TTY lending（脚本借投影的屏） | 交互脚本在 attach 侧跑 | attach 稳定后 |
+
+**怎么验**：按项验。比如多投影 = 两个不同尺寸 attach 同时在线，各自画面正确、互不干扰；鼠标 = attach 里拖拽与前台行为一致。
+
+**红线**：逐项计数，不打包；每项有自己的触发条件，没触发不做。
+
+---
+
+### Phase 2 完整版 — 队列 / 写线程 / 合帧 / hello（⬜ 2a 之后）
+
+**它解决什么问题**：v1 的"同步写、无队列"在慢投影/多投影下会踢连接或拖慢 daemon。完整版把"发帧"从主循环里解耦出来。
+
+**为什么单列、且必须在 2a 之后**：完整版需要"diff 对着上次真正发出的 buffer 算"（per-sink context）、"每投影一条有界队列 + 独立写线程"（多投影）、"溢出标 needs-full"（背压）。这些全部依赖 2a 的 context。
+
+**它包含**：
+1. 每投影有界队列 + 独立写线程 + 合帧；daemon 主循环永远不等慢投影。
+2. 溢出标 `needs-full`，下一帧全量自愈（不是丢 diff 了事）。
+3. diff-emit 从渲染步骤挪到写线程，对着 `LAST_SENT` 算。
+4. hello 握手：上行协议版本、`TERM`、`COLORTERM`、图形能力、viewport `(w,h)`；版本不匹配大声报错。
+5. 上行带 `projection_id`；坐标按该投影的布局翻译。
+
+**怎么验**：慢客户端（`kill -STOP` 或用不读 socket 的进程）不拖死 daemon；溢出后下一帧是全量；hello 版本不匹配报错。
+
+**红线**：不改变 v1 已验收的帧格式语义；背压不引入静默降级。
+
+---
+
+### Phase 4 — 中继 / 级联（fan-out，⬜ 场景触发）
+
+**它解决什么问题**：跨机器、跨网段，看不到同一个 unix socket。
+中继把"一个上游 daemon"的画面转发给"多个下游 attach"，跨过 unix socket 的边界。
+
+**它是什么（关键理解）**：中继**不是新系统**，它是三个零件焊死：
+- 一个 attach 客户端（连上游 daemon）；
+- 一个 daemon 服务端（收下游 attach）；
+- 一个转发循环。
+
+**"没下游 attach 时它做什么"**：仍在维持上游连接、仍在按 `(origin_id, seq)` 去重、仍缓存最后一份全量帧。有下游 attach 时，`@sync` 直取缓存，不用回上游要。**它不是"没 attach 就闲置"，是"没 attach 也保持热缓存"。**
+
+**它不做什么**：不持有真相、不跑 `@` 脚本（宪法 §8 第 4 条）。它只搬运字节。
+
+**做什么**：
+1. 帧头加 `(origin_id, epoch, seq)`，`origin == 自己` 的帧直接丢弃——**协议层免疫环**。
+2. 下游按 `(origin, seq)` 单调水位去重，不缓存无限集合。
+3. 按 viewport 尺寸类缓存最后一份全量帧，供下游 `@sync` 直取。
+4. 入口条件：每个 attach 客户端声明自己的 viewport 尺寸，relay 按尺寸类开多条上游连接（v1 relay 可先只支持单一尺寸类）。
+5. 链深建议 ≤3；上游断 → 下游走既有重连自愈。
+
+**拓扑合法表**：树 合法（v1 推荐）；菱形 合法（origin 去重保正确，v1 不开口）；环 被构造性消灭。
+
+**怎么验**：remote daemon → relay → local attach 画面正确；故意配成环，帧被 origin 戳丢弃，不无限循环；relay 不跑脚本（`@` 绑定不生效）。
+
+**红线**：中继不持真相、不跑脚本；环靠协议消灭，不靠配置纪律。
+
+---
+
+### Phase 5 — supervisor 聚合（fan-in，⬜ 场景触发）
+
+**它解决什么问题**：一个屏幕看 N 个 daemon。
+场景：N 个后台 AI 任务各自立 daemon，你不想开 N 个终端窗口，想一块总屏看全部。
+
+**它是什么**：一个本地进程，同时 attach N 个上游 daemon，把每个 daemon 的画面装进本地布局槽位，合成一屏；按键路由给焦点所在槽位。
+
+```
+┌─ stree supervise ──────────────────────────────┐
+│ horizontal(area(50%):jobA, area(50%):jobB)     │
+│ ┌─ jobA（daemon A 的画面）─┐ ┌─ jobB（daemon B）─┐ │
+│ │ 树 + 预览                │ │ 树 + 预览          │ │
+│ └──────────────────────────┘ └────────────────────┘ │
+│ 状态栏：A Alive / B Alive                           │
+└────────────────────────────────────────────────────┘
 ```
 
-抓 PTY 原始字节受时序和终端状态影响，不适合做回归；帧 dump 是确定性的。
+**为什么它"不需要新协议"**：聚合器就是 attach 的一个客户端，对每个上游连一次 attach socket，收帧、发键。**协议复用 N 次 + 本地布局一次。**
 
-**Phase 2 验收：**
+**它的真实难点（不能假装没有）**：
+1. **帧字节是"整屏绝对坐标"**。上游帧里 `MoveTo(x,y)` 假设左上角是 (0,0)；塞进本地矩形 (col,row) 起始区域，必须做坐标平移——要么字节级重写 ANSI 序列，要么协议扩展让 daemon 按子区域渲染（hello 带 origin）。**这是"原样透传"之外的真实工作量。**
+2. **按键坐标翻译**：本地 (10,5) 打中哪个槽位，要翻译成槽位内局部坐标再上行。
+3. **终端能力一致**：本地能力怎么上报给每个上游。
+4. **焦点仲裁**：按键给哪个槽位。
+5. **背压放大**：N 个上游同时刷，本地一个终端写——依赖 Phase 2 完整版的队列/写线程。
 
-```bash
-# 画面一致：同尺寸、同按键；状态栏不要放 pid/socket 类占位符
-tmux new-session -d -s ref -x 80 -y 24 "stree --tree 'main:cat /tmp/min.tsv'"
-tmux new-session -d -s dm "stree --daemon notes --tree 'main:cat /tmp/min.tsv'"
-tmux new-session -d -s att -x 80 -y 24 'stree attach notes'
-sleep 1
-tmux send-keys -t ref j j k Enter; tmux send-keys -t att j j k Enter
-sleep 1
-diff <(tmux capture-pane -p -t ref) <(tmux capture-pane -p -t att)
+**依赖**：Phase 2a（per-sink context）→ 多投影 → 聚合器本地渲染 N 个槽位；Phase 2 完整版（队列/背压）→ 不被 N 个上游拖死；Phase 3 坐标翻译/焦点仲裁 → 输入路由。
 
-# 断线重连：状态在 daemon，重连后应恢复
-tmux kill-session -t att
-tmux new-session -d -s att2 -x 80 -y 24 'stree attach notes'
-sleep 1
-diff <(tmux capture-pane -p -t ref) <(tmux capture-pane -p -t att2)
+**怎么验**：两个 daemon + 一个聚合器，两个槽位画面正确、互不干扰；按 Tab 切焦点，按键路由到正确 daemon；一个上游 kill，另一个槽位不受影响。
 
-# 推送可见（≤2s 内出现）
-echo "probe-$$" | stree update -d notes Status
-for i in $(seq 20); do
-  tmux capture-pane -p -t att2 | grep -q "probe-$$" && break
-  sleep 0.1
-done
-```
+**红线**：聚合器不持真相、不跑 `@` 脚本；链深建议 ≤3。
 
-### Phase 3 — 尾巴（按场景逐个，2-4 周，不预支）
+---
 
-| 项 | 触发条件 |
+## 5. 协议设计
+
+### 5.0 设计原理：为什么是"单写者 + epoch/seq"
+
+> 这一节讲"为什么这么设计"，不是"怎么实现"。实现见 5.1 之后。
+> 写这一节的目的是：让后来的人知道每个设计选择解决了什么、代价是什么、边界在哪，
+> 而不是照着实现抄一遍、却不知道什么时候会失效。
+
+#### 5.0.1 它解决的问题，本质是三个子问题
+
+表面问题是"多个查看器看同一个真相"。真正的问题是三层叠加：
+
+1. **一致性**：副本可能落后，落后多少？怎么知道落后？
+2. **恢复**：落后了怎么追？追的时候要不要停？
+3. **背压**：追不上的人会不会拖死源头？
+
+大多数系统为这三个子问题各自发明机制（版本号/向量时钟、快照+增量、队列+丢弃策略），
+三套机制、三处可能出错。本协议把它们压成一条路径：
+
+- **epoch** 管"哪一轮真相"；
+- **seq** 管"轮内第几帧"；
+- 断了就 `@sync` 回全量。
+
+一致性、恢复、背压全部落在这条路径上。**这不是简化，是找到了三个子问题的公共结构。**
+
+#### 5.0.2 四个关键设计选择，及其代价
+
+| 选择 | 它消灭了什么 | 代价 |
+| :--- | :--- | :--- |
+| 单写者（权威唯一） | 冲突。写是串行的，冲突不可能发生，不需要 CRDT/向量时钟/tiebreaker | 吞吐有上限；第二写者出现时整套失效 |
+| epoch 全量重置 | 增量对齐的复杂性。"不猜对方状态，直接说这是新一轮完整真相" | Full 帧大；状态越大越贵 |
+| seq 由写者真正写出时分配 | seq 空洞。合帧、丢帧都不产生空洞，接收方看到不连续只可能是传输丢失 | 写者要维护 seq 状态；崩溃后要么丢要么持久化 |
+| 溢出标 needs-full，下一帧全量 | 花屏。慢投影要么被追上、要么被踢，不会"拿着错的底图做 diff" | 慢投影体验差（被踢）；v1 无队列，是"踢"不是"背压" |
+
+#### 5.0.3 为什么每个选择"结构上对"，不是"能跑"
+
+- **单写者消灭冲突**：不是绕过冲突，是让冲突不可能发生。这是架构选择，不是实现技巧。
+- **epoch 把增量对齐变成全量重置**：不猜对方状态，对齐逻辑只有一条路径，不可能有"半对齐"。
+- **seq 由写者分配**：丢帧从"需要区分的多种情况"变成"一种情况：传输丢失"，语义唯一。
+- **失败可见**：断号花屏、丢帧等 sync、首帧丢黑屏——错了就看得出来，不会悄悄错。
+
+  > 大多数分布式 bug 是"看起来对、实际错"。这套设计让失败可见，这是工程上比"优雅"更重要的性质。
+
+#### 5.0.4 这套在哪里失效（边界必须写清）
+
+1. **第二写者出现时，整套失效。** 单写者是前提；多写者要冲突合并，epoch/seq 不够。→ 这是 §9 不做清单第 1 条的由来。
+2. **写者本身要可靠。** 写者崩溃，epoch/seq 状态在内存里，重启要么全量重来、要么持久化。stree 选"daemon 崩了，attach 显示退出信息"，不试图恢复。这是选择，不是能力。
+3. **全量帧成本随状态大小增长。** 这套适用于"状态能整屏/整块表达"的场景；状态是几 GB 时要改成"快照 + 增量"。
+4. **单写者串行化写入，吞吐有上限。** 适用于"写频率低、状态变化可枚举"的场景；高吞吐写入会成为瓶颈。
+
+#### 5.0.5 为什么这套可迁移
+
+它解决的问题形状在别处反复出现：
+
+| 场景 | 单写者 | epoch 等价物 | seq 等价物 |
+| :--- | :--- | :--- | :--- |
+| stree daemon/attach | daemon | 投影轮次 | 帧序号 |
+| 构建系统 | build 进程 | 构建轮次 | 日志行号 |
+| 本地服务 + 多 CLI 监控 | 服务进程 | 状态版本 | 事件序号 |
+| 单机日志分发 | 日志写者 | 文件轮转 | 行偏移 |
+
+**适用条件**：单写者、状态可整块表达、写频率低、允许全量重发。
+**不适用**：多写者、状态巨大、写频率高、带宽敏感。
+
+#### 5.0.6 一句话总结
+
+**这套设计的价值不在"优雅"，在"把三个子问题压成一条路径、每个选择的代价和边界都写清、失败可见"。**
+大多数设计能做到"能跑"，做不到"说清边界"；能做到"优雅"，做不到"失败可见"。
+这套做到了，所以它值得作为"形状"记住，而不只是作为"stree 的实现"。
+
+### 5.1 帧
+
+**原理**：帧是"一次画面变化"的最小传输单位。分两种，因为它们回答两个不同的问题：
+
+- **全量帧（Full）**："从这一刻起，我说的是完整真相。"——回答"现在应该是什么样"。
+- **diff 帧（Diff）**："相对上次真正发出去的，变化了这些。"——回答"变了什么"。
+
+**实现**：帧头五个字段 `version, type(full|diff), epoch, seq, len`，后跟 payload（ANSI 字节流）。版本不匹配大声报错，不尝试兼容。
+
+**边界**：diff 的底图必须是"上次真正发出去的 buffer"，不是"上次渲染的"。v1 单投影同步写下两者恰好等价；多投影/写线程后必须显式区分，否则接收方拿着错的底图做 diff，永久花屏。
+
+---
+
+### 5.2 epoch：第几轮完整真相
+
+**原理**：把"增量对齐"换成"全量重置"。不猜对方现在是什么状态，直接说"这是新一轮，之前的作废"。
+
+**实现**：每次"重新开始"就 +1——新投影 attach、resize、`@sync`、队列溢出后补发。接收方收到 epoch 变了，无条件接受 Full，重置自己的对齐状态。
+
+**边界**：代价是 Full 帧大。所以 Full 不能常发——只在 attach/resize/sync/溢出时。如果状态大到 Full 不可接受，这套要改成"快照 + 增量"，epoch 语义要扩展。
+
+---
+
+### 5.3 seq：这一轮的第几帧
+
+**原理**：让"丢帧"只有一种语义——传输丢失。如果 seq 由接收方分配、或由"发送尝试"分配，丢帧/合帧就会产生空洞，接收方要区分"真空洞"和"假空洞"。
+
+**实现**：由**写线程在真正写出时**分配（v1 是在 `send_frame` 同步写成功后自增，单投影等价）。合帧、丢帧都不产生空洞，因为没写出去的帧不占 seq。接收方看到 seq 不连续，只可能是传输丢了 → 发 `@sync`。
+
+**边界**：写者要维护 seq 状态；写者崩溃后要么丢（全量重来）、要么持久化（复杂）。stree 选前者。
+
+---
+
+### 5.4 背压：慢投影不能拖死引擎
+
+**原理**：写者不能被慢读者拖住。溢出不能只丢 diff 了事——接收方会拿着错的底图做 diff，永久花屏，而且**看起来是对的**（最坏的失败模式）。
+
+**实现（目标）**：
+- 每投影一条**有界**队列 + 一个**独立**写线程 + 合帧；daemon 主循环永远不等慢投影。
+- 溢出标 `needs-full`，下一帧发全量，自愈。
+- diff 对着"上次真正发出的 buffer"算，diff-emit 在写线程。
+
+**实现（v1 实际）**：无队列、无写线程；`write_all` 失败即 `drop_client`（踢掉慢投影）。**能用，但这是"踢"不是"背压"**——慢投影体验差，且多投影/中继前必须补。
+
+**边界**：有界队列的"界"要能容纳"一帧 Full + 若干 diff"；界太小会频繁溢出，界太大内存增长。v1 没这个问题，因为没有队列。
+
+---
+
+### 5.5 输入路径
+
+**原理**：attach 不理解按键语义，只打包转发。语义在 daemon 侧解释——因为真相在 daemon，按键的效果取决于 daemon 的状态（焦点、图层、浮层）。
+
+**实现（目标）**：按键 + `projection_id` 上行；所有 attach 的键进 daemon 事件队列按到达序排队，单写者裁定；坐标按该投影的布局翻译——80x24 和 200x60 上 (10,5) 打中的不是同一个组件。
+
+**实现（v1 实际）**：只有 Key/Resize/Sync 三种上行；无 `projection_id`；无鼠标；坐标不翻译（单投影下不需要）。
+
+**边界**：多投影的"焦点仲裁"是 Phase 3 的账——v1 不做，因为"谁抢到焦点"没有正确答案，取决于使用场景。
+
+---
+
+### 5.6 终端模式归投影
+
+**原理**：谁进 alternate screen、开鼠标上报、藏光标——归**投影**自己管，不归 daemon。这样 daemon 帧里永远没有模式切换字节，只有内容字节。
+
+**为什么这样对**：换投影、重连、多投影，都不用恢复任何终端状态——因为状态在投影侧，投影退出时自己恢复。
+
+**实现**：attach 客户端进 raw mode + alt screen + 隐藏光标；退出时无条件恢复（`disable_raw_mode` / `LeaveAlternateScreen` / `cursor::Show`）。
+
+**边界**：如果投影进程被 SIGKILL，终端状态可能残留（alt screen 没退出、raw mode 没关）。这是 v1 的限制——正常退出能恢复，异常退出靠用户 `reset`。
+
+---
+
+### 5.7 已拍板的选择
+
+| 决定 | 选择 | 它消灭了什么 | 代价 / 边界 |
+| :--- | :--- | :--- | :--- |
+| 帧编码 | **ANSI 字节流** | 渲染管线只换输出 sink，复用最大；Sixel 天然透传 | 多尺寸下 daemon 要 N 次渲染（见 5.8 thick 评估） |
+| attach socket | 独立于 IPC socket | IPC 路径一个字节不动；attach 有自己的帧头/限额/无 2 秒超时 | 多一个 socket 要管生命周期 |
+| 终端模式 | 投影拥有 alt screen / 鼠标 / 光标 | daemon 帧只含内容字节 | 投影异常退出时终端状态可能残留 |
+| 帧头 | `version, type, epoch, seq, len` | 版本不匹配能大声报错；epoch/seq 语义唯一 | 帧头 14 字节固定开销（可忽略） |
+
+---
+
+### 5.8 thin vs thick：attach 自己画，还是 daemon 发字节？（已评估，选 thin）
+
+**问题**：daemon 发 Full/Diff 字节，attach 原样写终端（thin）；还是 daemon 只发结构化控制数据（布局、选中、样式），attach 本地自己渲染（thick）？
+
+**为什么选 thin**：
+1. 渲染管线只换输出 sink，复用最大；thick 要把 `ui/` 搬过去或复制一份。
+2. Sixel/Kitty 图形天然透传；thick 要解析再本地重编码。
+3. attach 保持"小到没有状态"；thick 的 attach 变成第二个引擎，违反"attach 不 import CORE"。
+4. 终端能力归投影；thick 下两边要协商 SGR，协议变复杂。
+
+**thick 的诱惑**：多尺寸投影下，daemon 只发一份结构化状态，每个 attach 按自己尺寸本地渲染，daemon 只渲 0/1 次。这对多投影是真省。
+
+**thick 的代价**：attach import 渲染管线；审查 §2 的 6 处屏幕状态要在 attach 侧再解决一遍；图形/`@` 脚本输出要序列化成新协议。
+
+**结论**：选 thin。触发重估 thick 的条件——
+- 多投影下 daemon 侧 N 次渲染成为实测瓶颈；
+- 跨机器中继带宽成为瓶颈；
+- attach 侧需要本地交互（TTY lending）。
+
+**这三个都没发生前，thin 是对的。** 现在改是过早优化，且会破坏"attach 很小"的纪律。
+
+---
+
+## 6. CLI 与寻址（以代码为准）
+
+v3 写的 `stree update [-d X]` 是目标，**实际代码是 `--key`，没有 `-d`**。以代码为准：
+
+| 命令 | 实际参数 | 状态 |
+| :--- | :--- | :--- |
+| `stree` | 无参冻结 | ✅ |
+| `stree --daemon <key>` | `--daemon` | ✅ |
+| `stree attach <key>` | subcommand | ✅ |
+| `stree ls` | subcommand，**无 `--json`** | ✅ 基础版 / ❌ `--json` 欠 |
+| `stree kill <key>` | subcommand（v2.1 新增） | ✅ |
+| `stree update <target> --key <key>` | **`--key`**，不是 `-d` | ✅（文档要改） |
+| `stree --name X`（前台命名） | 未实现 | ❌ 欠 |
+
+**寻址**：实际落点是 `${XDG_RUNTIME_DIR:-/tmp/stree-$UID}` 下的 `stree_registry.jsonl`、`stree_<pid>.sock`、`stree_attach_<pid>.sock`、`stree_daemon_<key>.log`。**v3 写的 `$base/X.sock` 是命名式路径，实际是 pid 式路径 + 注册表映射。**
+
+---
+
+## 7. 退出语义（v2.1 终版）
+
+| 动作 | 效果 |
 | :--- | :--- |
-| 多投影 resize 增量 | 第二个投影真实出现 |
-| 多投影 Sixel 路由 | 有人多投影看图形（单投影透传已可用） |
-| 焦点仲裁 | 多人操作真的打架 |
-| detach（前台变身 daemon） | v2；v1 只许有意启动 |
-| TTY lending（交互脚本借投影的屏） | attach 稳定后；借屏期间 IPC 合法，比今天阻塞模式更干净 |
-| render context 回收 | 多投影反复 attach/detach 出现泄漏 |
-| resize 去抖 | 拖终端窗口时全量重发过频 |
+| `Ctrl-Q`（attach 本地） | 本地 detach，不发 daemon，daemon 存活 |
+| `q`（经 daemon 解释） | daemon 收到 `__EXIT__` → 踢当前投影，daemon 存活、状态保留 |
+| `stree kill <key>` | SIGTERM → `daemon_shutdown()` 统一收口，轮询 ping 确认退出（5s 超时） |
+| 显式 `--on "x=__DAEMON_EXIT__"` | 终结会话 |
+| SIGTERM / SIGINT | 同 `stree kill` 路径 |
 
-### Phase 4 — 中继 / 级联（fan-out，attach 之上 +1 周）
+**`__DAEMON_EXIT__` 不自动绑定**；**q 不随进程形态变形**（撤销了早期 `remap_quit_for_daemon`）。
 
-- 中继 daemon = attach 客户端（连上游）+ daemon 服务端（收下游）+ 转发循环，三件焊死。
-- 帧头加 `(origin_id, epoch, seq)`，`origin == 自己` 的帧直接丢弃——协议层免疫环，无环从“配置纪律”降级为“配置建议”。
-- 下游按 `(origin, seq)` 单调水位去重，不缓存无限集合。
-- 中继不跑 `@` 脚本（权威唯一）；按 viewport 尺寸类缓存最后一份全量帧，供下游 `@sync` 直取。
-- **入口条件：每个 attach 客户端声明自己的 viewport 尺寸，relay 按尺寸类开多条上游连接（v1 relay 可先只支持单一尺寸类）。** 不写这条，到时误以为要推翻路线 A。
-- 链深建议 ≤3；上游断 → 下游走既有重连自愈。
+---
 
-拓扑合法表：树 合法（v1 推荐）；菱形 合法（origin 去重保正确，v1 不开口）；环 被构造性消灭。
+## 8. 已知限制（v1 记账，进 WAITING.md）
 
-### Phase 5 — supervisor 聚合（fan-in，attach 之上 +1 周）
+1. 无背压：慢投影 `write_all` 失败即踢；无队列/写线程/合帧。→ Phase 2 完整版。
+2. diff 帧偏大（3–4KB/按键）：渲染粒度粗。→ 2a / Phase 3。
+3. 无鼠标/拖拽上行：attach 里拖拽变文本选择。→ Phase 3。
+4. 无多投影：第二个 attach 被 `FRAME_TYPE_REJECT` 拒绝。→ Phase 3（需 2a）。
+5. 无 hello / 能力协商 / `projection_id`。→ Phase 2 完整版。
+6. `stree ls --json`、`stree --name` 未实现。
+7. `stree update` 用 `--key` 不是 `-d`。
 
-- 一个进程同时 attach N 个权威，把上游窗口装进本地布局槽位合成一屏；按键路由给焦点所在 daemon。
-- 不需要任何新协议——它是 attach 的一个客户端。
-- 场景：N 个后台 AI 任务各自立 daemon，一块总屏看全部。
+---
 
-## 4. 不做清单（宪法级，进 ARCHITECTURE.md 红线）
+## 9. 不做清单（宪法级，进 ARCHITECTURE.md 红线）
 
-1. **对等同步（第二写者）永不做**——发现单写者架构里需要随机 tiebreaker，即架构味道错误的信号。
+1. 对等同步（第二写者）永不做。
 2. CRDT / 向量时钟 / 冲突合并——对象不存在。
-3. 引擎碰业务文件 / 文件锁——脚本的活（`flock` 一行）。
+3. 引擎碰业务文件 / 文件锁——脚本的活。
 4. 中继与聚合持有真相或跑业务脚本。
 5. 静默降级——错误大声报。
-6. §11 点线面（非正交布局）**不渗入本计划**——替代关系，不是演进关系；触发条件：真实需求是斜线/任意多边形。
+6. §11 点线面不渗入本计划。
 7. 默认无参启动行为冻结。
 
-## 5. 时间线
+---
 
-```text
-Phase 0  寻址/发现        1-2 天
-Phase 1  --daemon         2-3 天   ← 减法，先做
-Phase 2a 渲染上下文重构   2-3 天   ← Phase 2 前置，单列
-Phase 2  attach v1        ~1 周    ← 三败解锁（§6）
-Phase 3  尾巴             按需      ← 逐项三败
-Phase 4  中继             +1 周    ← origin 戳防环 + viewport 尺寸类
-Phase 5  聚合             +1 周    ← fan-in
+## 10. 下一步
+
+**步 0（半天，纸面）**：本文件即步 0。`WAITING.md` 记 §8 的 7 条；`CODE_MAP.md` 若未建，把审查 §4 的表落成文件。
+
+**步 1（推荐，2-3 天）**：补 Phase 2a 渲染重构。这是当前唯一顺序倒挂，也是多投影/背压/性能的共同地基。
+
+**步 2（2a 之后，按需）**：Phase 3 尾巴，逐项触发。
+
+**步 3（按需）**：Phase 2 完整版（队列/写线程/背压/hello）。
+
+**步 4（场景触发）**：Phase 4 中继 / Phase 5 聚合。
+
+---
+
+## 11. 修订记录
+
+### v4 / plan3（本版）
+- 状态对齐：Phase 0/1/2(v1) 完成；2a 标记当前欠账，修正 v3 顺序倒挂。
+- 逐阶段展开：每个 Phase 写清"解决什么问题、为什么在这个位置、做什么、怎么验、红线"。
+- 协议偏差记账（§5）：v1 无队列/写线程/hello/projection_id/鼠标；diff 对 `PREV_BUFFER` 算；慢投影被踢不花屏。
+- 新增 §5.8 thin vs thick 评估：选 thin，给出重估触发条件。
+- CLI 对齐代码（§6）：`--key` 不是 `-d`；`stree kill` 新增；`ls --json`/`--name` 未实现。
+- 补退出语义（§7）。
+- 已知限制 7 条（§8）。
+
+### v3（摘要）
+角色/分层/架构图/词汇表；代码只切一刀；协议人话版；Phase 统一模板；2a 第一步 = 读源码出 CODE_MAP.md。
+
+### v2（摘要）
+gate 与等待期对齐；Phase 0 验收修正；阻塞绑定启动即拒；2a 回归改帧 dump；定死四件（帧编码/独立 socket/终端模式归投影/前台 `--name`）；补注册表/`@ping`/bind 探活/`--json`/日志轮转/退出清理；Phase 4 尺寸类缓存与去重水位。
 ```
 
-## 6. 等待与解锁（“放在那等”的纪律）
+---
 
-- Phase 0/1 合入主干即冻结，不留半成品分支。
-- attach 协议先写 `PROTOCOL.md` 草案（标 draft），实现后并入 CLI.md；不在 CLI.md 里提前写不存在的行为。
-- 建 `WAITING.md`，每次“手工模仿 attach 行为失败”记一笔：日期、场景、模仿了什么、痛不痛。模仿方式例如：第二个前台 stree 读同一数据源、`socat` 转发 socket、`tmux` 分屏共享等替代方案。
-- **第三笔解锁 2a + Phase 2**；尾巴功能各自独立计数，不打包。
+几处我做了判断、你可以改的：
 
-## 7. 修订记录（相对上一版）
-
-- §0 与 §6 对齐：两问都有 → 进入等待期，第三笔失败解锁 2a + Phase 2。
-- Phase 0 验收修正：`env -i` 会清掉 `XDG_RUNTIME_DIR`，daemon 落到 `/tmp` 而 `ls` 查 XDG，互相找不到；改为两边显式同一个 base。
-- Phase 1 阻塞绑定改为启动时静态拒绝（原验收用 `@select` 触发不了 `enter`）。
-- 2a 回归改为帧 dump：PTY 原始字节受时序/终端状态影响，不可回归。
-- 定死四件原本悬着的事：帧编码（ANSI 字节流）、attach 独立 socket、终端模式归投影、前台 `--name`。
-- 补注册表 schema、`@ping`、bind 探活、注册失败策略、`--json`、日志轮转、daemon 退出清理。
-- Phase 4 补尺寸类缓存与去重水位。
+1. **Phase 2 完整版单列在 Phase 3 之后**——因为它的队列/写线程依赖 2a，而 2a 是 Phase 3 的前置，顺序上"2a → Phase 3 → Phase 2 完整版"或"2a → Phase 2 完整版 → Phase 3"都行。我按"先补交互尾巴、再补性能"排的。如果你要反过来，调 §10 步 2/3 的顺序即可。
+2. **`stree ls --json` / `stree --name` 标"未实现"**——按你给的 `main.rs` 判的。如果其实实现了，改回 ✅。
+3. **§5.6 thin vs thick 我放在协议章节**——如果你觉得它更像架构决策，可以挪到 §8 不做清单的注脚。

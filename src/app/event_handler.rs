@@ -43,7 +43,22 @@ impl Engine {
         if let Some((full_cmd_args, is_silent)) = binding_opt {
             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
                 match internal_cmd {
-                    InternalCommand::Exit => return true, // 通知 main_loop 退出
+                    // 【语义修正 v2.1】动词不再随进程形态变形：
+                    // __EXIT__ 任何形态都是"关闭我的界面" —— 前台退主循环；daemon 断开当前投影（会话继续）。
+                    // __DAEMON_EXIT__ 是唯一的键盘终结动词，只对 daemon 生效，且仅当用户显式绑定时存在。
+                    InternalCommand::Exit => {
+                        if self.is_daemon {
+                            self.client_detach_requested = true; // 主循环消费：断开投影，daemon 存活
+                        } else {
+                            return true; // 通知 main_loop 退出
+                        }
+                    }
+                    InternalCommand::DaemonExit => {
+                        if self.is_daemon {
+                            return true; // 通知 daemon 主循环退出 → 统一 daemon_shutdown
+                        }
+                        self.set_status_notice("__DAEMON_EXIT__ 仅限 daemon 使用；前台退出请用 __EXIT__");
+                    }
                     InternalCommand::Esc => {
                         self.handle_esc_action(all_rects, columns, rows);
                     }
@@ -463,7 +478,7 @@ impl Engine {
             match self.components.get(name) {
                 Some(Component::Tree(_)) => {
                     let click_to_fire = if let Some(Component::Tree(t)) = self.components.get(name) { t.click_to_fire } else { false };
-                    let (target_idx, clicked_id, visible_len, tree_name) =
+                    let (_target_idx, clicked_id, _visible_len, tree_name) =
                     if let Some(Component::Tree(t)) = self.components.get(name) {
                         // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
                         let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
@@ -513,7 +528,7 @@ impl Engine {
                         MouseEventKind::Down(MouseButton::Right) => {
                             if let Some(ref cid) = clicked_id {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                                    if let Some(e) = t.dataset.entity_map.get(cid) {
+                                    if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id(&tree_name, cid);
                                         self.emit("right_click", columns, rows);
                                     }
@@ -529,7 +544,7 @@ impl Engine {
                         MouseEventKind::Drag(MouseButton::Right) => {
                             if let Some(ref cid) = clicked_id {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                                    if let Some(e) = t.dataset.entity_map.get(cid) {
+                                    if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id(&tree_name, cid);
                                         self.emit("right_click", columns, rows);
                                     }

@@ -17,7 +17,11 @@ impl IpcServer {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let pid = std::process::id();
         // 【修复】强制基于当前 PID 生成路径，防止外部环境变量污染导致 Socket 冲突
-        let socket_path = format!("/tmp/stree_{}.sock", pid);
+        // 【还债】socket 落在受控运行目录（${XDG_RUNTIME_DIR:-/tmp/stree-$UID}，0700），
+        // 不再裸放共享 /tmp 顶层
+        let socket_path = crate::runtime::path_in_runtime(&format!("stree_{}.sock", pid))?
+            .to_string_lossy()
+            .to_string();
 
         // 防线1：启动预删
         let _ = std::fs::remove_file(&socket_path);

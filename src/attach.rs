@@ -1,9 +1,9 @@
 // src/attach.rs
 //
 // 投影管线 v1（单投影）：
-// - daemon 侧 AttachServer：bind /tmp/stree_attach_<pid>.sock，单客户端槽位。
+// - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，单客户端槽位。
 //   新客户端 → 引擎 prev_rects 清空 → 下一次渲染强制全量帧（ui/mod.rs 的 force_full 路径）；
-//   每个 tick 把渲染字节装帧下发；上行只有 键盘 + resize（鼠标/拖拽 = Phase 3）。
+//   每个 tick 把渲染字节装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
 // - 客户端 run_attach_client：自己的 TTY 进 raw mode + alternate screen，
 //   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。
 //
@@ -12,6 +12,8 @@
 // 上行消息：[type u8] + payload
 //   type 1 = Key:    [kind u8][modifiers u8][code_tag u8](+ Char: [u32 LE utf-32])
 //   type 2 = Resize: [cols u16 LE][rows u16 LE]
+//   type 3 = Sync:   无 payload。客户端检测到 epoch/seq 断号/乱序时发送；
+//            daemon 收到后置 pending_full，下一帧（含空转帧）走 Full 通道对齐状态。
 //
 // 为什么 v1 不需要动 buffer 结构（对照源码核实）：
 // - buffer.rs diff_and_flush 每次调用开头强制 SetAttribute(Reset)：帧自带 SGR 复位，
@@ -32,6 +34,7 @@ pub const FRAME_TYPE_REJECT: u8 = 3; // 拒绝新投影：payload = 原因文本
 
 const UP_TYPE_KEY: u8 = 1;
 const UP_TYPE_RESIZE: u8 = 2;
+const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024; // STREE_GRAPHIC 上限 4MB，留余量
 
@@ -83,10 +86,13 @@ fn decode_key(payload: &[u8]) -> Option<KeyEvent> {
     if payload.len() < 3 {
         return None;
     }
+    // 【加固】kind 只接受明确定义的编码；非法值丢弃而不是兜底成 Release
+    // （畸形上行字节伪装成 Release 会让引擎把"按下"当"抬起"处理）
     let kind = match payload[0] {
         0 => KeyEventKind::Press,
         1 => KeyEventKind::Repeat,
-        _ => KeyEventKind::Release,
+        2 => KeyEventKind::Release,
+        _ => return None,
     };
     let modifiers = KeyModifiers::from_bits_truncate(payload[1]);
     let code = match payload[2] {
@@ -144,7 +150,10 @@ pub struct AttachServer {
 impl AttachServer {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let pid = std::process::id();
-        let socket_path = format!("/tmp/stree_attach_{}.sock", pid);
+        // 【还债】attach socket 落受控运行目录（0700），不再裸放共享 /tmp 顶层
+        let socket_path = crate::runtime::path_in_runtime(&format!("stree_attach_{}.sock", pid))?
+            .to_string_lossy()
+            .to_string();
         let _ = std::fs::remove_file(&socket_path); // 清陈旧残留
         let listener = UnixListener::bind(&socket_path)?;
         listener.set_nonblocking(true)?;
@@ -248,6 +257,12 @@ impl AttachServer {
                     resize = Some((cols, rows));
                     consumed += 5;
                 }
+                UP_TYPE_SYNC => {
+                    // 【@sync 断号自愈】客户端发现 epoch/seq 失步 → 请求全量。
+                    // 置 pending_full：下一帧走 Full 通道（空转帧也放行，见 send_frame）。
+                    self.pending_full = true;
+                    consumed += 1;
+                }
                 _ => {
                     consumed += 1; // 未知类型：丢一个字节自愈
                 }
@@ -266,15 +281,29 @@ impl AttachServer {
     }
 
     /// 把渲染字节装帧下发。空转帧（只有复位+隐藏光标）不下发，
-    /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）。
+    /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
+    /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
     pub fn send_frame(&mut self, payload: &[u8]) {
         if self.client.is_none() {
             return;
         }
         let is_idle = payload == IDLE_PAYLOAD;
-        if is_idle && !self.last_sent_show {
+        if is_idle && !self.last_sent_show && !self.pending_full {
             return; // 空转帧过滤
         }
+
+        // just for test, don't open it in real tool
+        // 【临时验收：@sync 断号】只丢 DIFF 帧，制造 seq 空洞；Full 永远放行，
+        // 且不碰 pending_full —— 否则首帧 Full 被丢后客户端永久黑屏。
+        //if !self.pending_full {
+        //    use std::sync::atomic::{AtomicU32, Ordering};
+        //    static DROP_COUNTER: AtomicU32 = AtomicU32::new(0);
+        //    let n = DROP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        //    if n % 5 == 4 {
+        //        self.seq = self.seq.wrapping_add(1);
+        //        return;
+        //    }
+        //}
 
         let frame_type = if self.pending_full { FRAME_TYPE_FULL } else { FRAME_TYPE_DIFF };
         let mut frame = Vec::with_capacity(payload.len() + 14);
@@ -296,6 +325,19 @@ impl AttachServer {
         }
         self.last_sent_show = payload.len() >= CURSOR_SHOW_SEQ.len()
             && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ);
+    }
+
+    /// 【@sync 修复】查询是否有挂起的"需要全量帧"请求（不清标记）。
+    /// 调用方（run_daemon_loop）据此在渲染前清 engine.prev_rects，
+    /// 让 render_all 走 force_full 产出整屏字节；标记本身仍由 send_frame 消费以贴 FULL 标签。
+    pub fn needs_full(&self) -> bool {
+        self.pending_full
+    }
+
+    /// 【语义修正 v2.1】投影请求退出（__EXIT__）：断开当前客户端，保留监听与会话；
+    /// daemon 继续运行，下一个 attach 接入时走 Full 帧重新对齐。
+    pub fn kick_client(&mut self) {
+        self.drop_client();
     }
 
     pub fn cleanup(&mut self) {
@@ -356,7 +398,7 @@ fn attach_main_loop(
 ) -> Result<String, Box<dyn std::error::Error>> {
     // 下行：独立线程做阻塞式定长读帧，经通道交给主循环
     let reader = sock.try_clone()?;
-    let (tx, rx) = std::sync::mpsc::channel::<(u8, Option<Vec<u8>>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(u8, u32, u32, Option<Vec<u8>>)>();
     std::thread::spawn(move || {
         let mut reader = reader;
         let mut header = [0u8; 14];
@@ -364,24 +406,27 @@ fn attach_main_loop(
             match reader.read_exact(&mut header) {
                 Ok(_) => {
                     let ftype = header[1];
+                    // 【@sync】把 epoch/seq 一起交给主循环做断号检测
+                    let fepoch = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
+                    let fseq = u32::from_be_bytes([header[6], header[7], header[8], header[9]]);
                     let len = u32::from_be_bytes([
                         header[10], header[11], header[12], header[13],
                     ]) as usize;
                     if len > MAX_PAYLOAD {
-                        let _ = tx.send((0, None));
+                        let _ = tx.send((0, 0, 0, None));
                         break;
                     }
                     let mut payload = vec![0u8; len];
                     if reader.read_exact(&mut payload).is_err() {
-                        let _ = tx.send((ftype, None));
+                        let _ = tx.send((ftype, fepoch, fseq, None));
                         break;
                     }
-                    if tx.send((ftype, Some(payload))).is_err() {
+                    if tx.send((ftype, fepoch, fseq, Some(payload))).is_err() {
                         break;
                     }
                 }
                 Err(_) => {
-                    let _ = tx.send((0, None));
+                    let _ = tx.send((0, 0, 0, None));
                     break;
                 }
             }
@@ -389,6 +434,15 @@ fn attach_main_loop(
     });
 
     let mut reason = String::from("detached");
+    // 【@sync 断号自愈】下行帧序号跟踪：
+    // - Full 帧无条件接受，重置对齐状态；
+    // - Diff 帧要求 (epoch, seq) 连续，否则丢弃本帧并发 Sync 请求，
+    //   等 daemon 置 pending_full 后的下一帧 Full 对齐（空转帧也会放行，见 send_frame）。
+    // - sync_requested 防抖：请求发出后到 Full 到达前不重复请求。
+    let mut have_sync = false;
+    let mut cur_epoch: u32 = 0;
+    let mut last_seq: u32 = 0;
+    let mut sync_requested = false;
     loop {
         // 1. 键盘 / resize 上行
         if event::poll(Duration::from_millis(20))? {
@@ -414,15 +468,37 @@ fn attach_main_loop(
         }
 
         // 2. 帧下行
-        while let Ok((ftype, msg)) = rx.try_recv() {
+        while let Ok((ftype, fepoch, fseq, msg)) = rx.try_recv() {
             match msg {
                 Some(bytes) => {
                     if ftype == FRAME_TYPE_REJECT {
                         reason = String::from_utf8_lossy(&bytes).trim().to_string();
                         return Ok(reason);
                     }
-                    out.write_all(&bytes)?;
-                    out.flush()?;
+                    if ftype == FRAME_TYPE_FULL {
+                        // Full 帧无条件接受并重置对齐状态（新投影首帧 / @sync 应答都走这里）
+                        cur_epoch = fepoch;
+                        last_seq = fseq;
+                        have_sync = true;
+                        sync_requested = false;
+                        out.write_all(&bytes)?;
+                        out.flush()?;
+                    } else if !have_sync || fepoch != cur_epoch {
+                        // 未对齐或换了 epoch：Diff 不可用，丢弃并请求全量
+                        if !sync_requested {
+                            send_sync(sock)?;
+                            sync_requested = true;
+                        }
+                    } else if fseq == last_seq.wrapping_add(1) {
+                        // 正常连续 Diff
+                        last_seq = fseq;
+                        out.write_all(&bytes)?;
+                        out.flush()?;
+                    } else if !sync_requested {
+                        // 断号 / 重复 / 乱序：丢弃本帧，请求全量重同步
+                        send_sync(sock)?;
+                        sync_requested = true;
+                    }
                 }
                 None => {
                     reason = String::from("daemon closed the connection");
@@ -432,4 +508,11 @@ fn attach_main_loop(
         }
     }
     Ok(reason)
+}
+
+/// 【@sync】上行重同步请求：单字节消息（daemon 收到后置 pending_full）。
+fn send_sync(sock: &UnixStream) -> std::io::Result<()> {
+    let mut s = sock;
+    s.write_all(&[UP_TYPE_SYNC])?;
+    s.flush()
 }

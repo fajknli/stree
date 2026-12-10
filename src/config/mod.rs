@@ -207,6 +207,10 @@ impl BindConfig {
         }
         None
     }
+
+    // 【语义修正 v2.1】remap_quit_for_daemon 已撤销：q 一律保持 __EXIT__（"关闭我的界面"），
+    // daemon 下由 event_handler 分派处解释为断开当前投影；终结会话的键盘入口只剩
+    // 用户显式绑定的 __DAEMON_EXIT__（--on "x=__DAEMON_EXIT__"），不再自动挂到 q 上。
 }
 
 fn parse_binding(input: &str) -> Option<ParsedBinding> {
@@ -449,6 +453,44 @@ mod tests {
     fn test_split_args_basic() {
         let args = split_args("vi /tmp/note.md");
         assert_eq!(args, vec!["vi", "/tmp/note.md"]);
+    }
+
+    #[test]
+    fn test_quit_verb_binding_contract() {
+        // 【语义修正 v2.1】q 一律 __EXIT__（"关闭我的界面"），不再按进程形态重映射：
+        // daemon 收到 __EXIT__ 由分派处解释为断开当前投影；终结会话用显式 __DAEMON_EXIT__。
+        let press_q = KeyEvent {
+            code: KeyCode::Char('q'),
+            modifiers: KeyModifiers::NONE,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        // 默认键位：q = __EXIT__，daemon 下也不翻译
+        let config = BindConfig::parse(&[]);
+        let binding = config.get_scoped(None, &press_q).unwrap();
+        assert_eq!(binding.0, vec!["__EXIT__"]);
+
+        // 用户显式 q=__EXIT__：原样保留
+        let config2 = BindConfig::parse(&["q=__EXIT__".to_string()]);
+        let binding2 = config2.get_scoped(None, &press_q).unwrap();
+        assert_eq!(binding2.0, vec!["__EXIT__"]);
+
+        // 显式 __DAEMON_EXIT__ 绑到别的键：原样保留（终结会话的唯一键盘入口）
+        let press_x = KeyEvent {
+            code: KeyCode::Char('x'),
+            modifiers: KeyModifiers::NONE,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+        let config3 = BindConfig::parse(&["x=__DAEMON_EXIT__".to_string()]);
+        let binding3 = config3.get_scoped(None, &press_x).unwrap();
+        assert_eq!(binding3.0, vec!["__DAEMON_EXIT__"]);
+
+        // q 绑普通命令不受影响
+        let config4 = BindConfig::parse(&["q=echo hi".to_string()]);
+        let binding4 = config4.get_scoped(None, &press_q).unwrap();
+        assert_eq!(binding4.0, vec!["echo", "hi"]);
     }
 
     #[test]

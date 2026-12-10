@@ -1,14 +1,15 @@
 // src/registry.rs
 //
 // 进程注册表：JSON Lines + flock（flock 用 libc，Cargo.toml 需加 libc = "0.2"）。
-// 一行一个实例，字段按固定顺序写入：
-//   {"key":"dev","pid":12345,"sock":"/tmp/stree_12345.sock","attach_sock":"","started_at":1765000000}
+// 一行一个实例，字段按固定顺序写入（sock 路径在受控运行目录下）：
+//   {"key":"dev","pid":12345,"sock":"<runtime>/stree_12345.sock","attach_sock":"<runtime>/stree_attach_12345.sock","started_at":1765000000}
 //
 // 规则：
 // - 条目只在 Engine 初始化完成后写入（防"ping 得通但引擎没就绪"的窗口）；
 // - 探活 = 真连 sock 发 @ping（引擎真正可达才算 Alive，光看 pid 不够）；
 // - pid 已死的条目在读取时顺手清掉（/proc/<pid> 不存在）；
 // - 不引 serde：字段固定顺序，手写最小解析，坏行直接跳过。
+// - 默认位置 = 运行目录（runtime::path_in_runtime），$STREE_REGISTRY 可覆盖。
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -21,14 +22,16 @@ pub struct Entry {
     pub key: String,
     pub pid: u32,
     pub sock: String,
-    pub attach_sock: String, // Phase 2 预留，v1 恒为空
+    pub attach_sock: String, // v1 已在注册时填入 attach socket 路径（run_daemon_loop 分支），attach 客户端据此连接
     pub started_at: u64,     // unix 秒
 }
 
-fn registry_path() -> PathBuf {
-    std::env::var("STREE_REGISTRY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/stree_registry.jsonl"))
+fn registry_path() -> std::io::Result<PathBuf> {
+    if let Ok(p) = std::env::var("STREE_REGISTRY") {
+        return Ok(PathBuf::from(p));
+    }
+    // 【还债】注册表落受控运行目录（0700），不再裸放共享 /tmp 顶层
+    crate::runtime::path_in_runtime("stree_registry.jsonl")
 }
 
 // ---------- 行编码 / 解析 ----------
@@ -84,14 +87,20 @@ fn take_str(s: &str, marker: &str) -> Option<(String, usize)> {
     let start = s.find(marker)? + marker.len();
     let bytes = s.as_bytes();
     let mut i = start;
+    // 【加固】必须看到闭引号才算解析成功；转义符出现在末尾/闭引号缺失时
+    // 返回 None，而不是返回越界的 pos 让调用方切片 panic（坏行防御）
+    let mut closed = false;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            b'"' => break,
+            b'"' => {
+                closed = true;
+                break;
+            }
             _ => i += 1,
         }
     }
-    if i > bytes.len() {
+    if !closed || i > bytes.len() {
         return None;
     }
     Some((unesc(&s[start..i]), i + 1))
@@ -133,7 +142,7 @@ fn with_flock<T>(
         .read(true)
         .write(true)
         .truncate(false)
-        .open(registry_path())?;
+        .open(registry_path()?)?;
     let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
     unsafe { libc::flock(file.as_raw_fd(), op) };
     let res = f(&mut file);
@@ -156,7 +165,7 @@ pub fn register(e: &Entry) -> std::io::Result<()> {
     })
 }
 
-/// 移除自己（key + pid 双匹配）。@exit / SIGINT / panic hook 都走这里。
+/// 移除自己（key + pid 双匹配）。__DAEMON_EXIT__ / @exit / SIGINT / SIGTERM / panic hook 都走这里。
 pub fn remove(key: &str, pid: u32) -> std::io::Result<()> {
     with_flock(true, |file| {
         file.seek(SeekFrom::Start(0))?;

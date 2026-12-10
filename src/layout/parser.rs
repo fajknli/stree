@@ -239,6 +239,12 @@ fn parse_children(s: &str) -> Option<Vec<LayoutNode>> {
             ',' if depth_paren == 0 && depth_bracket == 0 => {
                 if let Some(child) = parse_node(&s[start..i]) {
                     children.push(child);
+                } else {
+                    // 【还债】不再静默吞字：片段解析失败必须留痕，否则界面直接少一块却无从排查
+                    let seg = s[start..i].trim();
+                    if !seg.is_empty() {
+                        eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
+                    }
                 }
                 start = i + 1;
             }
@@ -249,6 +255,11 @@ fn parse_children(s: &str) -> Option<Vec<LayoutNode>> {
     if start < s.len() {
         if let Some(child) = parse_node(&s[start..]) {
             children.push(child);
+        } else {
+            let seg = s[start..].trim();
+            if !seg.is_empty() {
+                eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
+            }
         }
     }
 
@@ -277,22 +288,50 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
             let w_str = size_str[..comma_pos].trim();
             let h_str = size_str[comma_pos+1..].trim();
             if let (Some(w_pct), Some(h_pct)) = (w_str.strip_suffix('%'), h_str.strip_suffix('%')) {
-                Some(WindowSize::Percent2D(parse_percent_to_mille(w_pct)?, parse_percent_to_mille(h_pct)?))
+                match (parse_percent_to_mille(w_pct), parse_percent_to_mille(h_pct)) {
+                    (Some(w), Some(h)) => Some(WindowSize::Percent2D(w, h)),
+                    _ => {
+                        eprintln!("[stree-layout] 错误：百分比尺寸无效 '({},{})': {}", w_str, h_str, s);
+                        return None;
+                    }
+                }
             } else {
-                let w = w_str.parse::<u16>().ok()?;
-                let h = h_str.parse::<u16>().ok()?;
-                Some(WindowSize::Absolute2D(w, h))
+                match (w_str.parse::<u16>(), h_str.parse::<u16>()) {
+                    (Ok(w), Ok(h)) => Some(WindowSize::Absolute2D(w, h)),
+                    _ => {
+                        eprintln!("[stree-layout] 错误：绝对尺寸无效 '({},{})': {}", w_str, h_str, s);
+                        return None;
+                    }
+                }
             }
         } else if let Some(p_str) = size_str.strip_suffix('%') {
-            Some(WindowSize::Percent(parse_percent_to_mille(p_str)?))
+            match parse_percent_to_mille(p_str) {
+                Some(v) => Some(WindowSize::Percent(v)),
+                None => {
+                    eprintln!("[stree-layout] 错误：百分比尺寸无效 '{}': {}", p_str, s);
+                    return None;
+                }
+            }
         } else if size_str == "auto" {
             Some(WindowSize::Auto(1)) // 【新增】默认 fallback 高度为 1
         } else if let Some(auto_str) = size_str.strip_prefix("auto:") {
-            Some(WindowSize::Auto(auto_str.parse::<u16>().ok()?)) // 【新增】支持 auto:5
+            match auto_str.parse::<u16>() {
+                Ok(v) => Some(WindowSize::Auto(v)),
+                Err(_) => {
+                    eprintln!("[stree-layout] 错误：auto 高度无效 'auto:{}': {}", auto_str, s);
+                    return None;
+                }
+            }
         } else if size_str.is_empty() {
             None
         } else {
-            Some(WindowSize::Absolute(size_str.parse::<u16>().ok()?))
+            match size_str.parse::<u16>() {
+                Ok(v) => Some(WindowSize::Absolute(v)),
+                Err(_) => {
+                    eprintln!("[stree-layout] 错误：尺寸无效 '{}': {}", size_str, s);
+                    return None;
+                }
+            }
         };
         (&rest[close + 1..], sz)
     } else {
@@ -317,7 +356,14 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
     };
 
     let name = if let Some(colon_pos) = rest_after_border.find(':') {
-        rest_after_border[colon_pos + 1..].trim().to_string()
+        let n = rest_after_border[colon_pos + 1..].trim().to_string();
+        // 【还债】窗口名吞嵌套语法的静默降级：名字里出现布局语法字符
+        // （括号/逗号/未闭合容器）几乎必然是写错了，明确报错而不是吞成窗口名。
+        if n.contains('(') || n.contains('[') || n.contains(')') || n.contains(']') || n.contains(',') {
+            eprintln!("[stree-layout] 错误：窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'", n, s);
+            return None;
+        }
+        n
     } else {
         format!("area_{}", match &size {
             Some(WindowSize::Percent(p)) => format!("{}pct", p),
@@ -381,7 +427,7 @@ mod tests {
     fn test_flexbox_remainder_handling() {
         let layout_str = "horizontal(area(33%)[none]:A, area(33%)[none]:B, area(33%)[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10);
+        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new());
 
         assert_eq!(rects.len(), 3);
 
@@ -398,7 +444,7 @@ mod tests {
     fn test_undeclared_nodes_share_remaining() {
         let layout_str = "horizontal(area(50%)[none]:A, area[none]:B, area[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10);
+        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new());
 
         assert_eq!(rects.len(), 3);
         assert_eq!(rects[0].0.width, 50);
@@ -428,7 +474,7 @@ mod tests {
         let layout = parse_layouts(&layouts);
         assert_eq!(layout.layers.len(), 2);
 
-        let rects = calc_window_rects(&layout.layers, 100, 50);
+        let rects = calc_window_rects(&layout.layers, 100, 50, &std::collections::HashMap::new(), &std::collections::HashMap::new());
         assert_eq!(rects.len(), 3);
 
         let popup = rects.iter().find(|(_, name, _, _)| name == "Popup").unwrap();

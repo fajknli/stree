@@ -21,6 +21,39 @@ pub fn execute_binding(
     _columns: u16,
     _rows: u16,
 ) {
+    let is_daemon = engine.is_daemon;
+
+    if is_daemon && !is_silent {
+        // 【daemon 门控】daemon 无本地 TTY：非静默分支里的"挂起 TUI 让出终端"四连
+        // （disable_raw_mode / LeaveAlternateScreen / mouse / cursor）无从谈起，
+        // 写给继承 stdout 只会污染日志。终端操作整段跳过，其余语义保留 ——
+        // 同步阻塞照旧（status() 等命令跑完），命令照样执行、效果照样发生。
+        // stdin 显式断粮：真正交互式的命令（vim/less）读到 EOF 立刻退出，不会挂死；
+        // stdout/stderr 继承 daemon 的日志流（spawn_daemon_and_wait 已重定向）。
+        let status = Command::new(&full_cmd_args[0])
+            .args(&full_cmd_args[1..])
+            .stdin(Stdio::null())
+            .status();
+
+        match status {
+            Ok(s) => {
+                if !s.success() {
+                    engine.last_error = Some(format!("Command exited with code {}", s.code().unwrap_or(-1)));
+                }
+            }
+            Err(e) => {
+                engine.last_error = Some(format!("Failed to execute: {}", e));
+            }
+        }
+
+        // 与前台非静默分支一致：命令结束后同步刷新引擎状态（前台版 L78-83）
+        refresh_engine_state(engine, _columns, _rows);
+        engine.mark_all_dirty();
+        engine.prev_rects.clear();
+        // daemon 无 crossterm 事件源，drain_terminal_events 无意义，跳过。
+        return;
+    }
+
     if is_silent {
         // 【防死锁修复】静默执行必须放入后台线程，绝不能用 status() 阻塞主线程！
         let tx = engine.async_exec_tx.clone();

@@ -193,13 +193,16 @@ mod tests {
     }
 
     #[test]
-    fn test_select_id_fallback_when_invisible() {
+    fn test_select_id_invisible_keeps_logical_selection() {
         let mut state = create_test_tree();
         state.visible_ids.clear();
         state.visible_ids.push("U-02".into());
         state.select_id("U-01");
+        // 【契约更新】对齐 select_id 的 Bug #12 修复注释：节点存在但被折叠不可见时，
+        // 逻辑选中保持在该节点本身（selected_id = "U-01"），selected_idx 不动（防视图跳动），
+        // 不再回退到当前可见项（旧断言期待 Some("U-02")，是修复前的行为）。
         assert_eq!(state.selected_idx, 0);
-        assert_eq!(state.selected_id, Some("U-02".into()));
+        assert_eq!(state.selected_id, Some("U-01".into()));
     }
 
     #[test]

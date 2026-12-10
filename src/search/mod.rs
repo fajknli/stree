@@ -75,7 +75,7 @@ mod tests {
     fn test_multiple_matches() {
         let entities = create_test_entities();
         // "Note" 匹配 U-01, U-02, SP-01 的 display 字段
-        let result = match_entities(&entities, "Note");
+        let result = match_entities(&entities, "Note", "all");
         assert_eq!(result.len(), 3);
         assert!(result.contains("U-01"));
         assert!(result.contains("U-02"));
@@ -89,17 +89,17 @@ mod tests {
 
         // 1. 搜索 "idea"，SP-01 的 status 包含 "idea"，但 display 和 path 都不包含。
         // 预期结果：搜不到！因为 status 不参与搜索。
-        let result_idea = match_entities(&entities, "idea");
+        let result_idea = match_entities(&entities, "idea", "all");
         assert!(result_idea.is_empty(), "status/tags 字段不应参与搜索");
 
         // 2. 搜索 "live"，前三个节点的 status 都有 "live"，但 display/path 中没有。
         // 预期结果：搜不到！
-        let result_live = match_entities(&entities, "live");
+        let result_live = match_entities(&entities, "live", "all");
         assert!(result_live.is_empty(), "status/tags 字段不应参与搜索");
 
         // 3. 搜索 "archived"，U-03 能搜到，是因为它的 display 是 "Archived Item"，
         // 而不是因为它的 status 是 "archived"。
-        let result_archived = match_entities(&entities, "archived");
+        let result_archived = match_entities(&entities, "archived", "all");
         assert_eq!(result_archived.len(), 1);
         assert!(result_archived.contains("U-03"));
     }
