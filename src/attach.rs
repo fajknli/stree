@@ -27,6 +27,8 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
+use crate::ui::RenderSink; // 【2a 步骤 4b】发送侧光标状态随 sink（last_sent_show）
+
 pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_TYPE_FULL: u8 = 1;
 pub const FRAME_TYPE_DIFF: u8 = 2;
@@ -144,7 +146,8 @@ pub struct AttachServer {
     epoch: u32,          // 每次新投影接入 +1
     seq: u32,            // 本 epoch 内帧序号
     pending_full: bool,  // 新客户端 → 下一帧标 Full
-    last_sent_show: bool, // 上帧是否带光标 Show（决定空转帧能否跳过）
+    // 【2a 步骤 4b】last_sent_show 迁入 RenderSink（随投影各持一份；
+    // attach 只在 send_frame 里探查 payload 并读写它，不再自己驻留该状态）
 }
 
 impl AttachServer {
@@ -165,13 +168,12 @@ impl AttachServer {
             epoch: 0,
             seq: 0,
             pending_full: false,
-            last_sent_show: false,
         })
     }
 
     /// 收新连接。v1 单投影：槽位被占时直接拒绝多余连接。
     /// 返回 true = 有新投影接入（调用方须清 engine.prev_rects 强制全量帧）。
-    pub fn accept_pending(&mut self) -> bool {
+    pub fn accept_pending(&mut self, sink: &mut dyn RenderSink) -> bool {
         let mut new_client = false;
         loop {
             match self.listener.accept() {
@@ -197,7 +199,7 @@ impl AttachServer {
                     self.epoch = self.epoch.wrapping_add(1);
                     self.seq = 0;
                     self.pending_full = true;
-                    self.last_sent_show = false;
+                    sink.set_last_sent_show(false); // 【4b】新终端光标状态未知，随 sink 复位
                     new_client = true;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -283,12 +285,12 @@ impl AttachServer {
     /// 把渲染字节装帧下发。空转帧（只有复位+隐藏光标）不下发，
     /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
     /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
-    pub fn send_frame(&mut self, payload: &[u8]) {
+    pub fn send_frame(&mut self, payload: &[u8], sink: &mut dyn RenderSink) {
         if self.client.is_none() {
             return;
         }
         let is_idle = payload == IDLE_PAYLOAD;
-        if is_idle && !self.last_sent_show && !self.pending_full {
+        if is_idle && !sink.last_sent_show() && !self.pending_full {
             return; // 空转帧过滤
         }
 
@@ -323,8 +325,8 @@ impl AttachServer {
             }
             let _ = stream.flush();
         }
-        self.last_sent_show = payload.len() >= CURSOR_SHOW_SEQ.len()
-            && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ);
+        sink.set_last_sent_show(payload.len() >= CURSOR_SHOW_SEQ.len()
+            && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ));
     }
 
     /// 【@sync 修复】查询是否有挂起的"需要全量帧"请求（不清标记）。

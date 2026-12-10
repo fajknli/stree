@@ -1,0 +1,320 @@
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -25,23 +25,53 @@
+     static FRAME_DUMP: RefCell<FrameDump> = RefCell::new(FrameDump::new());
+ }
+ 
+-// 【2a 步骤 4a】渲染 sink：每个输出连接一份（前台 stdout / daemon 投影装帧），
+-// 跨帧持有双缓冲与光标位置——原 PREV_BUFFER / CURR_BUFFER / CURSOR_POS 三个
+-// thread_local 单例的显式化（CODE_MAP §3-S0）。本步行为冻结：渲染基线 diff 必须为空。
+-// attach 侧的 LAST_SENT / 尺寸随后续小步迁入。
+-pub struct RenderSink {
+-    prev_buffer: Option<Buffer>,
+-    curr_buffer: Option<Buffer>,
+-    cursor_pos: Option<(u16, u16)>,
++// 【2a 步骤 4b】渲染 sink 接口（CODE_MAP §3-S0 收口）：render_all 只认 trait 不认具体类型。
++// v1 唯一实现 BasicSink：前台 stdout 与 daemon 单投影共用一份。
++// Phase 2 多投影时由 attach 侧另出实现，diff 基准 / 尺寸 / 发送状态随投影各持一份。
++// 终端能力（256color 等）v1 无对应状态，未迁入 —— Phase 2 StyleEngine 参数化时再议。
++pub trait RenderSink {
++    /// 本 sink 的输出尺寸（前台 = 终端实时值，每 tick 更新；daemon = 投影上报值）
++    fn term_size(&self) -> TermSize;
++    fn set_term_size(&mut self, size: TermSize);
++    /// 双缓冲工作面（本次帧先画在这里，diff 后换入 last_sent 槽）
++    fn take_curr_buffer(&mut self) -> Option<Buffer>;
++    fn give_curr_buffer(&mut self, buf: Option<Buffer>);
++    /// diff 基准：上次真正发出去的文本层。v1 渲染与发送同步相邻执行，
++    /// 更新点暂留渲染尾（与"上次渲染的"恒等）；引入发送队列后改到"发送成功后"更新，
++    /// 那才是语义真正分叉的点。
++    fn last_sent_mut(&mut self) -> &mut Option<Buffer>;
++    /// 光标位置槽：WindowRenderer 写（render_input_comp），帧尾读（MoveTo）
++    fn clear_cursor(&mut self);
++    fn cursor_slot(&mut self) -> &mut Option<(u16, u16)>;
++    fn cursor_pos(&self) -> Option<(u16, u16)>;
++    /// 上帧 payload 是否带光标 Show（attach 空转帧过滤用；4b 起随 sink，不再驻留 attach）
++    fn last_sent_show(&self) -> bool;
++    fn set_last_sent_show(&mut self, show: bool);
++}
++
++#[derive(Default)]
++pub struct BasicSink {
++    last_sent: Option<Buffer>,      // diff 基准（原 PREV_BUFFER 槽位，语义见 trait 文档）
++    curr_buffer: Option<Buffer>,    // 工作缓冲（原 CURR_BUFFER）
++    cursor_pos: Option<(u16, u16)>, // 原 CURSOR_POS
++    term_size: TermSize,            // 原 RenderCtx.term_size（4b 迁入；默认 0x0，两循环首帧前必 set）
++    last_sent_show: bool,           // 原 AttachServer.last_sent_show（4b 迁入）
++}
++
++impl RenderSink for BasicSink {
++    fn term_size(&self) -> TermSize { self.term_size }
++    fn set_term_size(&mut self, size: TermSize) { self.term_size = size; }
++    fn take_curr_buffer(&mut self) -> Option<Buffer> { self.curr_buffer.take() }
++    fn give_curr_buffer(&mut self, buf: Option<Buffer>) { self.curr_buffer = buf; }
++    fn last_sent_mut(&mut self) -> &mut Option<Buffer> { &mut self.last_sent }
++    fn clear_cursor(&mut self) { self.cursor_pos = None; }
++    fn cursor_slot(&mut self) -> &mut Option<(u16, u16)> { &mut self.cursor_pos }
++    fn cursor_pos(&self) -> Option<(u16, u16)> { self.cursor_pos }
++    fn last_sent_show(&self) -> bool { self.last_sent_show }
++    fn set_last_sent_show(&mut self, show: bool) { self.last_sent_show = show; }
+ }
+ 
+-impl Default for RenderSink {
+-    fn default() -> Self {
+-        Self { prev_buffer: None, curr_buffer: None, cursor_pos: None }
+-    }
+-}
+-
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, Default)]
+ pub struct TermSize {
+     pub columns: u16,
+     pub rows: u16,
+@@ -51,7 +81,7 @@
+ pub struct RenderCtx<'a> {
+     pub engine: &'a mut Engine,
+     pub style_engine: &'a crate::style::StyleEngine,
+-    pub term_size: TermSize,
++    // 【2a 步骤 4b】term_size 迁入 RenderSink（尺寸是每投影状态，不再挂在全局 ctx 上）
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -67,9 +97,10 @@
+     }
+ }
+ 
+-pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
+-    let term_width = ctx.term_size.columns as usize;
+-    let term_height = ctx.term_size.rows as usize;
++pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
++    let sink_size = sink.term_size();
++    let term_width = sink_size.columns as usize;
++    let term_height = sink_size.rows as usize;
+ 
+     let force_full = ctx.engine.prev_rects.is_empty();
+     if force_full {
+@@ -89,9 +120,9 @@
+         }
+     }
+ 
+-    sink.cursor_pos = None;
++    sink.clear_cursor();
+ 
+-    let mut curr_buffer_opt = sink.curr_buffer.take();
++    let mut curr_buffer_opt = sink.take_curr_buffer();
+     let mut curr_buffer = if curr_buffer_opt.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
+         Buffer::empty(term_width, term_height)
+     } else {
+@@ -141,7 +172,7 @@
+ 
+         primitives::draw_border(&mut curr_buffer, &safe_rect, title, *border, border_color, border_chars)?;
+         let is_floating = *_z_index > 0;
+-        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, &mut sink.cursor_pos);
++        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot());
+ 
+         if let Some(comp) = comp_opt {
+             match comp {
+@@ -165,7 +196,7 @@
+         let status_rect_opt = all_rects.iter().find(|(_, n, _, _)| matches!(ctx.engine.components.get(n), Some(Component::StatusBar(_)))).map(|(r, _, _, _)| *r);
+         if let Some(rect) = status_rect_opt {
+             let safe_rect = clip_rect_to_term(&rect, term_width as u16, term_height as u16).unwrap_or(rect);
+-            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, &mut sink.cursor_pos);
++            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, sink.cursor_slot());
+             err_renderer.clear_row(0)?;
+             let err_text = format!(" ERR: {} ", err);
+             let style = TextStyle { fg: ctx.engine.ui_theme.error_fg, bg: Some(ctx.engine.ui_theme.error_bg), ..Default::default() };
+@@ -176,21 +207,21 @@
+     // 1. 先强制物理清除旧图片残留区域
+     clear_pending_graphics(out, &pending_clears)?;
+ 
+-    // 2. 执行文本 Diff 刷新（【2a 步骤 4a】原 PREV_BUFFER/CURR_BUFFER 单例 → sink 显式状态）
+-    if force_full || sink.prev_buffer.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
+-        sink.prev_buffer = Some(Buffer::empty(term_width, term_height));
++    // 2. 执行文本 Diff 刷新（【2a 步骤 4b】diff 基准 = sink.last_sent，即"上次真正发出去的"）
++    if force_full || sink.last_sent_mut().as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
++        *sink.last_sent_mut() = Some(Buffer::empty(term_width, term_height));
+     }
+ 
+-    let prev = sink.prev_buffer.as_ref().unwrap();
++    let prev = sink.last_sent_mut().as_ref().unwrap();
+     curr_buffer.diff_and_flush(prev, out)?;
+ 
+-    // 交换双缓冲：prev ← 本次帧，curr ← 旧 prev（下一帧 diff 的基准）
+-    let old_prev = sink.prev_buffer.replace(curr_buffer);
+-    sink.curr_buffer = old_prev;
++    // 换入双缓冲：last_sent ← 本次帧，curr ← 旧 last_sent（下一帧 diff 的工作面）
++    let old_sent = sink.last_sent_mut().replace(curr_buffer);
++    sink.give_curr_buffer(old_sent);
+ 
+-    // 【2a 步骤 2】帧落盘：prev 此刻持有本次渲染的完整文本层（含 force_full 帧）。
++    // 【2a 步骤 2】帧落盘：last_sent 此刻持有本次渲染的完整文本层（含 force_full 帧）。
+     // 回归验收（PLAN Phase 2a）：重构前后各录一份，diff 必须为空。
+-    FRAME_DUMP.with(|d| d.borrow_mut().record(sink.prev_buffer.as_ref().unwrap()));
++    FRAME_DUMP.with(|d| d.borrow_mut().record(sink.last_sent_mut().as_ref().unwrap()));
+ 
+     // 3. 统一绘制新图片（消费 pending_graphics，避免 clone）
+     let recovered_content = draw_pending_graphics(out, &mut pending_graphics)?;
+@@ -204,7 +235,7 @@
+ 
+     if ctx.engine.has_active_input() {
+         out.queue(cursor::Show)?;
+-        if let Some((x, y)) = sink.cursor_pos {
++        if let Some((x, y)) = sink.cursor_pos() {
+             let _ = out.queue(cursor::MoveTo(x, y));
+         }
+     } else {
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -35,6 +35,7 @@
+ use crossterm::event::{self, Event, EnableMouseCapture, DisableMouseCapture};
+ use std::time::Duration;
+ use std::io::{self, stdout, Read, Write, IsTerminal};
++use ui::RenderSink; // 【2a 步骤 4b】sink 的 trait 方法（set_term_size 等）需要 trait 在作用域
+ 
+ /// 本进程 IPC socket 路径的显式持有点（panic hook 清理用）。
+ /// 【还债】退出清理不再依赖 $STREE_SOCK 环境变量（可能被外部改动/缺失）。
+@@ -246,8 +247,8 @@
+     // 【优化1】将 BufWriter 移出主循环，避免每帧重复分配和析构
+     let mut out = std::io::BufWriter::new(stdout());
+ 
+-    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
+-    let mut sink = ui::RenderSink::default();
++    // 【2a 步骤 4b】渲染 sink：diff 基准 / 双缓冲 / 光标 / 尺寸，跨帧持有（trait RenderSink 的 v1 实现）
++    let mut sink = ui::BasicSink::default();
+ 
+     'main_loop: loop {
+         if signal::check_and_clear_quit() { break 'main_loop; }
+@@ -268,7 +269,8 @@
+             engine.prev_rects.clear();
+             engine.mark_all_dirty();
+         }
+-        let term_size = ui::TermSize { columns, rows };
++        // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
++        sink.set_term_size(ui::TermSize { columns, rows });
+ 
+         if signal::check_and_clear_reload() {
+             engine.overlay_stack.clear(); // 【优先撤退】
+@@ -443,7 +445,7 @@
+         // 【重构】初始化引擎状态
+         engine.initialize_if_needed(columns, rows);
+ 
+-        let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine, term_size };
++        let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine };
+ 
+         // 【优化2】直接使用外部的 out，不再重复创建
+         if let Err(e) = ui::render_all(&mut ctx, &mut sink, &all_rects, &mut out) {
+@@ -564,8 +566,9 @@
+     // 帧输出桶：渲染字节先落这里，再由 AttachServer 装帧下发
+     let mut frame_out: Vec<u8> = Vec::with_capacity(64 * 1024);
+ 
+-    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
+-    let mut sink = ui::RenderSink::default();
++    // 【2a 步骤 4b】渲染 sink：diff 基准 / 双缓冲 / 光标 / 尺寸，跨帧持有（trait RenderSink 的 v1 实现）
++    let mut sink = ui::BasicSink::default();
++    sink.set_term_size(ui::TermSize { columns, rows });
+ 
+     'main_loop: loop {
+         if signal::check_and_clear_quit() { break 'main_loop; }
+@@ -582,7 +585,7 @@
+         engine.drain_async_channels(columns, rows);
+ 
+         // ---- attach：收新投影 + 上行消息 ----
+-        if attach.accept_pending() {
++        if attach.accept_pending(&mut sink) {
+             // 新投影终端是空屏：清 prev_rects → 本次渲染强制全量帧（ui/mod.rs force_full 路径）
+             engine.prev_rects.clear();
+         }
+@@ -600,6 +603,8 @@
+                 rows = r;
+                 engine.window_rect_overrides.clear();
+                 engine.prev_term_size = (columns, rows);
++                // 【2a 步骤 4b】尺寸随 sink 走（与前台 resize 语义对应）
++                sink.set_term_size(ui::TermSize { columns, rows });
+                 engine.prev_rects.clear();
+                 engine.mark_all_dirty();
+             }
+@@ -651,13 +656,12 @@
+         let mut ctx = ui::RenderCtx {
+             engine: &mut engine,
+             style_engine: &style_engine,
+-            term_size: ui::TermSize { columns, rows },
+         };
+         frame_out.clear();
+         ui::render_all(&mut ctx, &mut sink, &all_rects, &mut frame_out)?;
+ 
+         // 帧下发（无投影时内部直接返回；空转帧被过滤）
+-        attach.send_frame(&frame_out);
++        attach.send_frame(&frame_out, &mut sink);
+ 
+         std::thread::sleep(Duration::from_millis(16));
+     }
+--- a/src/attach.rs
++++ b/src/attach.rs
+@@ -27,6 +27,8 @@
+ use std::os::unix::net::{UnixListener, UnixStream};
+ use std::time::Duration;
+ 
++use crate::ui::RenderSink; // 【2a 步骤 4b】发送侧光标状态随 sink（last_sent_show）
++
+ pub const FRAME_VERSION: u8 = 1;
+ pub const FRAME_TYPE_FULL: u8 = 1;
+ pub const FRAME_TYPE_DIFF: u8 = 2;
+@@ -144,7 +146,8 @@
+     epoch: u32,          // 每次新投影接入 +1
+     seq: u32,            // 本 epoch 内帧序号
+     pending_full: bool,  // 新客户端 → 下一帧标 Full
+-    last_sent_show: bool, // 上帧是否带光标 Show（决定空转帧能否跳过）
++    // 【2a 步骤 4b】last_sent_show 迁入 RenderSink（随投影各持一份；
++    // attach 只在 send_frame 里探查 payload 并读写它，不再自己驻留该状态）
+ }
+ 
+ impl AttachServer {
+@@ -165,13 +168,12 @@
+             epoch: 0,
+             seq: 0,
+             pending_full: false,
+-            last_sent_show: false,
+         })
+     }
+ 
+     /// 收新连接。v1 单投影：槽位被占时直接拒绝多余连接。
+     /// 返回 true = 有新投影接入（调用方须清 engine.prev_rects 强制全量帧）。
+-    pub fn accept_pending(&mut self) -> bool {
++    pub fn accept_pending(&mut self, sink: &mut dyn RenderSink) -> bool {
+         let mut new_client = false;
+         loop {
+             match self.listener.accept() {
+@@ -197,7 +199,7 @@
+                     self.epoch = self.epoch.wrapping_add(1);
+                     self.seq = 0;
+                     self.pending_full = true;
+-                    self.last_sent_show = false;
++                    sink.set_last_sent_show(false); // 【4b】新终端光标状态未知，随 sink 复位
+                     new_client = true;
+                 }
+                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+@@ -283,12 +285,12 @@
+     /// 把渲染字节装帧下发。空转帧（只有复位+隐藏光标）不下发，
+     /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
+     /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
+-    pub fn send_frame(&mut self, payload: &[u8]) {
++    pub fn send_frame(&mut self, payload: &[u8], sink: &mut dyn RenderSink) {
+         if self.client.is_none() {
+             return;
+         }
+         let is_idle = payload == IDLE_PAYLOAD;
+-        if is_idle && !self.last_sent_show && !self.pending_full {
++        if is_idle && !sink.last_sent_show() && !self.pending_full {
+             return; // 空转帧过滤
+         }
+ 
+@@ -323,8 +325,8 @@
+             }
+             let _ = stream.flush();
+         }
+-        self.last_sent_show = payload.len() >= CURSOR_SHOW_SEQ.len()
+-            && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ);
++        sink.set_last_sent_show(payload.len() >= CURSOR_SHOW_SEQ.len()
++            && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ));
+     }
+ 
+     /// 【@sync 修复】查询是否有挂起的"需要全量帧"请求（不清标记）。

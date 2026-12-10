@@ -35,6 +35,7 @@ use crossterm::{terminal, ExecutableCommand};
 use crossterm::event::{self, Event, EnableMouseCapture, DisableMouseCapture};
 use std::time::Duration;
 use std::io::{self, stdout, Read, Write, IsTerminal};
+use ui::RenderSink; // 【2a 步骤 4b】sink 的 trait 方法（set_term_size 等）需要 trait 在作用域
 
 /// 本进程 IPC socket 路径的显式持有点（panic hook 清理用）。
 /// 【还债】退出清理不再依赖 $STREE_SOCK 环境变量（可能被外部改动/缺失）。
@@ -246,8 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 【优化1】将 BufWriter 移出主循环，避免每帧重复分配和析构
     let mut out = std::io::BufWriter::new(stdout());
 
-    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
-    let mut sink = ui::RenderSink::default();
+    // 【2a 步骤 4b】渲染 sink：diff 基准 / 双缓冲 / 光标 / 尺寸，跨帧持有（trait RenderSink 的 v1 实现）
+    let mut sink = ui::BasicSink::default();
 
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
@@ -268,7 +269,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.prev_rects.clear();
             engine.mark_all_dirty();
         }
-        let term_size = ui::TermSize { columns, rows };
+        // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
+        sink.set_term_size(ui::TermSize { columns, rows });
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear(); // 【优先撤退】
@@ -443,7 +445,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【重构】初始化引擎状态
         engine.initialize_if_needed(columns, rows);
 
-        let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine, term_size };
+        let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine };
 
         // 【优化2】直接使用外部的 out，不再重复创建
         if let Err(e) = ui::render_all(&mut ctx, &mut sink, &all_rects, &mut out) {
@@ -564,8 +566,9 @@ fn run_daemon_loop(
     // 帧输出桶：渲染字节先落这里，再由 AttachServer 装帧下发
     let mut frame_out: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
-    let mut sink = ui::RenderSink::default();
+    // 【2a 步骤 4b】渲染 sink：diff 基准 / 双缓冲 / 光标 / 尺寸，跨帧持有（trait RenderSink 的 v1 实现）
+    let mut sink = ui::BasicSink::default();
+    sink.set_term_size(ui::TermSize { columns, rows });
 
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
@@ -582,7 +585,7 @@ fn run_daemon_loop(
         engine.drain_async_channels(columns, rows);
 
         // ---- attach：收新投影 + 上行消息 ----
-        if attach.accept_pending() {
+        if attach.accept_pending(&mut sink) {
             // 新投影终端是空屏：清 prev_rects → 本次渲染强制全量帧（ui/mod.rs force_full 路径）
             engine.prev_rects.clear();
         }
@@ -600,6 +603,8 @@ fn run_daemon_loop(
                 rows = r;
                 engine.window_rect_overrides.clear();
                 engine.prev_term_size = (columns, rows);
+                // 【2a 步骤 4b】尺寸随 sink 走（与前台 resize 语义对应）
+                sink.set_term_size(ui::TermSize { columns, rows });
                 engine.prev_rects.clear();
                 engine.mark_all_dirty();
             }
@@ -651,13 +656,12 @@ fn run_daemon_loop(
         let mut ctx = ui::RenderCtx {
             engine: &mut engine,
             style_engine: &style_engine,
-            term_size: ui::TermSize { columns, rows },
         };
         frame_out.clear();
         ui::render_all(&mut ctx, &mut sink, &all_rects, &mut frame_out)?;
 
         // 帧下发（无投影时内部直接返回；空转帧被过滤）
-        attach.send_frame(&frame_out);
+        attach.send_frame(&frame_out, &mut sink);
 
         std::thread::sleep(Duration::from_millis(16));
     }
