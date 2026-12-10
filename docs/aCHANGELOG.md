@@ -1781,3 +1781,131 @@ gate 与等待期对齐；Phase 0 验收修正；阻塞绑定启动即拒；2a �
 3. **§5.6 thin vs thick 我放在协议章节**——如果你觉得它更像架构决策，可以挪到 §8 不做清单的注脚。
 
 ---
+
+┌[void]-[~]-[]
+└$ STREE_DUMP_FRAMES=/tmp/d1.dump stree \
+--daemon d1 \
+--layout "vertical(horizontal(area(50%)[drag]:A,area(50%)[drag]:B),horizontal(area(50%)[drag]:C,area(50%)[drag]:D))" \
+--view "A:echo test" \
+--view "B:echo test" \
+--view "C:echo test" \
+--view "D:echo test"
+[stree-daemon] 日志: /run/user/1000/stree_daemon_d1.log
+┌[void]-[~]-[]
+└$ stree ls
+KEY              PID      STATE  SOCK
+d1               27641    Alive  /run/user/1000/stree_27641.sock
+┌[void]-[~]-[]
+└$ stree kill d1
+[stree-kill] 已向 'd1' (pid 27641) 发送 SIGTERM，等待退出…
+[stree-kill] 'd1' 已退出并完成清理
+┌[void]-[~]-[]
+└$ cat /tmp/d1.dump
+=== frame 1 (80x24) ===
+┌ A ───────────────────────────────────┐┌ B ───────────────────────────────────┐
+│test                                  ││test                                  │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+└──────────────────────────────────────┘└──────────────────────────────────────┘
+┌ C ───────────────────────────────────┐┌ D ───────────────────────────────────┐
+│test                                  ││test                                  │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+└──────────────────────────────────────┘└──────────────────────────────────────┘
+┌[void]-[~]-[]
+└$ STREE_DUMP_FRAMES=/tmp/d1.dump stree \
+--daemon d1 \
+--layout "vertical(horizontal(area(50%)[drag]:A,area(50%)[drag]:B),area(50%)[drag]:C)" \
+--view "A:echo test" \
+--view "B:echo test" \
+--view "C:echo test"
+[stree-daemon] 日志: /run/user/1000/stree_daemon_d1.log
+┌[void]-[~]-[]
+└$ stree ls
+KEY              PID      STATE  SOCK
+d1               29659    Alive  /run/user/1000/stree_29659.sock
+┌[void]-[~]-[]
+└$ stree kill d1
+[stree-kill] 已向 'd1' (pid 29659) 发送 SIGTERM，等待退出…
+[stree-kill] 'd1' 已退出并完成清理
+┌[void]-[~]-[]
+└$ cat /tmp/d1.dump
+=== frame 1 (80x24) ===
+┌ A ───────────────────────────────────┐┌ B ───────────────────────────────────┐
+│test                                  ││test                                  │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+│                                      ││                                      │
+└──────────────────────────────────────┘└──────────────────────────────────────┘
+┌ C ───────────────────────────────────────────────────────────────────────────┐
+│test                                                                          │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+┌[void]-[~]-[]
+└$
+
+成了，整套链路跑得非常干净：
+
+落盘与画面正常：/tmp/d1.dump 写出了完整的 === frame 1 (80x24) === 四宫格（A/B/C/D 边框和 test 内容都在），说明 STREE_DUMP_FRAMES 开关和 --view 渲染都已经通了。
+
+生命周期与 SIGTERM 清理正常：stree ls 确认 d1（PID 27641）处于 Alive，/run/user/1000 运行目录和日志路径也到位；随后 stree kill d1 发 SIGTERM 并顺利退出清理，没有残留。
+
+接下来直接做两件事收稳基线
+顺手留一份正式的重构前基线：比如把 /tmp/d1.dump 拷一份做留存（或者再跑一次确认两次 diff 为空），后面做 RenderSink 时拿它当“行为不变”的对照。
+
+进入 RenderSink 重构：把 src/ui/mod.rs 里 PREV_BUFFER、CURR_BUFFER、CURSOR_POS 这类线程局部屏幕状态挪进 per-sink 上下文，让不同输出目标各自持有独立状态，不再依赖全局/线程局部单例。
+
+---
+
+这里有两个很直观的点：
+
+### 1. 为什么会清掉旧的 `/tmp/d1.dump`？
+
+看 `FrameDump::new()` 的实现里用的是 `std::fs::File::create(p.trim())`。在 Unix/Linux 下，`File::create` 等价于“如果文件存在就截断清空（truncate），不存在就新建”。所以每次带同一个 `STREE_DUMP_FRAMES=/tmp/d1.dump` 启动实例时，都会把上次的内容覆盖掉。如果你要保留历史对比，记得换文件名或先复制一份出来。
+
+### 2. 为什么是 `80x24`，而不是你那 `2000x1000` 之类的尺寸？
+
+有两个关键区别：
+
+* **终端网格（列 × 行）不是像素（px）**：TUI/终端渲染算的是**字符格（columns × rows）**，不是屏幕像素。哪怕你显示器是 `2000×1000` 像素，终端窗口也只是其中的一块字符网格（比如 `120×40`、`200×50` 字符）。
+* **现在跑的是“无头 daemon”，没有 attach 终端**：
+* `stree --daemon` 启动后已经脱离终端、没有控制 TTY，自身并不知道你当前窗口有多大。
+* 因此无头 daemon 会先用一个**默认兜底尺寸 `80×24**`（经典 VT100/终端默认大小）做初始布局与渲染。
+* 真正把你当前终端窗口的大小传进去，是在 **`stree attach <key>` 连上去之后**（由 `attach` 客户端读取本地终端尺寸并上报 resize），或者在 `RenderSink` / 投影上下文按目标尺寸各自渲染时。
+
+
+
+所以现在看到 `=== frame 1 (80x24) ===` 是完全正常的无头默认尺寸；等你用 `stree attach` 连上去或者改尺寸上报时，才会变成实际终端的字符宽高。
+
+这轮基线录制已经很清楚了——你是打算现在就先留一份基线文件，还是直接进入 `RenderSink` 重构？
+
+---
+

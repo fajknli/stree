@@ -587,3 +587,15 @@ gate 与等待期对齐；Phase 0 验收修正；阻塞绑定启动即拒；2a �
 1. **Phase 2 完整版单列在 Phase 3 之后**——因为它的队列/写线程依赖 2a，而 2a 是 Phase 3 的前置，顺序上"2a → Phase 3 → Phase 2 完整版"或"2a → Phase 2 完整版 → Phase 3"都行。我按"先补交互尾巴、再补性能"排的。如果你要反过来，调 §10 步 2/3 的顺序即可。
 2. **`stree ls --json` / `stree --name` 标"未实现"**——按你给的 `main.rs` 判的。如果其实实现了，改回 ✅。
 3. **§5.6 thin vs thick 我放在协议章节**——如果你觉得它更像架构决策，可以挪到 §8 不做清单的注脚。
+
+---
+
+如果从“本地 C/S 架构（daemon + attach）”继续往下走，按你们 PLAN.md 的演进路线，后面的形态在架构上通常这样命名和归类：
+
+多投影 / 队列与背压完整版（Phase 3 & Phase 2 完整版）：多客户端本地 C/S 架构（Multi-Client Local Client-Server）——本质还是单机本地 C/S，只是从“一对一单终端投影”变成“一对多并发终端投影”，类似完整版的多客户端 tmux。
+
+跨机器中继 / 级联（Phase 4 Relay）：流式代理 / 扇出中继架构（Streaming Relay / Fan-out Proxy）——这里才开始跨过单机边界，通过网络转发画面流和输入事件，但状态真相依然集中在一个上游权威节点上，所以属于中心化远程投影（Centralized Remote Projection），仍不是对等分布式系统。
+
+多源聚合（Phase 5 Supervisor）：多路聚合终端 / 监控汇聚器（Multiplexing Aggregator / Supervisor）——角色反过来，一个前端同时连多个独立后台实例做分屏汇聚，形态上类似终端里的多窗格监控台（Dashboard / Multiplexer）。
+
+只有当未来真的出现“多个节点都能写状态、还要互相同步合并”时，才叫分布式系统（Distributed System）——而你们的“不做清单”第一条已经把这条路明确锁死了。

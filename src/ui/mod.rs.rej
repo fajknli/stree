@@ -1,0 +1,60 @@
+--- src/ui/mod.rs
++++ src/ui/mod.rs
+@@ -388,3 +394,57 @@
+     Ok(recovered_content)
+ }
+ 
++// ================= 2a 步骤 2：STREE_DUMP_FRAMES 帧落盘 =================
++
++/// `STREE_DUMP_FRAMES=<file>`：把每帧渲染后的文本层（cell 符号流）落盘，供重构回归用。
++/// 设计约定（PLAN Phase 2a / CODE_MAP §3-S0）：
++/// - 只记录 cell.symbol，忽略 SGR 样式 —— 输出确定，与终端时序无关；
++/// - 内容与上一帧相同的空转 tick 不重复记录（对 16ms sleep 的计时抖动不敏感，diff 才可比）；
++/// - 打开/写入失败只警告一次并自动停用，绝不影响渲染主路径；
++/// - 帧号只统计被记录（内容有变化）的帧，前后构建逐帧对齐。
++struct FrameDump {
++    writer: Option<std::io::BufWriter<std::fs::File>>,
++    last_frame: String,
++    frame_no: u64,
++}
++
++impl FrameDump {
++    fn new() -> Self {
++        let writer = std::env::var("STREE_DUMP_FRAMES")
++            .ok()
++            .filter(|p| !p.trim().is_empty())
++            .and_then(|p| match std::fs::File::create(p.trim()) {
++                Ok(f) => Some(std::io::BufWriter::new(f)),
++                Err(e) => {
++                    eprintln!("[stree-dump] STREE_DUMP_FRAMES='{}' 打开失败：{}（帧落盘停用）", p.trim(), e);
++                    None
++                }
++            });
++        Self { writer, last_frame: String::new(), frame_no: 0 }
++    }
++
++    fn record(&mut self, buf: &Buffer) {
++        let Some(w) = self.writer.as_mut() else { return };
++
++        // 只拼正文（不含帧号）用于与上一帧比较：相同 = 空转 tick，跳过
++        let mut body = String::with_capacity(buf.height * (buf.width + 1));
++        for y in 0..buf.height {
++            let row = &buf.cells[y * buf.width..(y + 1) * buf.width];
++            for c in row { body.push(c.symbol); }
++            body.push('\n');
++        }
++        if body == self.last_frame { return; }
++        self.last_frame = body;
++
++        self.frame_no += 1;
++        let header = format!("=== frame {} ({}x{}) ===\n", self.frame_no, buf.width, buf.height);
++        let result = w.write_all(header.as_bytes())
++            .and_then(|()| w.write_all(self.last_frame.as_bytes()))
++            .and_then(|()| w.flush());
++        if let Err(e) = result {
++            eprintln!("[stree-dump] 帧落盘写入失败：{}（停用）", e);
++            self.writer = None;
++        }
++    }
++}
++
