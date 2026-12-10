@@ -4,7 +4,6 @@ use crate::layout::{WindowRect, BorderStyle};
 use super::TextStyle;
 use super::buffer::Buffer;
 use crossterm::style::Color;
-use super::CURSOR_POS;
 use unicode_width::UnicodeWidthChar;
 
 pub struct WindowRenderer<'a> {
@@ -15,10 +14,11 @@ pub struct WindowRenderer<'a> {
     content_w: u16,
     content_h: u16,
     clear_bg: bool, // 【新增】强制清空背景标志
+    cursor_pos: &'a mut Option<(u16, u16)>, // 【2a 步骤 4a】写调用方 sink，替代 CURSOR_POS 单例
 }
 
 impl<'a> WindowRenderer<'a> {
-    pub fn new(buffer: &'a mut Buffer, rect: WindowRect, border: BorderStyle, clear_bg: bool) -> Self {
+    pub fn new(buffer: &'a mut Buffer, rect: WindowRect, border: BorderStyle, clear_bg: bool, cursor_pos: &'a mut Option<(u16, u16)>) -> Self {
         let (offset_x, offset_y, oh_x, oh_y) = match border {
             BorderStyle::Box => (1, 1, 2, 2),
             BorderStyle::Line => (0, 1, 0, 1),
@@ -32,6 +32,7 @@ impl<'a> WindowRenderer<'a> {
             content_w: rect.width.saturating_sub(oh_x),
             content_h: rect.height.saturating_sub(oh_y),
             clear_bg,
+            cursor_pos,
         }
     }
 
@@ -69,7 +70,7 @@ impl<'a> WindowRenderer<'a> {
         if y >= self.content_h { return Ok(()); }
         let real_x = self.rect.start_col + self.offset_x + x;
         let real_y = self.rect.start_row + self.offset_y + y;
-        CURSOR_POS.with(|cp| cp.replace(Some((real_x, real_y))));
+        *self.cursor_pos = Some((real_x, real_y));
         Ok(())
     }
 

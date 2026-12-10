@@ -246,6 +246,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 【优化1】将 BufWriter 移出主循环，避免每帧重复分配和析构
     let mut out = std::io::BufWriter::new(stdout());
 
+    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
+    let mut sink = ui::RenderSink::default();
+
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
 
@@ -443,7 +446,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine, term_size };
 
         // 【优化2】直接使用外部的 out，不再重复创建
-        if let Err(e) = ui::render_all(&mut ctx, &all_rects, &mut out) {
+        if let Err(e) = ui::render_all(&mut ctx, &mut sink, &all_rects, &mut out) {
             terminal::disable_raw_mode()?;
             stdout().execute(DisableMouseCapture)?;
             stdout().execute(terminal::LeaveAlternateScreen)?;
@@ -561,6 +564,9 @@ fn run_daemon_loop(
     // 帧输出桶：渲染字节先落这里，再由 AttachServer 装帧下发
     let mut frame_out: Vec<u8> = Vec::with_capacity(64 * 1024);
 
+    // 【2a 步骤 4a】渲染 sink：双缓冲 + 光标，跨帧持有（原 thread_local 显式化）
+    let mut sink = ui::RenderSink::default();
+
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
 
@@ -648,7 +654,7 @@ fn run_daemon_loop(
             term_size: ui::TermSize { columns, rows },
         };
         frame_out.clear();
-        ui::render_all(&mut ctx, &all_rects, &mut frame_out)?;
+        ui::render_all(&mut ctx, &mut sink, &all_rects, &mut frame_out)?;
 
         // 帧下发（无投影时内部直接返回；空转帧被过滤）
         attach.send_frame(&frame_out);

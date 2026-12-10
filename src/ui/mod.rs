@@ -21,11 +21,24 @@ use buffer::Buffer;
 use std::cell::RefCell;
 
 thread_local! {
-    static PREV_BUFFER: RefCell<Option<Buffer>> = RefCell::new(None);
-    static CURR_BUFFER: RefCell<Option<Buffer>> = RefCell::new(None);
-    static CURSOR_POS: RefCell<Option<(u16, u16)>> = RefCell::new(None);
     // 【2a 步骤 2】STREE_DUMP_FRAMES 帧落盘状态；只在主线程渲染（前台/daemon 循环），无需加锁
     static FRAME_DUMP: RefCell<FrameDump> = RefCell::new(FrameDump::new());
+}
+
+// 【2a 步骤 4a】渲染 sink：每个输出连接一份（前台 stdout / daemon 投影装帧），
+// 跨帧持有双缓冲与光标位置——原 PREV_BUFFER / CURR_BUFFER / CURSOR_POS 三个
+// thread_local 单例的显式化（CODE_MAP §3-S0）。本步行为冻结：渲染基线 diff 必须为空。
+// attach 侧的 LAST_SENT / 尺寸随后续小步迁入。
+pub struct RenderSink {
+    prev_buffer: Option<Buffer>,
+    curr_buffer: Option<Buffer>,
+    cursor_pos: Option<(u16, u16)>,
+}
+
+impl Default for RenderSink {
+    fn default() -> Self {
+        Self { prev_buffer: None, curr_buffer: None, cursor_pos: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -54,7 +67,7 @@ impl Default for TextStyle {
     }
 }
 
-pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
+pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
     let term_width = ctx.term_size.columns as usize;
     let term_height = ctx.term_size.rows as usize;
 
@@ -76,9 +89,9 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
         }
     }
 
-    CURSOR_POS.with(|cp| cp.replace(None));
+    sink.cursor_pos = None;
 
-    let mut curr_buffer_opt = CURR_BUFFER.with(|c| c.borrow_mut().take());
+    let mut curr_buffer_opt = sink.curr_buffer.take();
     let mut curr_buffer = if curr_buffer_opt.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
         Buffer::empty(term_width, term_height)
     } else {
@@ -128,7 +141,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
 
         primitives::draw_border(&mut curr_buffer, &safe_rect, title, *border, border_color, border_chars)?;
         let is_floating = *_z_index > 0;
-        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating);
+        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, &mut sink.cursor_pos);
 
         if let Some(comp) = comp_opt {
             match comp {
@@ -152,7 +165,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
         let status_rect_opt = all_rects.iter().find(|(_, n, _, _)| matches!(ctx.engine.components.get(n), Some(Component::StatusBar(_)))).map(|(r, _, _, _)| *r);
         if let Some(rect) = status_rect_opt {
             let safe_rect = clip_rect_to_term(&rect, term_width as u16, term_height as u16).unwrap_or(rect);
-            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true);
+            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, &mut sink.cursor_pos);
             err_renderer.clear_row(0)?;
             let err_text = format!(" ERR: {} ", err);
             let style = TextStyle { fg: ctx.engine.ui_theme.error_fg, bg: Some(ctx.engine.ui_theme.error_bg), ..Default::default() };
@@ -163,25 +176,21 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
     // 1. 先强制物理清除旧图片残留区域
     clear_pending_graphics(out, &pending_clears)?;
 
-    // 2. 执行文本 Diff 刷新
-    PREV_BUFFER.with(|prev_cell| -> std::io::Result<()> {
-        let mut prev_opt = prev_cell.borrow_mut();
-        if force_full || prev_opt.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
-            *prev_opt = Some(Buffer::empty(term_width, term_height));
-        }
+    // 2. 执行文本 Diff 刷新（【2a 步骤 4a】原 PREV_BUFFER/CURR_BUFFER 单例 → sink 显式状态）
+    if force_full || sink.prev_buffer.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
+        sink.prev_buffer = Some(Buffer::empty(term_width, term_height));
+    }
 
-        let prev = prev_opt.as_ref().unwrap();
-        curr_buffer.diff_and_flush(prev, out)?;
+    let prev = sink.prev_buffer.as_ref().unwrap();
+    curr_buffer.diff_and_flush(prev, out)?;
 
-        let old_prev = prev_opt.replace(curr_buffer);
-        CURR_BUFFER.with(|c| { *c.borrow_mut() = old_prev; });
+    // 交换双缓冲：prev ← 本次帧，curr ← 旧 prev（下一帧 diff 的基准）
+    let old_prev = sink.prev_buffer.replace(curr_buffer);
+    sink.curr_buffer = old_prev;
 
-        // 【2a 步骤 2】帧落盘：prev 此刻持有本次渲染的完整文本层（含 force_full 帧）。
-        // 回归验收（PLAN Phase 2a）：重构前后各录一份，diff 必须为空。
-        FRAME_DUMP.with(|d| d.borrow_mut().record(prev_opt.as_ref().unwrap()));
-
-        Ok(())
-    })?;
+    // 【2a 步骤 2】帧落盘：prev 此刻持有本次渲染的完整文本层（含 force_full 帧）。
+    // 回归验收（PLAN Phase 2a）：重构前后各录一份，diff 必须为空。
+    FRAME_DUMP.with(|d| d.borrow_mut().record(sink.prev_buffer.as_ref().unwrap()));
 
     // 3. 统一绘制新图片（消费 pending_graphics，避免 clone）
     let recovered_content = draw_pending_graphics(out, &mut pending_graphics)?;
@@ -195,11 +204,9 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, all_rects: &[(WindowRect, Strin
 
     if ctx.engine.has_active_input() {
         out.queue(cursor::Show)?;
-        CURSOR_POS.with(|cp| {
-            if let Some((x, y)) = *cp.borrow() {
-                let _ = out.queue(cursor::MoveTo(x, y));
-            }
-        });
+        if let Some((x, y)) = sink.cursor_pos {
+            let _ = out.queue(cursor::MoveTo(x, y));
+        }
     } else {
         out.queue(cursor::Hide)?;
     }

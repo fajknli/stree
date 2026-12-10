@@ -1909,3 +1909,62 @@ d1               29659    Alive  /run/user/1000/stree_29659.sock
 
 ---
 
+看到了，dump 工作正常，但 frame 6 和 frame 7 暴露一个**你真该注意的行为**。
+
+## 你看到的
+
+- **frame 1**：80x24 启动，`status: 1/4`
+- **frame 2**：attach resize 到 113x49，`status: 1/4`
+- **frame 3–5**：你按 j/k，`status: 2/4` → `3/4` → `4/4`——**每按一次，status 变，dump 追加一帧** ✅
+- **frame 6**：`status: 4/4`，但底部是 `does it changed in dump?`——**你 `stree update S "does it changed in dump?"` 推的** ✅
+- **frame 7**：`status: 4/4`，底部空了——**StatusBar 的临时消息 3 秒过期，`message` 清空，字符变回 `status: 4/4`** ✅
+
+## 所以 dump 变了没
+
+**变了。** 每次字符变化都产生新帧：
+
+- j/k → `status: 1/4` → `2/4` → `3/4` → `4/4`（**这证明 j/k 确实改了 StatusBar 的 `{stree_idx}`**，字符变，dump 追加）
+- `stree update` → `does it changed in dump?` 出现 → 新帧
+- 3 秒过期 → 消息消失 → 新帧
+
+**`stree update` 生效了，dump 记录了，过期也记录了。**
+
+## 但 frame 6 和 7 有一个值得注意的细节
+
+- **frame 6**：`does it changed in dump?` 在**底部**，但 `status: 4/4` 没变——**`message` 覆盖了 `format_template` 的输出**（StatusBar 的 `message` 优先于 `current_text`）
+- **frame 7**：3 秒过期，`message` 清空，**`status: 4/4` 回来**
+
+**这说明 `stree update S` 推的消息是"临时消息"（3 秒过期），不是"永久替换 `format_template`"。** 这是 StatusBar 的设计（CLI.md §6.1："状态栏临时消息推送（3秒后过期）"）。
+
+## 对你的意义
+
+**dump 完整记录了"字符变化序列"：**
+
+```
+1/4 → resize → 1/4 → 2/4 → 3/4 → 4/4 → "does it changed..." → 4/4(过期)
+```
+
+**这正是 2a 基线要的**——重构前后跑同样的序列（启动、attach resize、j/k、update、过期），dump 逐帧一致，就证明"渲染行为没变"。
+
+## 但你的 baseline 脚本有个缺口
+
+你刚才手动做的序列（attach resize、j/k、update、过期）**baseline 脚本不会做**——它只起 daemon、sleep、kill，**没有 attach、没有按键、没有 update**。所以它录的只有"启动帧 + resize 帧"，**录不到你刚才看到的 j/k/update/过期帧**。
+
+**2a 重构最容易改坏的是 diff 路径**（`diff_and_flush`），而 diff 路径只在"字符变化"时才走。**静态帧测不到 diff 路径。**
+
+**所以 baseline 脚本要补**：
+
+1. attach 并 resize（已有 frame 2 这种行为，但脚本没做）
+2. 按键序列（j/k）
+3. `stree update` 推消息
+4. 等过期
+
+**这需要脚本能"操作 attach"**——比现在的"起 daemon、sleep、kill"复杂。**但这是 2a 验收必须的**，否则只验了"静态帧"，没验"diff 帧"。
+
+## 一句话
+
+**dump 变了，j/k、update、过期都记录了，说明 `STREE_DUMP_FRAMES` 工作正常、`record` 只记字符变化的设计正确。** 但你的 baseline 脚本只录静态帧，**录不到你刚才手动做的 j/k/update/过期序列**——2a 重构前要补这部分，否则 diff 路径没覆盖。
+
+要我把 baseline 脚本改成"能录 attach + j/k + update + 过期"的版本吗？
+
+---
