@@ -22,6 +22,8 @@ impl Engine {
         let window_name = tree_name.to_string();
         let mut dirty_views = Vec::new();
         // 【S6】视图 rect 尺寸是 per-sink 演示态：循环前快照当前活动投影的（循环内不再查）
+        // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
+        // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self.sink_view_states.get(&self.active_sink)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
         let mut scroll_resets: Vec<String> = Vec::new();
@@ -92,6 +94,8 @@ impl Engine {
     pub fn init_views(&mut self) {
         self.mark_all_dirty();
         // 【S6】per-sink rect 尺寸快照（循环内不再查）
+        // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
+        // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self.sink_view_states.get(&self.active_sink)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
         let mut scroll_resets: Vec<String> = Vec::new();

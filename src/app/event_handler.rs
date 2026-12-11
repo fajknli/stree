@@ -362,7 +362,9 @@ impl Engine {
         };
 
         let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
-        let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &term_width.to_string(), &term_height.to_string(), "", None);
+        // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
+        let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
+        let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &w_str, &h_str, "", None);
         let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
         if is_empty_command(&full_cmd_args) { None } else { Some((full_cmd_args, *is_silent)) }
     }

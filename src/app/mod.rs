@@ -811,6 +811,19 @@ impl Engine {
             .and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0))
     }
 
+    /// 【S4】exec 上下文 {width}/{height} 解析唯一入口。
+    /// v1 契约（保持不变）：
+    /// - `Some(view)`：活动 sink 下该视图的 rect 尺寸（走 view_rect_of）——视图命令模板路径
+    ///   （init_views/broadcast 因 iter_mut 可变借用预取整表，同语义，见 data_loader 注释）；
+    /// - `None`：终端尺寸——事件/键绑定路径（emit / blur / 键绑定 / overlay 提交）。
+    /// Phase 2 多投影：把 None 分支换成"事件所属 sink 的可视尺寸"，只改此函数，6 个调用点不动。
+    pub fn resolve_exec_dims(&self, view: Option<&str>, term_width: u16, term_height: u16) -> (String, String) {
+        match view {
+            Some(name) => { let (w, h) = self.view_rect_of(name); (w.to_string(), h.to_string()) }
+            None => (term_width.to_string(), term_height.to_string()),
+        }
+    }
+
     pub fn set_tree_v_scroll(&mut self, name: &str, v: usize) {
         self.pvs_mut().tree_v_scroll.insert(name.to_string(), v);
     }
@@ -1032,9 +1045,11 @@ impl Engine {
 
             let current_window = match &self.focus.current { Focus::Component(n) => Some(n.as_str()), Focus::None => None };
             let window_name = current_window.unwrap_or("").to_string();
+            // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
+            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
                 selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                &term_width.to_string(), &term_height.to_string(), signal,
+                &w_str, &h_str, signal,
                 None,
             );
 
@@ -1168,9 +1183,11 @@ impl Engine {
         let binding = self.key_bindings.get_signal_binding_keymap(&blur_keymaps, "blur");
 
         if let Some((cmd_template_args, _is_silent)) = binding {
+            // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
+            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
                 None, "", "", &blur_name,
-                &term_width.to_string(), &term_height.to_string(), "blur", None
+                &w_str, &h_str, "blur", None
             );
             let full_cmd_args = crate::exec::replace_placeholders_in_args(cmd_template_args, &ctx);
 

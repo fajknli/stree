@@ -183,9 +183,11 @@ impl Engine {
 
             let window_name = match &self.focus.current { crate::app::Focus::Component(n) => n.clone(), _ => String::new() };
 
+            // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
+            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
                 selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                &term_width.to_string(), &term_height.to_string(), "",
+                &w_str, &h_str, "",
                 Some(&[("input", text)])
             );
 
