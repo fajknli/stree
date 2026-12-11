@@ -573,9 +573,13 @@ fn run_daemon_loop(
     // 帧输出桶：渲染字节先落这里，再由 AttachServer 装帧下发
     let mut frame_out: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-    // 【2a 步骤 4b】渲染 sink：diff 基准 / 双缓冲 / 光标 / 尺寸，跨帧持有（trait RenderSink 的 v1 实现）
-    let mut sink = ui::BasicSink::default();
-    sink.set_term_size(ui::TermSize { columns, rows });
+    // 【P1】渲染 sink 集：每个 attach 客户端一个（v1 单投影 = 恰好一个 id=0）。
+    // 断开即删，id 单调不回收；会话模型 = screen -x 共享会话（视口独立、逻辑态共享，见 PHASE2-DESIGN）。
+    let mut sinks: std::collections::BTreeMap<u64, ui::BasicSink> = std::collections::BTreeMap::new();
+
+    // 无会话空转用的虚拟 sink（v1 单 sink 语义的直接继承者：id=0，缓冲跨 tick 持有；
+    // 首端接入后其新 sink 恰好同键 id=0，per-sink 演示态无缝续用）
+    let mut void_sink = ui::BasicSink::default();
 
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
@@ -585,96 +589,66 @@ fn run_daemon_loop(
             engine.trigger_reload();
         }
 
+        // ---- 共享段：IPC + 异步（引擎逻辑态每 tick 只走一份；尺寸跟随最小 id 会话）----
         ipc_server.try_accept_and_process(|target, data| {
             engine.handle_ipc_update(target, data, columns, rows);
         });
 
         engine.drain_async_channels(columns, rows);
 
-        // ---- attach：收新投影 + 上行消息 ----
-        if attach.accept_pending(&mut sink) {
-            // 新投影终端是空屏：置 needs_relayout → 本次渲染重算布局真相 + force_full（【S5】原"清 prev_rects"）
+        // ---- attach：收新投影（每端建独立 sink）；超 MAX_SINKS 的连接走 REJECT 帧 ----
+        for sid in attach.accept_pending() {
+            let mut s = ui::BasicSink::with_sink_id(sid);
+            let (c, r) = attach.session_size(sid).unwrap_or((80, 24));
+            s.set_term_size(ui::TermSize { columns: c, rows: r });
+            sinks.insert(sid, s);
+            // 新投影终端是空屏：置 needs_relayout → 渲染重算布局真相 + force_full（【S5】原"清 prev_rects"）
             engine.needs_relayout = true;
         }
-        let (mut pending_keys, resize) = attach.drain_upstream();
-        // 【@sync 修复】@sync / 新投影请求全量时，本帧渲染必须走 force_full：
-        // 置 needs_relayout → render_all 输出 SGR Reset + Clear All + 整屏字节，
-        // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
-        if attach.needs_full() {
-            engine.needs_relayout = true;
+        let mut up_events = attach.drain_upstream();
+        for ev in &up_events {
+            if let attach::UpEvent::Disconnected(id) = ev {
+                sinks.remove(id);
+            }
         }
-        if let Some((c, r)) = resize {
-            if c > 0 && r > 0 && (c, r) != (columns, rows) {
-                // 与前台 resize 路径逐行对应（原主循环 L172-177）
+        // 共享维度同步（v1 = 唯一客户端上报值；无会话时维持上次值，与 v1 断开后尺寸保留一致）
+        if let Some(&first) = attach.sink_ids().first() {
+            if let Some((c, r)) = attach.session_size(first) {
                 columns = c;
                 rows = r;
-                engine.window_rect_overrides.clear();
-                engine.prev_term_size = (columns, rows);
-                // 【2a 步骤 4b】尺寸随 sink 走（与前台 resize 语义对应）
-                sink.set_term_size(ui::TermSize { columns, rows });
-                engine.needs_relayout = true;
-                engine.mark_all_dirty();
             }
         }
 
-        // 【S6】帧起点声明活动投影（daemon 单投影 sink 复用 id=0；Phase 2 逐客户端起 id）
-        engine.active_sink = sink.sink_id();
+        // 【P1】relayout 快照：render_all 尾部会清 needs_relayout，多投影时后渲染的端
+        // 也要吃到本 tick 的布局变更 → 快照累积，逐端渲染前恢复（单投影行为不变）。
+        let mut relayout_tick = engine.needs_relayout;
 
-        // ==========================================
-        // 布局系统：与前台逐行对应
-        // ==========================================
-        engine.precalculate_auto_sizes(rows);
-        let mut all_rects = engine.calc_all_rects(columns, rows);
-        engine.rebuild_draggable_edges(columns, rows);
-        engine.process_drag_frame(&mut all_rects, columns, rows);
-
-        let mut view_rects_info = std::collections::HashMap::new();
-        for (rect, name, border, _z) in all_rects.iter() {
-            if let Some(app::Component::View(_)) = engine.components.get(name) {
-                let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
-                view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
-            }
-        }
-        engine.update_view_rects(view_rects_info);
-
-        // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
-        for k in pending_keys.drain(..) {
-            if engine.handle_key_event(&k, &all_rects, columns, rows) {
+        // ---- 逐 sink 段：尺寸/布局/键盘/渲染/下发按会话独立。
+        // 无会话时以 void sink（id=0）跑同一管线 —— v1 每 tick 都渲染（帧落盘/引擎维护不中断），
+        // 帧无接收方时 send_frame 内部直接返回。
+        let mut detached: Option<u64> = None;
+        let ids = attach.sink_ids();
+        if ids.is_empty() {
+            void_sink.set_term_size(ui::TermSize { columns, rows });
+            if daemon_sink_pass(&mut engine, &style_engine, &mut attach, &mut void_sink, 0,
+                                columns, rows, &mut relayout_tick, &mut up_events,
+                                &mut frame_out, &mut detached)? {
                 break 'main_loop;
             }
+        } else {
+            for sid in ids {
+                let Some(sink) = sinks.get_mut(&sid) else { continue };
+                let (cols_x, rows_x) = attach.session_size(sid).unwrap_or((80, 24));
+                if daemon_sink_pass(&mut engine, &style_engine, &mut attach, sink, sid,
+                                    cols_x, rows_x, &mut relayout_tick, &mut up_events,
+                                    &mut frame_out, &mut detached)? {
+                    break 'main_loop;
+                }
+            }
         }
-
-        // 【语义修正 v2.1】投影按 q（__EXIT__）→ 断开当前投影，daemon 存活、状态保留；
-        // 下一个 attach 接入时走 Full 帧重新对齐。
-        if engine.client_detach_requested {
-            engine.client_detach_requested = false;
-            eprintln!("[stree-attach] 投影请求退出（__EXIT__），断开连接，会话继续运行");
-            attach.kick_client();
+        if let Some(id) = detached {
+            sinks.remove(&id);
         }
-
-        // 与前台一致：事件/数据更新可能置过 needs_relayout，渲染前重算布局真相
-        if engine.needs_relayout {
-            all_rects = engine.calc_all_rects(columns, rows);
-        }
-
-        engine.expire_status_messages();
-        engine.flush_pending_updates(columns, rows);
-        engine.update_status_bars(columns, rows, &all_rects);
-        engine.process_async_view_updates(columns, rows);
-        engine.initialize_if_needed(columns, rows);
-
-        // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（同前台；daemon 覆盖 IPC @select/@update 路径）
-        engine.recalc_all_tree_scrolls(&all_rects);
-
-        let mut ctx = ui::RenderCtx {
-            engine: &mut engine,
-            style_engine: &style_engine,
-        };
-        frame_out.clear();
-        ui::render_all(&mut ctx, &mut sink, &all_rects, &mut frame_out)?;
-
-        // 帧下发（无投影时内部直接返回；空转帧被过滤）
-        attach.send_frame(&frame_out, &mut sink);
 
         std::thread::sleep(Duration::from_millis(16));
     }
@@ -684,6 +658,122 @@ fn run_daemon_loop(
     // —— 全部汇聚到主循环 break 后的这里。投影按 q 只断开投影，不走这里。
     daemon_shutdown(&ipc_server, &mut attach, daemon_key);
     Ok(())
+}
+
+/// 【P1】单会话管线：该端上行分发 → 布局@端尺寸 → 键盘 → detach → relayout 折算
+/// → 状态维护 → 渲染 → 下发。逐 attach 会话各跑一遍；无会话时以 void sink（id=0）跑
+/// 同一管线（v1 每 tick 渲染语义）。返回 Ok(true) = 键盘请求退出 daemon（__DAEMON_EXIT__）。
+#[allow(clippy::too_many_arguments)]
+fn daemon_sink_pass(
+    engine: &mut app::Engine,
+    style_engine: &style::StyleEngine,
+    attach: &mut attach::AttachServer,
+    sink: &mut dyn ui::RenderSink,
+    sid: u64,
+    cols_x: u16,
+    rows_x: u16,
+    relayout_tick: &mut bool,
+    up_events: &mut Vec<attach::UpEvent>,
+    frame_out: &mut Vec<u8>,
+    detached: &mut Option<u64>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    // 该端上行：键盘 + resize + @sync（从本轮归集事件里取走属于自己的）
+    let mut pending_keys = Vec::new();
+    let mut my_resize: Option<(u16, u16)> = None;
+    up_events.retain(|ev| match ev {
+        attach::UpEvent::Upstream(eid, msg) if *eid == sid => {
+            match msg {
+                attach::UpMsg::Key(k) => pending_keys.push(k.clone()),
+                attach::UpMsg::Resize(c, r) => my_resize = Some((*c, *r)),
+                attach::UpMsg::Sync => {}
+            }
+            false
+        }
+        _ => true,
+    });
+    // 【@sync 修复】该端失步请求全量时，本帧渲染必须走 force_full：
+    // 置 needs_relayout → render_all 输出 SGR Reset + Clear All + 整屏字节，
+    // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
+    if attach.needs_full(sid) {
+        engine.needs_relayout = true;
+    }
+    if let Some((c, r)) = my_resize {
+        if c > 0 && r > 0 && (sink.term_size().columns, sink.term_size().rows) != (c, r) {
+            // 与前台 resize 路径逐行对应（原主循环）；v1 全局清语义保留
+            //（window_rect_overrides 的 per-sink 化 = P3 拍板点）
+            sink.set_term_size(ui::TermSize { columns: c, rows: r });
+            engine.window_rect_overrides.clear();
+            engine.prev_term_size = (c, r);
+            engine.needs_relayout = true;
+            engine.mark_all_dirty();
+        }
+    }
+
+    // 【S6】帧起点声明活动投影（per-sink 演示态随 sid 落位）
+    engine.active_sink = sid;
+
+    // ==========================================
+    // 布局系统：与本端尺寸逐行对应（原"与前台逐行对应"）
+    // ==========================================
+    engine.precalculate_auto_sizes(rows_x);
+    let mut all_rects = engine.calc_all_rects(cols_x, rows_x);
+    engine.rebuild_draggable_edges(cols_x, rows_x);
+    engine.process_drag_frame(&mut all_rects, cols_x, rows_x);
+
+    let mut view_rects_info = std::collections::HashMap::new();
+    for (rect, name, border, _z) in all_rects.iter() {
+        if let Some(app::Component::View(_)) = engine.components.get(name) {
+            let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
+            view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
+        }
+    }
+    engine.update_view_rects(view_rects_info);
+
+    // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
+    for k in pending_keys.drain(..) {
+        if engine.handle_key_event(&k, &all_rects, cols_x, rows_x) {
+            return Ok(true);
+        }
+    }
+
+    // 【语义修正 v2.1】投影按 q（__EXIT__）→ 只断开该投影（active_sink 即来源端），
+    // daemon 存活、状态保留；该端重连（新 sink_id）时走 Full 帧重新对齐。
+    if engine.client_detach_requested {
+        engine.client_detach_requested = false;
+        eprintln!("[stree-attach] 投影 {} 请求退出（__EXIT__），断开该投影，会话继续运行", sid);
+        attach.kick(sid);
+        *detached = Some(sid);
+    }
+
+    // 【P1】relayout 折算：快照 + 本端处理中（resize/@sync/键）新置的旗标，
+    // 全部落到本端 force_full；render_all 尾部清零旗标，下一端由快照续供。
+    *relayout_tick = *relayout_tick || engine.needs_relayout;
+    engine.needs_relayout = false;
+    if *relayout_tick {
+        all_rects = engine.calc_all_rects(cols_x, rows_x);
+    }
+    engine.needs_relayout = *relayout_tick;
+
+    engine.expire_status_messages();
+    engine.flush_pending_updates(cols_x, rows_x);
+    engine.update_status_bars(cols_x, rows_x, &all_rects);
+    engine.process_async_view_updates(cols_x, rows_x);
+    engine.initialize_if_needed(cols_x, rows_x);
+
+    // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（per-sink，按 active_sink；
+    // daemon 覆盖 IPC @select/@update 路径）
+    engine.recalc_all_tree_scrolls(&all_rects);
+
+    let mut ctx = ui::RenderCtx {
+        engine,
+        style_engine,
+    };
+    frame_out.clear();
+    ui::render_all(&mut ctx, sink, &all_rects, &mut *frame_out)?;
+
+    // 帧下发（该端无会话/空转帧时内部直接返回）
+    attach.send_frame(sid, &frame_out, sink);
+    Ok(false)
 }
 
 /// daemon 唯一的 shutdown 例程：unlink IPC socket → 清 attach → 注销注册表。

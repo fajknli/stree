@@ -1,11 +1,12 @@
 // src/attach.rs
 //
-// 投影管线 v1（单投影）：
-// - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，单客户端槽位。
-//   新客户端 → 调用方置 engine.needs_relayout → 下一次渲染重算布局 + force_full（【S5】原"清 prev_rects"）；
-//   每个 tick 把渲染字节装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
+// 投影管线 v2（P1 多投影，会话模型 = screen -x 共享会话：视口独立、逻辑态共享）：
+// - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，多客户端槽位（MAX_SINKS）。
+//   每端一个 ClientSession（独立 epoch/seq/read_acc/pending_full/上报尺寸）+ 一个 BasicSink；
+//   新端 → 调用方建 sink 并置 engine.needs_relayout → 渲染重算布局 + force_full（【S5】原"清 prev_rects"）；
+//   每个 tick 逐端渲染装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
 // - 客户端 run_attach_client：自己的 TTY 进 raw mode + alternate screen，
-//   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。
+//   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。协议零改动，v1 客户端兼容 v2 daemon。
 //
 // 下行帧（对齐计划拍板的帧头）：[ver u8][type u8][epoch u32 BE][seq u32 BE][len u32 BE] + payload
 //   type: 1=Full 2=Diff。payload = 本 tick 渲染出的 ANSI 字节（render_all 的输出原样）。
@@ -138,16 +139,37 @@ fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
 // daemon 侧
 // ============================================================
 
+/// 【P1】单会话状态：流 + 帧序 + 该端上报尺寸（v1 的 AttachServer 单例字段逐会话下沉）。
+pub struct ClientSession {
+    pub sink_id: u64,
+    stream: UnixStream,
+    read_acc: Vec<u8>,   // 上行字节累积器（非阻塞读 → 按消息切）
+    epoch: u32,          // 沿用 v1：每次新投影接入 +1（首个接入 = 1）
+    seq: u32,            // 本 epoch 内帧序号
+    pending_full: bool,  // 新投影 / @sync → 下一帧标 Full
+    pub cols: u16,       // 该端上报尺寸（首帧 Resize 上报前默认 80x24）
+    pub rows: u16,
+}
+
+/// 上行消息（P1：带来源 sink_id 归集，调用方按端分发）
+pub enum UpMsg {
+    Key(KeyEvent),
+    Resize(u16, u16),
+    Sync,
+}
+
+/// 上行事件：消息或断开（调用方据 Disconnected 删除对应 sink）
+pub enum UpEvent {
+    Upstream(u64, UpMsg),
+    Disconnected(u64),
+}
+
 pub struct AttachServer {
     pub socket_path: String,
     listener: UnixListener,
-    client: Option<UnixStream>,
-    read_acc: Vec<u8>,   // 上行字节累积器（非阻塞读 → 按消息切）
-    epoch: u32,          // 每次新投影接入 +1
-    seq: u32,            // 本 epoch 内帧序号
-    pending_full: bool,  // 新客户端 → 下一帧标 Full
-    // 【2a 步骤 4b】last_sent_show 迁入 RenderSink（随投影各持一份；
-    // attach 只在 send_frame 里探查 payload 并读写它，不再自己驻留该状态）
+    clients: std::collections::BTreeMap<u64, ClientSession>, // 按 sink_id 稳定序
+    next_sink_id: u64, // 单调递增，断开不回收（陈旧 per-sink 演示态不串会话）
+    next_epoch: u32,   // 沿用 v1 计数语义：首个接入 = 1，其后递增
 }
 
 impl AttachServer {
@@ -163,187 +185,217 @@ impl AttachServer {
         Ok(Self {
             socket_path,
             listener,
-            client: None,
-            read_acc: Vec::new(),
-            epoch: 0,
-            seq: 0,
-            pending_full: false,
+            clients: std::collections::BTreeMap::new(),
+            next_sink_id: 0,
+            next_epoch: 1,
         })
     }
 
-    /// 收新连接。v1 单投影：槽位被占时直接拒绝多余连接。
-    /// 返回 true = 有新投影接入（调用方须置 engine.needs_relayout 强制全量帧）。
-    pub fn accept_pending(&mut self, sink: &mut dyn RenderSink) -> bool {
-        let mut new_client = false;
+    /// 收新连接。P1 多投影：MAX_SINKS 内全部接受（每端一个独立会话），超限走 REJECT 帧
+    /// （客户端显示原因后干净退出，协议不变）。返回新接入的 sink_id 列表
+    /// （调用方为每端建 BasicSink 并置 engine.needs_relayout 强制全量帧）。
+    pub const MAX_SINKS: usize = 8;
+
+    pub fn accept_pending(&mut self) -> Vec<u64> {
+        let mut new_ids = Vec::new();
         loop {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    if self.client.is_some() {
-                        // v1 单投影：拒绝。走正式帧（type=3），客户端能显示原因而不是莫名的"连接被关"
-                        let payload = b"another projection is already attached (v1 = single); Ctrl-Q it first";
+                    if self.clients.len() >= Self::MAX_SINKS {
+                        let payload = format!("too many attached projections (max {}); detach one first", Self::MAX_SINKS);
                         let mut frame = Vec::with_capacity(14 + payload.len());
                         frame.push(FRAME_VERSION);
                         frame.push(FRAME_TYPE_REJECT);
                         frame.extend_from_slice(&0u32.to_be_bytes()); // epoch 0
                         frame.extend_from_slice(&0u32.to_be_bytes()); // seq 0
                         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                        frame.extend_from_slice(payload);
+                        frame.extend_from_slice(payload.as_bytes());
                         let _ = stream.write_all(&frame);
                         let _ = stream.flush();
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
                     let _ = stream.set_nonblocking(true);
-                    self.client = Some(stream);
-                    self.read_acc.clear();
-                    self.epoch = self.epoch.wrapping_add(1);
-                    self.seq = 0;
-                    self.pending_full = true;
-                    sink.set_last_sent_show(false); // 【4b】新终端光标状态未知，随 sink 复位
-                    new_client = true;
+                    let id = self.next_sink_id;
+                    self.next_sink_id += 1;
+                    let epoch = self.next_epoch;
+                    self.next_epoch = self.next_epoch.wrapping_add(1);
+                    self.clients.insert(id, ClientSession {
+                        sink_id: id,
+                        stream,
+                        read_acc: Vec::new(),
+                        epoch,
+                        seq: 0,
+                        pending_full: true, // 新投影首帧必 Full（v1 语义）
+                        cols: 80,
+                        rows: 24,
+                    });
+                    // 【4b】新终端光标状态未知，随 sink 复位 —— BasicSink::default() 的
+                    // last_sent_show 本就是 false（调用方建 sink 时天然满足）
+                    new_ids.push(id);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
         }
-        new_client
+        new_ids
     }
 
-    /// 上行：键盘 + resize。客户端断开（EOF/错误）就地丢弃。
-    pub fn drain_upstream(&mut self) -> (Vec<KeyEvent>, Option<(u16, u16)>) {
-        let mut keys = Vec::new();
-        let mut resize = None;
-        let Some(stream) = self.client.as_mut() else { return (keys, resize) };
-
-        let mut tmp = [0u8; 4096];
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) => {
-                    self.drop_client();
-                    return (keys, resize);
-                }
-                Ok(n) => self.read_acc.extend_from_slice(&tmp[..n]),
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    self.drop_client();
-                    return (keys, resize);
+    /// 上行：键盘 + resize + @sync，逐会话读取归集；断开（EOF/错误）就地移除并上报 Disconnected。
+    pub fn drain_upstream(&mut self) -> Vec<UpEvent> {
+        let mut events = Vec::new();
+        let ids: Vec<u64> = self.clients.keys().copied().collect();
+        let mut dead: Vec<u64> = Vec::new();
+        for id in ids {
+            let mut died = false;
+            {
+                let Some(sess) = self.clients.get_mut(&id) else { continue };
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match sess.stream.read(&mut tmp) {
+                        Ok(0) => { died = true; break; }
+                        Ok(n) => sess.read_acc.extend_from_slice(&tmp[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => { died = true; break; }
+                    }
                 }
             }
-        }
-
-        let mut consumed = 0usize;
-        while self.read_acc.len() - consumed >= 1 {
-            let t = self.read_acc[consumed];
-            match t {
-                UP_TYPE_KEY => {
-                    if self.read_acc.len() - consumed < 4 {
-                        break;
+            if died {
+                dead.push(id);
+                continue;
+            }
+            let Some(sess) = self.clients.get_mut(&id) else { continue };
+            let mut consumed = 0usize;
+            while sess.read_acc.len() - consumed >= 1 {
+                let t = sess.read_acc[consumed];
+                match t {
+                    UP_TYPE_KEY => {
+                        if sess.read_acc.len() - consumed < 4 {
+                            break;
+                        }
+                        let tag = sess.read_acc[consumed + 3];
+                        let msg_len = if tag == 0 { 8usize } else { 4usize };
+                        if sess.read_acc.len() - consumed < msg_len {
+                            break;
+                        }
+                        if let Some(k) = decode_key(&sess.read_acc[consumed + 1..consumed + msg_len]) {
+                            events.push(UpEvent::Upstream(id, UpMsg::Key(k)));
+                        }
+                        consumed += msg_len;
                     }
-                    let tag = self.read_acc[consumed + 3];
-                    let msg_len = if tag == 0 { 8usize } else { 4usize };
-                    if self.read_acc.len() - consumed < msg_len {
-                        break;
+                    UP_TYPE_RESIZE => {
+                        if sess.read_acc.len() - consumed < 5 {
+                            break;
+                        }
+                        let cols = u16::from_le_bytes([sess.read_acc[consumed + 1], sess.read_acc[consumed + 2]]);
+                        let rows = u16::from_le_bytes([sess.read_acc[consumed + 3], sess.read_acc[consumed + 4]]);
+                        sess.cols = cols;
+                        sess.rows = rows;
+                        events.push(UpEvent::Upstream(id, UpMsg::Resize(cols, rows)));
+                        consumed += 5;
                     }
-                    if let Some(k) = decode_key(&self.read_acc[consumed + 1..consumed + msg_len]) {
-                        keys.push(k);
+                    UP_TYPE_SYNC => {
+                        // 【@sync 断号自愈】该端发现 epoch/seq 失步 → 请求全量。
+                        // 置 pending_full：该端下一帧走 Full 通道（空转帧也放行，见 send_frame）。
+                        sess.pending_full = true;
+                        events.push(UpEvent::Upstream(id, UpMsg::Sync));
+                        consumed += 1;
                     }
-                    consumed += msg_len;
-                }
-                UP_TYPE_RESIZE => {
-                    if self.read_acc.len() - consumed < 5 {
-                        break;
+                    _ => {
+                        consumed += 1; // 未知类型：丢一个字节自愈
                     }
-                    let cols = u16::from_le_bytes([self.read_acc[consumed + 1], self.read_acc[consumed + 2]]);
-                    let rows = u16::from_le_bytes([self.read_acc[consumed + 3], self.read_acc[consumed + 4]]);
-                    resize = Some((cols, rows));
-                    consumed += 5;
-                }
-                UP_TYPE_SYNC => {
-                    // 【@sync 断号自愈】客户端发现 epoch/seq 失步 → 请求全量。
-                    // 置 pending_full：下一帧走 Full 通道（空转帧也放行，见 send_frame）。
-                    self.pending_full = true;
-                    consumed += 1;
-                }
-                _ => {
-                    consumed += 1; // 未知类型：丢一个字节自愈
                 }
             }
+            sess.read_acc.drain(..consumed);
         }
-        self.read_acc.drain(..consumed);
-        (keys, resize)
+        for id in dead {
+            self.clients.remove(&id);
+            events.push(UpEvent::Disconnected(id));
+        }
+        events
     }
 
-    /// 客户端断开就地丢弃。
-    fn drop_client(&mut self) {
-        if let Some(s) = self.client.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        }
-        self.read_acc.clear();
+
+    /// 【@sync】该端是否有挂起的"需要全量帧"请求（不清标记）。
+    /// 调用方（run_daemon_loop 逐 sink 段）据此在渲染前置 engine.needs_relayout，
+    /// 让 render_all 走 force_full 产出整屏字节；标记本身仍由 send_frame 消费以贴 FULL 标签。
+    pub fn needs_full(&self, sink_id: u64) -> bool {
+        self.clients.get(&sink_id).map(|s| s.pending_full).unwrap_or(false)
     }
 
-    /// 把渲染字节装帧下发。空转帧（只有复位+隐藏光标）不下发，
+    /// 该端当前上报尺寸（首帧 Resize 上报前为默认 80x24）。
+    pub fn session_size(&self, sink_id: u64) -> Option<(u16, u16)> {
+        self.clients.get(&sink_id).map(|s| (s.cols, s.rows))
+    }
+
+    /// 当前存活会话的 sink_id（升序，BTreeMap 序）。
+    pub fn sink_ids(&self) -> Vec<u64> {
+        self.clients.keys().copied().collect()
+    }
+
+    /// 把渲染字节装帧下发（per 会话）。空转帧（只有复位+隐藏光标）不下发，
     /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
     /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
-    pub fn send_frame(&mut self, payload: &[u8], sink: &mut dyn RenderSink) {
-        if self.client.is_none() {
-            return;
-        }
+    pub fn send_frame(&mut self, sink_id: u64, payload: &[u8], sink: &mut dyn RenderSink) {
+        // take/回插模式：写失败就地移除该会话（调用方 sinks 表的孤儿项由 Disconnected 路径兜底，
+        // 上限 MAX_SINKS 不泄漏）
+        let mut sess = match self.clients.remove(&sink_id) {
+            Some(s) => s,
+            None => return,
+        };
         let is_idle = payload == IDLE_PAYLOAD;
-        if is_idle && !sink.last_sent_show() && !self.pending_full {
+        if is_idle && !sink.last_sent_show() && !sess.pending_full {
+            self.clients.insert(sink_id, sess);
             return; // 空转帧过滤
         }
 
         // just for test, don't open it in real tool
         // 【临时验收：@sync 断号】只丢 DIFF 帧，制造 seq 空洞；Full 永远放行，
         // 且不碰 pending_full —— 否则首帧 Full 被丢后客户端永久黑屏。
-        //if !self.pending_full {
+        //if !sess.pending_full {
         //    use std::sync::atomic::{AtomicU32, Ordering};
         //    static DROP_COUNTER: AtomicU32 = AtomicU32::new(0);
         //    let n = DROP_COUNTER.fetch_add(1, Ordering::Relaxed);
         //    if n % 5 == 4 {
-        //        self.seq = self.seq.wrapping_add(1);
+        //        sess.seq = sess.seq.wrapping_add(1);
         //        return;
         //    }
         //}
 
-        let frame_type = if self.pending_full { FRAME_TYPE_FULL } else { FRAME_TYPE_DIFF };
+        let frame_type = if sess.pending_full { FRAME_TYPE_FULL } else { FRAME_TYPE_DIFF };
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(FRAME_VERSION);
         frame.push(frame_type);
-        frame.extend_from_slice(&self.epoch.to_be_bytes());
-        frame.extend_from_slice(&self.seq.to_be_bytes());
+        frame.extend_from_slice(&sess.epoch.to_be_bytes());
+        frame.extend_from_slice(&sess.seq.to_be_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        self.seq = self.seq.wrapping_add(1);
-        self.pending_full = false;
+        sess.seq = sess.seq.wrapping_add(1);
+        sess.pending_full = false;
 
-        if let Some(stream) = self.client.as_mut() {
-            if stream.write_all(&frame).is_err() {
-                self.drop_client();
-                return;
-            }
-            let _ = stream.flush();
+        if sess.stream.write_all(&frame).is_err() {
+            return; // 该端已死：不回插
         }
+        let _ = sess.stream.flush();
+        self.clients.insert(sink_id, sess);
         sink.set_last_sent_show(payload.len() >= CURSOR_SHOW_SEQ.len()
             && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ));
     }
 
-    /// 【@sync 修复】查询是否有挂起的"需要全量帧"请求（不清标记）。
-    /// 调用方（run_daemon_loop）据此在渲染前置 engine.needs_relayout，
-    /// 让 render_all 走 force_full 产出整屏字节；标记本身仍由 send_frame 消费以贴 FULL 标签。
-    pub fn needs_full(&self) -> bool {
-        self.pending_full
-    }
-
-    /// 【语义修正 v2.1】投影请求退出（__EXIT__）：断开当前客户端，保留监听与会话；
-    /// daemon 继续运行，下一个 attach 接入时走 Full 帧重新对齐。
-    pub fn kick_client(&mut self) {
-        self.drop_client();
+    /// 【语义修正 v2.1】指定投影请求退出（__EXIT__）：只断开该端，其余会话与监听不受扰；
+    /// daemon 继续运行，该端重连（新 sink_id）时走 Full 帧重新对齐。
+    pub fn kick(&mut self, sink_id: u64) {
+        if let Some(mut s) = self.clients.remove(&sink_id) {
+            let _ = s.stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     pub fn cleanup(&mut self) {
-        self.drop_client();
+        // BTreeMap 无 stable drain()，用 take 整体接管后逐个关闭
+        for (_, mut s) in std::mem::take(&mut self.clients) {
+            let _ = s.stream.shutdown(std::net::Shutdown::Both);
+        }
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }

@@ -84,6 +84,14 @@ impl RenderSink for BasicSink {
     fn sink_id(&self) -> u64 { self.sink_id }
 }
 
+impl BasicSink {
+    /// 【P1】多投影构造：前台与首投影仍可用 `default()`（id=0，兼容 v1 单投影字节流）；
+    /// 其余 attach 会话用 with_sink_id(id) 起独立 id —— per-sink 演示态/渲染基准互不污染。
+    pub fn with_sink_id(id: u64) -> Self {
+        Self { sink_id: id, ..Default::default() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TermSize {
     pub columns: u16,
