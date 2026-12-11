@@ -325,8 +325,8 @@ fn render_view_comp(
 
             let lines: Vec<&str> = text.lines().collect();
             let max_rows = renderer.content_height() as usize;
-            // 【P2-2】max_offset 单源：信任 update_view_rects 维护的 v.max_offset，渲染器不再重算
-            let actual_offset = scroll_offset.min(v.max_offset);
+            // 【S1】max_offset 不再存储，渲染用本窗口尺寸现算（多投影各算各的，互不污染）
+            let actual_offset = scroll_offset.min(v.max_offset_for(max_rows));
             let color = if is_focused { ui_theme.view_focused } else { ui_theme.view_unfocused };
             let style = TextStyle { fg: color, ..Default::default() };
             for i in 0..max_rows {

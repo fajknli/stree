@@ -84,7 +84,7 @@ impl Engine {
                     };
                     m.insert("buffer_kb".into(), (buffer_len / 1024).to_string());
 
-                    m.insert("view_max_v".into(), v.max_offset.to_string());
+                    m.insert("view_max_v".into(), v.max_offset_for(v.rect_height as usize).to_string());
                     m.insert("view_cmd".into(), v.cmd_template.clone());
                     m.insert("cached_id".into(), v.cached_entity_id.clone().unwrap_or_default());
                 }

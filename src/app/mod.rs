@@ -409,7 +409,6 @@ impl Engine {
                 scroll_offset: 0,
                 content: crate::app::view::ViewContent::Empty,
                 cached_entity_id: None,
-                max_offset: 0,
                 rect_width: 0,
                 rect_height: 0,
                 h_scroll: 0,
@@ -806,15 +805,14 @@ impl Engine {
     pub fn update_view_rects(&mut self, view_rects: HashMap<String, (usize, u16, u16)>) {
         for (name, (max_rows, width, height)) in view_rects {
             if let Some(Component::View(v)) = self.components.get_mut(&name) {
-                // 【终极修复】只有 Text 才计算行数，Graphic 直接跳过！
-                let total_lines = match &v.content {
-                    crate::app::view::ViewContent::Text(text) => text.lines().count(),
-                    _ => 1, // 图片或空内容不需要计算
-                };
-
-                v.max_offset = total_lines.saturating_sub(max_rows);
-                if v.scroll_offset > v.max_offset {
-                    v.scroll_offset = v.max_offset;
+                // 【S1】max_offset 不再存储（派生数据，多投影下全局单值互相污染），
+                // 改为 max_offset_for(max_rows) 现算。这里保留对 scroll_offset 的钳制——
+                // 它是状态归一化（resize/内容变短后当帧收敛），不是派生数据回写；
+                // 单投影下与旧行为逐位一致。多投影下显示钳制在 render_view_comp 用各自
+                // 尺寸现算；存储 scroll_offset 的尺寸污染残留归 S5（每投影视图状态）。
+                let max_off = v.max_offset_for(max_rows);
+                if v.scroll_offset > max_off {
+                    v.scroll_offset = max_off;
                 }
                 v.rect_width = width;
                 v.rect_height = height;

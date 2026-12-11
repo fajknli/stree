@@ -260,7 +260,7 @@ impl Engine {
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
             } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = (v.scroll_offset + 1).min(v.max_offset);
+                v.scroll_offset = (v.scroll_offset + 1).min(v.max_offset_for(v.rect_height as usize));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -288,7 +288,7 @@ impl Engine {
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
             } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = v.max_offset;
+                v.scroll_offset = v.max_offset_for(v.rect_height as usize);
                 self.mark_dirty(&focused_name);
             }
         }
@@ -335,7 +335,7 @@ impl Engine {
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
             } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = (v.scroll_offset + n).min(v.max_offset);
+                v.scroll_offset = (v.scroll_offset + n).min(v.max_offset_for(v.rect_height as usize));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -396,7 +396,7 @@ impl Engine {
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if let Some(Component::View(v)) = self.components.get_mut(name) {
-            v.scroll_offset = (v.scroll_offset + n).min(v.max_offset);
+            v.scroll_offset = (v.scroll_offset + n).min(v.max_offset_for(v.rect_height as usize));
             self.mark_dirty(name);
         }
     }
@@ -451,7 +451,7 @@ impl Engine {
             if up {
                 v.scroll_offset = v.scroll_offset.saturating_sub(half);
             } else {
-                v.scroll_offset = v.scroll_offset.saturating_add(half).min(v.max_offset);
+                v.scroll_offset = v.scroll_offset.saturating_add(half).min(v.max_offset_for(content_h));
             }
         } else {
             return;
