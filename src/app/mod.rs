@@ -171,7 +171,10 @@ pub struct MouseState {
 #[derive(Debug, Default)]
 pub struct SignalState {
     pub last_emit: std::collections::HashMap<&'static str, Instant>,
-    pub last_emitted_select_id: Option<String>,
+    // 【S2】select 事件去重键 = 实际载荷的输入全集（活动树名 + 选中 id + {ids}/{paths} 聚合串）。
+    // 旧键只有 selected_id：同 id 跨树切换（payload 的 {window}/{display} 已变）会被误吞。
+    // None 表示"从未发过"；节流窗口内不发也不记键 → flush 每帧尾沿兜底重试，最终值必达。
+    pub last_emitted_select_key: Option<(String, Option<String>, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -603,8 +606,10 @@ impl Engine {
     pub fn flush_pending_updates(&mut self, term_width: u16, term_height: u16) {
         if let Some(tree_name) = self.pending_selection_changed.take() {
             self.broadcast_selection_changed(&tree_name, term_width, term_height);
-            self.emit_select_if_changed(term_width, term_height);
         }
+        // 【S2】select 事件统一出口（两主循环每帧调用）：当帧变更立即尝试；被 200ms 节流
+        // 吞掉的变更由后续帧在此补发（去重键未记录即重试），最终值必达、不重发。
+        self.emit_select_if_changed(term_width, term_height);
 
         // 【重构】处理失去焦点信号
         if let Some(blur_name) = self.pending_blur.take() {
@@ -1053,12 +1058,31 @@ impl Engine {
         true
     }
 
+    /// 【S2】select 事件：载荷级去重 + 200ms 节流尾沿兜底。
+    /// - 去重键与 emit 载荷同源（活动树名 + 选中 id + {ids}/{paths} 聚合串），键没变就不发；
+    /// - 节流窗口内不发也不记键：flush_pending_updates 每帧调用本方法，窗口过后自动补发，
+    ///   最终选中最迟 200ms 必达上游。旧行为窗口内直接丢弃且键不同步，快速导航的
+    ///   最后一次选中可能永远不上报——本步修复的缺陷。
+    /// emit() 内部的 select 节流保留为第二道防线（last_emit 时间戳仍由它维护）。
     pub fn emit_select_if_changed(&mut self, term_width: u16, term_height: u16) {
+        let tree_name = self.get_active_tree_name().unwrap_or_default();
         let current_id = self.get_selected_entity().map(|e| e.id.clone());
-        if current_id != self.signals.last_emitted_select_id {
-            if self.emit("select", term_width, term_height) {
-                self.signals.last_emitted_select_id = current_id;
-            }
+        let (ids_str, paths_str) = if tree_name.is_empty() {
+            (String::new(), String::new())
+        } else {
+            self.get_target_strings(&tree_name)
+        };
+        let key = (tree_name, current_id, ids_str, paths_str);
+        if Some(&key) == self.signals.last_emitted_select_key.as_ref() { return; }
+
+        let now = Instant::now();
+        let ready = self.signals.last_emit.get("select")
+            .map(|t| now.duration_since(*t).as_millis() >= 200)
+            .unwrap_or(true);
+        if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
+
+        if self.emit("select", term_width, term_height) {
+            self.signals.last_emitted_select_key = Some(key);
         }
     }
 
