@@ -271,6 +271,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
         sink.set_term_size(ui::TermSize { columns, rows });
+        // 【S6】帧起点声明活动投影：事件/布局/渲染全程读同一 per-sink 演示态
+        engine.active_sink = sink.sink_id();
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear(); // 【优先撤退】
@@ -614,6 +616,9 @@ fn run_daemon_loop(
                 engine.mark_all_dirty();
             }
         }
+
+        // 【S6】帧起点声明活动投影（daemon 单投影 sink 复用 id=0；Phase 2 逐客户端起 id）
+        engine.active_sink = sink.sink_id();
 
         // ==========================================
         // 布局系统：与前台逐行对应

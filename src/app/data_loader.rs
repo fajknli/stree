@@ -21,6 +21,10 @@ impl Engine {
         let paths_str = selected_entity.as_ref().map(|e| quote_if_needed(&e.path)).unwrap_or_default();
         let window_name = tree_name.to_string();
         let mut dirty_views = Vec::new();
+        // 【S6】视图 rect 尺寸是 per-sink 演示态：循环前快照当前活动投影的（循环内不再查）
+        let sink_rects = self.sink_view_states.get(&self.active_sink)
+            .map(|p| p.view_rect.clone()).unwrap_or_default();
+        let mut scroll_resets: Vec<String> = Vec::new();
 
         for (view_name, comp) in self.components.iter_mut() {
             if let Component::View(v) = comp {
@@ -31,8 +35,9 @@ impl Engine {
 
                 if v.is_loading { self.pending_view_reload.insert(view_name.clone()); continue; }
 
-                let width_str = v.rect_width.to_string();
-                let height_str = v.rect_height.to_string();
+                let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
+                let width_str = width_v.to_string();
+                let height_str = height_v.to_string();
                 let template_args_vec = crate::config::split_args(&v.cmd_template);
                 let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
                 if !depends_on_selection && !is_empty {
@@ -47,7 +52,7 @@ impl Engine {
                 v.cached_entity_id = new_cached_id.clone();
                 v.is_loading = true;
                 v.h_scroll = 0;
-                v.scroll_offset = 0;
+                scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0，迁 per-sink（循环尾统一执行）
 
                 let ctx = Self::build_exec_context(
                     selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
@@ -57,7 +62,7 @@ impl Engine {
 
                 if is_empty_command(&full_cmd_args) {
                     v.content = crate::app::view::ViewContent::Empty;
-                    v.scroll_offset = 0;
+                    scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0
                     v.is_loading = false;
                     dirty_views.push(view_name.clone()); continue;
                 }
@@ -79,15 +84,22 @@ impl Engine {
                 });
             }
         }
+        // 【S6】内容将变 → 所有投影的这些 View 滚动归零（旧行为：唯一存储清零，多投影下内容共享故全清）
+        for n in scroll_resets { self.reset_view_scroll_all(&n); }
         for name in dirty_views { self.mark_dirty(&name); }
     }
 
     pub fn init_views(&mut self) {
         self.mark_all_dirty();
+        // 【S6】per-sink rect 尺寸快照（循环内不再查）
+        let sink_rects = self.sink_view_states.get(&self.active_sink)
+            .map(|p| p.view_rect.clone()).unwrap_or_default();
+        let mut scroll_resets: Vec<String> = Vec::new();
         for (view_name, comp) in self.components.iter_mut() {
             if let Component::View(v) = comp {
-                let width_str = v.rect_width.to_string();
-                let height_str = v.rect_height.to_string();
+                let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
+                let width_str = width_v.to_string();
+                let height_str = height_v.to_string();
                 let window_name = view_name.clone();
                 let template_args_vec = crate::config::split_args(&v.cmd_template);
                 let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
@@ -110,7 +122,7 @@ impl Engine {
                             let text = String::from_utf8_lossy(&content_bytes).to_string();
                             crate::app::view::ViewContent::Text(text)
                         };
-                        v.scroll_offset = 0;
+                        scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0
                         v.graphic_dirty = true;
                     }
                     Err(e) => {
@@ -120,6 +132,8 @@ impl Engine {
                 }
             }
         }
+        // 【S6】内容已加载 → 滚动归零（原 Ok 分支内 v.scroll_offset = 0）
+        for n in scroll_resets { self.reset_view_scroll_all(&n); }
     }
 
     pub fn handle_ipc_update(&mut self, target: &str, data: &str, term_width: u16, term_height: u16) {
@@ -159,8 +173,9 @@ impl Engine {
                 }
                 Component::View(v) => {
                     v.content = crate::app::view::ViewContent::Text(data.to_string());
-                    v.scroll_offset = 0;
                     v.cached_entity_id = None;
+                    // 【S6】原 v.scroll_offset = 0：内容注入 → 所有投影的滚动归零
+                    self.reset_view_scroll_all(target);
                     self.mark_dirty(target);
                 }
                 Component::StatusBar(s) => {

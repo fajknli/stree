@@ -60,21 +60,28 @@ impl Engine {
             m.insert("tags".into(), sel.map(|e| e.tags.clone()).unwrap_or_default());
             m.insert("trees".into(), self.components.values().filter(|c| matches!(c, Component::Tree(_))).count().to_string());
             m.insert("markable".into(), if t.markable { "Y" } else { "N" }.into());
-            m.insert("scroll_v".into(), t.v_scroll.to_string());
+            // 【S6】scroll_v 随投影（per-sink 演示态）；scroll_h 仍是逻辑态（本步范围外）
+            let tree_key = match &self.focus.current { Focus::Component(n) => n.clone(), _ => String::new() };
+            m.insert("scroll_v".into(), self.sink_view_states.get(&self.active_sink)
+                .and_then(|p| p.tree_v_scroll.get(&tree_key)).copied().unwrap_or(0).to_string());
             m.insert("scroll_h".into(), t.h_scroll.to_string());
         }
 
         // --- 2. 预览窗与 I/O 层 ---
         let focused_name = match &self.focus.current { Focus::Component(n) => Some(n.as_str()), _ => None };
+        // 【S6】view_v / view_w / view_h_px / view_max_v 随投影（per-sink 演示态）
+        let sink_pvs = self.sink_view_states.get(&self.active_sink);
         let mut loading_count = 0u32;
         for (name, comp) in &self.components {
             if let Component::View(v) = comp {
                 if v.is_loading { loading_count += 1; }
                 if focused_name == Some(name.as_str()) {
-                    m.insert("view_v".into(), v.scroll_offset.to_string());
+                    let (rw, rh) = sink_pvs.and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0));
+                    let sv = sink_pvs.and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0);
+                    m.insert("view_v".into(), sv.to_string());
                     m.insert("view_h".into(), v.h_scroll.to_string());
-                    m.insert("view_w".into(), v.rect_width.to_string());
-                    m.insert("view_h_px".into(), v.rect_height.to_string());
+                    m.insert("view_w".into(), rw.to_string());
+                    m.insert("view_h_px".into(), rh.to_string());
 
                     // 【修改】通过 match 获取内容长度
                     let buffer_len = match &v.content {
@@ -84,7 +91,7 @@ impl Engine {
                     };
                     m.insert("buffer_kb".into(), (buffer_len / 1024).to_string());
 
-                    m.insert("view_max_v".into(), v.max_offset_for(v.rect_height as usize).to_string());
+                    m.insert("view_max_v".into(), v.max_offset_for(rh as usize).to_string());
                     m.insert("view_cmd".into(), v.cmd_template.clone());
                     m.insert("cached_id".into(), v.cached_entity_id.clone().unwrap_or_default());
                 }

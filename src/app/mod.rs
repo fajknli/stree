@@ -191,6 +191,17 @@ pub struct EngineConfig {
 }
 
 
+/// 【S6】每投影演示态：滚动位置与最近一次布局矩形随"观看者"（sink）走，不再存进组件。
+/// 数据内容（逻辑态）在 Engine.components 里被所有投影共享；而"滚到哪了 / 上次多大多大"
+/// 是观看者的属性。v1 单投影：key = 0（前台与 daemon 各自进程内唯一 BasicSink::default()）。
+/// Phase 2 多投影：每客户端 sink 一个 key，互不污染 —— S1/S3 的尺寸污染残留在此收口。
+#[derive(Default, Debug)]
+pub struct ProjectionViewState {
+    pub tree_v_scroll: HashMap<String, usize>,          // 原 TreeState.v_scroll
+    pub view_scroll: HashMap<String, usize>,            // 原 ViewState.scroll_offset
+    pub view_rect: HashMap<String, (u16, u16)>,         // 原 ViewState.rect_width / rect_height
+}
+
 #[derive(Debug)]
 pub struct Engine {
     pub components: HashMap<String, Component>,
@@ -212,6 +223,10 @@ pub struct Engine {
     // 本旗标承接前两者（置 true → 渲染前重算布局 + render_all force_full）；
     // "渲染比对"（上次渲染矩形集）迁入 RenderSink（per-sink，见 ui::BasicSink）。
     pub needs_relayout: bool,
+    // 【S6】活动投影声明 + 每投影演示态。active_sink 由两主循环帧起点与 render_all 入口
+    // 用 sink.sink_id() 置位；此后全部滚动读写经 pvs 辅助方法落到对应投影，互不串。
+    pub active_sink: u64,
+    pub sink_view_states: HashMap<u64, ProjectionViewState>,
     pub dirty_components: std::collections::HashSet<String>,
     pub pending_selection_changed: Option<String>,
     pub pending_blur: Option<String>,
@@ -387,7 +402,6 @@ impl Engine {
                 focus_to_fire,
                 search_query: None,
                 h_scroll: 0,
-                v_scroll: 0,
                 title_override: None,
                 no_hover,
                 no_focus,
@@ -409,11 +423,8 @@ impl Engine {
             let cmd = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
             components.insert(name, Component::View(ViewState {
                 cmd_template: cmd,
-                scroll_offset: 0,
                 content: crate::app::view::ViewContent::Empty,
                 cached_entity_id: None,
-                rect_width: 0,
-                rect_height: 0,
                 h_scroll: 0,
                 is_loading: false,
                 no_hover,
@@ -526,6 +537,8 @@ impl Engine {
             is_initialized: false,
             max_lines,
             needs_relayout: true, // 【S5】首帧即"布局真相未渲染"，等价旧 prev_rects 为空
+            active_sink: 0,
+            sink_view_states: HashMap::new(),
             dirty_components: std::collections::HashSet::new(),
             pending_selection_changed: None,
             pending_blur: None,
@@ -767,8 +780,52 @@ impl Engine {
         ctx
     }
 
+    // ================= 【S6】per-sink 演示态存取 =================
+    // 纪律：凡滚动 / 视图矩形读写都走下面几个入口，按 active_sink 落到对应投影。
+    // 混合借用时先短借用 components 读逻辑态（total_lines 等），再用 &mut self 辅助方法写 context。
+
+    fn pvs_mut(&mut self) -> &mut ProjectionViewState {
+        self.sink_view_states.entry(self.active_sink).or_default()
+    }
+
+    /// 指定 Tree 在当前活动投影下的 v_scroll（无记录 = 0，等价旧字段初值）
+    pub fn tree_v_scroll_of(&self, name: &str) -> usize {
+        self.sink_view_states.get(&self.active_sink)
+            .and_then(|p| p.tree_v_scroll.get(name)).copied().unwrap_or(0)
+    }
+
+    /// 指定 View 在当前活动投影下的滚动位置（无记录 = 0，等价旧字段初值）
+    pub fn view_scroll_of(&self, name: &str) -> usize {
+        self.sink_view_states.get(&self.active_sink)
+            .and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0)
+    }
+
+    /// 指定 View 在当前活动投影下的最近布局矩形 (width, height)（无记录 = (0,0)）
+    pub fn view_rect_of(&self, name: &str) -> (u16, u16) {
+        self.sink_view_states.get(&self.active_sink)
+            .and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0))
+    }
+
+    pub fn set_tree_v_scroll(&mut self, name: &str, v: usize) {
+        self.pvs_mut().tree_v_scroll.insert(name.to_string(), v);
+    }
+
+    pub fn set_view_scroll(&mut self, name: &str, v: usize) {
+        self.pvs_mut().view_scroll.insert(name.to_string(), v);
+    }
+
+    /// 【S6】内容变更（reload / IPC 注入 / 异步回填）→ 所有投影的该 View 滚动归零。
+    /// 旧行为即"唯一存储清零"；多投影下内容是共享逻辑态，任何投影看到新内容时
+    /// 旧滚动位置都不再有意义，故全部归零（单投影下与旧行为逐位一致）。
+    pub fn reset_view_scroll_all(&mut self, name: &str) {
+        for p in self.sink_view_states.values_mut() {
+            p.view_scroll.insert(name.to_string(), 0);
+        }
+    }
+
     /// 【S3】按当前布局矩形重算指定 Tree 的 v_scroll（保证选中项可见）。
     /// 渲染只读 v_scroll，回写统一收口到这里；calc_scroll_offset 幂等，重复调无害。
+    /// 【S6】基准与回写都走当前活动投影的 context（原 t.v_scroll 字段）。
     pub fn recalc_tree_scroll(
         &mut self,
         tree_name: &str,
@@ -779,13 +836,18 @@ impl Engine {
         };
         let (_, content_h) = crate::layout::content_size(rect, *border);
         let max_rows = content_h as usize;
+        let old_v = self.tree_v_scroll_of(tree_name);
+        let mut new_v: Option<usize> = None;
         if let Some(Component::Tree(t)) = self.components.get_mut(tree_name) {
-            t.v_scroll = crate::ui::calc_scroll_offset(
+            new_v = Some(crate::ui::calc_scroll_offset(
                 t.selected_idx,
                 t.visible_ids.len(),
                 max_rows,
-                t.v_scroll,
-            );
+                old_v,
+            ));
+        }
+        if let Some(nv) = new_v {
+            self.set_tree_v_scroll(tree_name, nv);
         }
     }
 
@@ -806,19 +868,18 @@ impl Engine {
     }
 
     pub fn update_view_rects(&mut self, view_rects: HashMap<String, (usize, u16, u16)>) {
+        // 【S6】矩形尺寸与滚动钳制都是 per-sink 演示态（原 ViewState.rect_width/rect_height
+        // 与 scroll_offset 持久钳制）。单投影下 context 里的值与旧字段逐位一致；
+        // 多投影下各投影用自己的矩形各自钳制，尺寸污染互不可见（S1/S3 残留在此收口）。
+        let pvs = self.sink_view_states.entry(self.active_sink).or_default();
         for (name, (max_rows, width, height)) in view_rects {
             if let Some(Component::View(v)) = self.components.get_mut(&name) {
-                // 【S1】max_offset 不再存储（派生数据，多投影下全局单值互相污染），
-                // 改为 max_offset_for(max_rows) 现算。这里保留对 scroll_offset 的钳制——
-                // 它是状态归一化（resize/内容变短后当帧收敛），不是派生数据回写；
-                // 单投影下与旧行为逐位一致。多投影下显示钳制在 render_view_comp 用各自
-                // 尺寸现算；存储 scroll_offset 的尺寸污染残留归 S5（每投影视图状态）。
                 let max_off = v.max_offset_for(max_rows);
-                if v.scroll_offset > max_off {
-                    v.scroll_offset = max_off;
+                let cur = pvs.view_scroll.get(&name).copied().unwrap_or(0);
+                if cur > max_off {
+                    pvs.view_scroll.insert(name.clone(), max_off);
                 }
-                v.rect_width = width;
-                v.rect_height = height;
+                pvs.view_rect.insert(name.clone(), (width, height));
             }
         }
     }
@@ -1197,9 +1258,10 @@ impl Engine {
                             let text = String::from_utf8_lossy(&content_bytes).to_string();
                             crate::app::view::ViewContent::Text(text)
                         };
-                        v.scroll_offset = 0;
                         v.graphic_dirty = true; // 只有真正改变时才标记 dirty
                     }
+                    // 【S6】原 v.scroll_offset = 0：内容变更 → 所有投影的滚动归零
+                    self.reset_view_scroll_all(&view_name);
                     self.mark_dirty(&view_name);
                 }
             }

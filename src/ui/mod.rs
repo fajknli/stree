@@ -52,6 +52,9 @@ pub trait RenderSink {
     /// 原 Engine.prev_rects 的"渲染比对"身份迁入（"布局真相/脏标记"归 Engine.needs_relayout）。
     fn prev_rects_is_empty(&self) -> bool;
     fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>);
+    /// 【S6】sink 稳定标识：per-sink 演示态（Engine.sink_view_states）的 key。
+    /// v1 两循环都用 BasicSink::default()，id 恒 0；Phase 2 多投影每客户端起独立 id。
+    fn sink_id(&self) -> u64;
 }
 
 #[derive(Default)]
@@ -62,6 +65,7 @@ pub struct BasicSink {
     term_size: TermSize,            // 原 RenderCtx.term_size（4b 迁入；默认 0x0，两循环首帧前必 set）
     last_sent_show: bool,           // 原 AttachServer.last_sent_show（4b 迁入）
     prev_rects: std::collections::HashMap<String, WindowRect>, // 【S5】上次渲染矩形集（原 Engine.prev_rects 渲染比对身份迁入）
+    sink_id: u64,                  // 【S6】per-sink 演示态 key（Default = 0）
 }
 
 impl RenderSink for BasicSink {
@@ -77,6 +81,7 @@ impl RenderSink for BasicSink {
     fn set_last_sent_show(&mut self, show: bool) { self.last_sent_show = show; }
     fn prev_rects_is_empty(&self) -> bool { self.prev_rects.is_empty() }
     fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>) { self.prev_rects = rects; }
+    fn sink_id(&self) -> u64 { self.sink_id }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,6 +114,10 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
     let sink_size = sink.term_size();
     let term_width = sink_size.columns as usize;
     let term_height = sink_size.rows as usize;
+
+    // 【S6】声明本帧活动投影：per-sink 演示态（滚动/矩形）随 sink.sink_id 走。
+    // v1 单 sink id=0；Phase 2 多投影逐 sink 调 render_all 时天然 per-projection。
+    ctx.engine.active_sink = sink.sink_id();
 
     // 【S5】force_full 两个来源：Engine.needs_relayout（布局真相/脏标记，原 prev_rects.clear() 语义）
     // 或本 sink 从未渲染过（per-sink prev_rects 为空，原"首帧 prev_rects.is_empty"语义）。
@@ -165,6 +174,10 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
             target_name
         };
 
+        // 【S6】per-sink 演示态在 components 可变借用前取好（滚动随投影，不随组件走）
+        let sink_tree_v = ctx.engine.tree_v_scroll_of(&rendering_name);
+        let sink_view_v = ctx.engine.view_scroll_of(&rendering_name);
+
         let comp_opt = ctx.engine.components.get_mut(&rendering_name);
 
         let title_string = comp_opt.as_ref().map(|c| {
@@ -187,10 +200,10 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         if let Some(comp) = comp_opt {
             match comp {
                 Component::Tree(t) => {
-                    render_tree_comp(&mut renderer, t, ctx.style_engine, is_focused, &ctx.engine.ui_theme)?;
+                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, is_focused, &ctx.engine.ui_theme)?;
                 }
                 Component::View(v) => {
-                    render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
+                    render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
                 }
                 Component::StatusBar(s) => {
                     render_statusbar_comp(&mut renderer, s, &ctx.engine.ui_theme)?;
@@ -284,14 +297,14 @@ fn render_tree_comp(
     renderer: &mut WindowRenderer,
     t: &mut crate::app::TreeState,
     style_engine: &crate::style::StyleEngine,
+    scroll_offset: usize,
     is_focused: bool,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let max_rows = renderer.content_height() as usize;
-    // 【S3】渲染只读 v_scroll：回写收口在导航期（event_handler 四条事件路径 + navigation 的
+    // 【S3】渲染只读滚动：回写收口在导航期（event_handler 四条事件路径 + navigation 的
     // scroll_half_page）与主循环渲染前（Engine::recalc_all_tree_scrolls）。
-    // 多投影时各 sink 各自渲染同一棵树，渲染期回写会让"谁后渲染谁改基准"互相污染。
-    let scroll_offset = t.v_scroll;
+    // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 t.v_scroll 字段）。
     let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, is_focused, ui_theme)?;
     for i in drawn as u16..max_rows as u16 { renderer.clear_row(i)?; }
     Ok(())
@@ -303,6 +316,7 @@ fn render_view_comp(
     safe_rect: WindowRect,
     is_focused: bool,
     rendering_name: &str,
+    scroll_offset: usize,
     pending_graphics: &mut Vec<(u16, u16, u16, u16, String, Vec<u8>)>,
     pending_clears: &mut Vec<(u16, u16, u16, u16)>,
     ui_theme: &crate::style::UiTheme,
@@ -333,7 +347,7 @@ fn render_view_comp(
                 v.needs_graphic_clear = false;
             }
 
-            let scroll_offset = v.scroll_offset;
+            // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 v.scroll_offset 字段）
             let h_scroll = v.h_scroll;
 
             let lines: Vec<&str> = text.lines().collect();

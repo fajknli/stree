@@ -245,8 +245,10 @@ impl Engine {
                 self.mark_dirty(&focused_name);
                 // move 转移所有权，消灭第二次 clone
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = v.scroll_offset.saturating_sub(1);
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】视图滚动随投影（per-sink 演示态，原 ViewState.scroll_offset）
+                let cur = self.view_scroll_of(&focused_name);
+                self.set_view_scroll(&focused_name, cur.saturating_sub(1));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -259,8 +261,14 @@ impl Engine {
                 t.move_down();
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = (v.scroll_offset + 1).min(v.max_offset_for(v.rect_height as usize));
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】钳制 = 内容总行数（组件逻辑态）- per-sink rect_height，与旧 max_offset_for 同值
+                let total = match self.components.get(&focused_name) {
+                    Some(Component::View(v)) => v.total_lines(), _ => 0
+                };
+                let (_, rect_h) = self.view_rect_of(&focused_name);
+                let cur = self.view_scroll_of(&focused_name);
+                self.set_view_scroll(&focused_name, (cur + 1).min(total.saturating_sub(rect_h as usize)));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -273,8 +281,9 @@ impl Engine {
                 t.jump_to_top();
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = 0;
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】per-sink 演示态
+                self.set_view_scroll(&focused_name, 0);
                 self.mark_dirty(&focused_name);
             }
         }
@@ -287,8 +296,13 @@ impl Engine {
                 t.jump_to_bottom();
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = v.max_offset_for(v.rect_height as usize);
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】per-sink rect_height + 内容总行数现算钳制
+                let total = match self.components.get(&focused_name) {
+                    Some(Component::View(v)) => v.total_lines(), _ => 0
+                };
+                let (_, rect_h) = self.view_rect_of(&focused_name);
+                self.set_view_scroll(&focused_name, total.saturating_sub(rect_h as usize));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -315,8 +329,10 @@ impl Engine {
                 }
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = v.scroll_offset.saturating_sub(n);
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】per-sink 演示态
+                let cur = self.view_scroll_of(&focused_name);
+                self.set_view_scroll(&focused_name, cur.saturating_sub(n));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -334,8 +350,14 @@ impl Engine {
                 }
                 self.mark_dirty(&focused_name);
                 self.pending_selection_changed = Some(focused_name);
-            } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-                v.scroll_offset = (v.scroll_offset + n).min(v.max_offset_for(v.rect_height as usize));
+            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+                // 【S6】per-sink rect_height + 内容总行数现算钳制
+                let total = match self.components.get(&focused_name) {
+                    Some(Component::View(v)) => v.total_lines(), _ => 0
+                };
+                let (_, rect_h) = self.view_rect_of(&focused_name);
+                let cur = self.view_scroll_of(&focused_name);
+                self.set_view_scroll(&focused_name, (cur + n).min(total.saturating_sub(rect_h as usize)));
                 self.mark_dirty(&focused_name);
             }
         }
@@ -378,8 +400,10 @@ impl Engine {
             }
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
-        } else if let Some(Component::View(v)) = self.components.get_mut(name) {
-            v.scroll_offset = v.scroll_offset.saturating_sub(n);
+        } else if matches!(self.components.get(name), Some(Component::View(_))) {
+            // 【S6】per-sink 演示态
+            let cur = self.view_scroll_of(name);
+            self.set_view_scroll(name, cur.saturating_sub(n));
             self.mark_dirty(name);
         }
     }
@@ -395,8 +419,14 @@ impl Engine {
             }
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
-        } else if let Some(Component::View(v)) = self.components.get_mut(name) {
-            v.scroll_offset = (v.scroll_offset + n).min(v.max_offset_for(v.rect_height as usize));
+        } else if matches!(self.components.get(name), Some(Component::View(_))) {
+            // 【S6】per-sink rect_height + 内容总行数现算钳制
+            let total = match self.components.get(name) {
+                Some(Component::View(v)) => v.total_lines(), _ => 0
+            };
+            let (_, rect_h) = self.view_rect_of(name);
+            let cur = self.view_scroll_of(name);
+            self.set_view_scroll(name, (cur + n).min(total.saturating_sub(rect_h as usize)));
             self.mark_dirty(name);
         }
     }
@@ -404,6 +434,8 @@ impl Engine {
     /// 半屏滚动：
     /// - Tree：vim 式光标跳 + 视口同步，尽量保持选中项的屏幕行不变
     /// - View：纯视口滚动
+    /// 【S6】v_scroll / scroll_offset 均为 per-sink 演示态（走 active_sink 的 context）；
+    /// content_h 来自本帧 all_rects（非存储），与旧语义同源。
     pub fn scroll_half_page(
         &mut self,
         up: bool,
@@ -426,6 +458,14 @@ impl Engine {
         let half = (content_h / 2).max(1);
         let is_tree = matches!(self.components.get(&focused_name), Some(Component::Tree(_)));
 
+        // 【S6】先取 per-sink 基准与内容总行数（在 components 借用之前，避免借用交叉）
+        let old_tree_v = self.tree_v_scroll_of(&focused_name);
+        let old_view_v = self.view_scroll_of(&focused_name);
+        let view_total = match self.components.get(&focused_name) {
+            Some(Component::View(v)) => v.total_lines(), _ => 0
+        };
+
+        let mut new_tree_v: Option<usize> = None;
         if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
             let len = t.visible_ids.len();
             if len == 0 { return; }
@@ -438,23 +478,29 @@ impl Engine {
                 (base + half).min(len - 1)
             };
             let candidate = if up {
-                t.v_scroll.saturating_sub(half)
+                old_tree_v.saturating_sub(half)
             } else {
-                t.v_scroll.saturating_add(half).min(max_offset)
+                old_tree_v.saturating_add(half).min(max_offset)
             };
 
             t.selected_idx = new_idx;
             t.selected_id = Some(t.visible_ids[new_idx].clone());
             // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
-            t.v_scroll = crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate);
-        } else if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-            if up {
-                v.scroll_offset = v.scroll_offset.saturating_sub(half);
+            new_tree_v = Some(crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate));
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            let new_v = if up {
+                old_view_v.saturating_sub(half)
             } else {
-                v.scroll_offset = v.scroll_offset.saturating_add(half).min(v.max_offset_for(content_h));
-            }
+                // 与旧 v.max_offset_for(content_h) 同值：总行数 - content_h（饱和）
+                old_view_v.saturating_add(half).min(view_total.saturating_sub(content_h))
+            };
+            self.set_view_scroll(&focused_name, new_v);
         } else {
             return;
+        }
+
+        if let Some(nv) = new_tree_v {
+            self.set_tree_v_scroll(&focused_name, nv);
         }
 
         self.mark_dirty(&focused_name);

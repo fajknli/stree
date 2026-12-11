@@ -546,7 +546,9 @@ impl Engine {
                         let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
                         let max_rows = inner_h as usize;
                         let top_offset = match border { BorderStyle::None => 0, _ => 1 };
-                        let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
+                        // 【S6】v_scroll 用 per-sink 演示态（components 为不可变借用，&self 读安全）
+                        let old_v = self.tree_v_scroll_of(name);
+                        let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, old_v);
                         let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row.saturating_add(top_offset)) as usize;
                         let is_valid_click = target_idx < t.visible_ids.len();
                         let clicked_id = if is_valid_click { Some(t.visible_ids[target_idx].clone()) } else { None };

@@ -20,7 +20,8 @@ pub struct TreeState {
     pub focus_to_fire: bool,   // focus: 前缀
     pub search_query: Option<String>, // 搜索状态
     pub h_scroll: usize,
-    pub v_scroll: usize,
+    // 【S6】v_scroll 已迁 Engine.sink_view_states（每投影视图状态）；渲染只读，回写收口
+    // 在 recalc_tree_scroll / scroll_half_page（均走当前活动投影的 context）。
     pub title_override: Option<String>, // 动态边框标题
     pub no_hover: bool, // 免疫鼠标悬停夺焦
     pub no_focus: bool, // 【新增】完全不可聚焦
@@ -181,7 +182,6 @@ mod tests {
             focus_to_fire: false,
             search_query: None,
             h_scroll: 0,
-            v_scroll: 0,
             title_override: None,
             no_hover: false,
             no_focus: false,
