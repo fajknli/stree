@@ -72,7 +72,7 @@ impl Engine {
                         if let Some(_layer) = self.overlay_stack.last().cloned() {
                             if let Some((input_name, result)) = self.handle_input_key(*key) {
                                 // 【重构】调用提取的方法
-                                self.handle_input_key_result(&input_name, result, columns, rows);
+                                self.handle_input_key_result(&input_name, result, all_rects, columns, rows);
                             }
                         } else {
                             self.toggle_expand();
@@ -98,6 +98,16 @@ impl Engine {
                     InternalCommand::CloseTopOverlay => self.close_top_overlay(),
                     InternalCommand::Noop => { /* 什么都不做，成功吞掉按键！ */ }
                 }
+                // 【S3】键盘导航可能改变 selected_idx/visible_ids/v_scroll，统一重算焦点 Tree 的 v_scroll。
+                // 渲染只读 v_scroll（render_tree_comp 已删回写），所以这里必须调。
+                // 只覆盖 internal_cmd 命中的路径；execute_binding/未绑定键由主循环渲染前的
+                // recalc_all_tree_scrolls 兜底（幂等，重复调无害）。
+                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                if let Some(name) = focused {
+                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                        self.recalc_tree_scroll(&name, all_rects);
+                    }
+                }
             } else {
                 crate::runner::execute_binding(self, &full_cmd_args, is_silent, columns, rows);
             }
@@ -106,14 +116,14 @@ impl Engine {
             if let Some(_layer) = self.overlay_stack.last().cloned() {
                 if let Some((input_name, result)) = self.handle_input_key(*key) {
                     // 【重构】调用提取的方法
-                    self.handle_input_key_result(&input_name, result, columns, rows);
+                    self.handle_input_key_result(&input_name, result, all_rects, columns, rows);
                 }
             }
         }
         false
     }
 
-    /// 处理单个鼠标事件
+    /// 处理单个鼠标事件（S3 拆分：原主体挪入 _inner，所有 return 路径统一经过末尾的 v_scroll 重算）
     pub fn handle_mouse_event(
         &mut self,
         mouse_event: &MouseEvent,
@@ -125,6 +135,29 @@ impl Engine {
     ) {
         if !self.mouse.enabled { return; }
 
+        self.handle_mouse_event_inner(mouse_event, all_rects, columns, rows, scroll_step, layout_changed);
+
+        // 【S3】鼠标点击/滚轮可能改变 selected_idx/v_scroll，统一重算焦点 Tree。
+        // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
+        // 幂等，与主循环渲染前的 recalc_all_tree_scrolls 重复调无害。
+        let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+        if let Some(name) = focused {
+            if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                self.recalc_tree_scroll(&name, all_rects);
+            }
+        }
+    }
+
+    /// handle_mouse_event 的原主体（S3 拆分，逻辑未动）
+    fn handle_mouse_event_inner(
+        &mut self,
+        mouse_event: &MouseEvent,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)],
+        columns: u16,
+        rows: u16,
+        scroll_step: u8,
+        layout_changed: bool,
+    ) {
         let mut sorted_rects: Vec<_> = all_rects.iter().collect();
         sorted_rects.sort_by(|a, b| b.3.cmp(&a.3));
 
@@ -254,7 +287,7 @@ impl Engine {
     }
 
     // 【新增】提取输入结果处理逻辑
-    fn handle_input_key_result(&mut self, input_name: &str, result: crate::app::input::InputKeyResult, columns: u16, rows: u16) {
+    fn handle_input_key_result(&mut self, input_name: &str, result: crate::app::input::InputKeyResult, all_rects: &[(WindowRect, String, BorderStyle, usize)], columns: u16, rows: u16) {
         match result {
             crate::app::input::InputKeyResult::Submitted(text) => {
                 // 移除多余的 & 符号
@@ -264,6 +297,13 @@ impl Engine {
                     self.submit_input(input_name, &text, columns, rows);
                 }
                 self.close_overlay(input_name);
+                // 【S3】搜索提交改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
+                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                if let Some(name) = focused {
+                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                        self.recalc_tree_scroll(&name, all_rects);
+                    }
+                }
             }
             crate::app::input::InputKeyResult::Cancelled => {
                 self.close_overlay(input_name);
@@ -282,12 +322,26 @@ impl Engine {
                     }
                     self.mark_all_dirty();
                 }
+                // 【S3】搜索取消（直接改 selected_idx/visible_ids），重算焦点 Tree 的 v_scroll（幂等）
+                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                if let Some(name) = focused {
+                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                        self.recalc_tree_scroll(&name, all_rects);
+                    }
+                }
             }
             crate::app::input::InputKeyResult::Updated => {
                 if self.is_search_input(input_name) {
                     // 移除多余的 & 符号
                     if let Some(buffer) = self.components.get(input_name).map(|c| if let Component::Input(i) = c { i.buffer.clone() } else { String::new() }) {
                         self.apply_search(&buffer, columns, rows);
+                    }
+                }
+                // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
+                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                if let Some(name) = focused {
+                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                        self.recalc_tree_scroll(&name, all_rects);
                     }
                 }
             }
@@ -348,6 +402,14 @@ impl Engine {
                 }
                 if cleared_search {
                     self.mark_all_dirty();
+                    // 【S3】Esc 清搜索改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll；
+                    // 非焦点 Tree 的清搜索由主循环 recalc_all_tree_scrolls 兜底（幂等）
+                    let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                    if let Some(name) = focused {
+                        if matches!(self.components.get(&name), Some(Component::Tree(_))) {
+                            self.recalc_tree_scroll(&name, all_rects);
+                        }
+                    }
                 } else {
                     self.emit("quit_request", columns, rows);
                 }

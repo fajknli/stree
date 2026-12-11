@@ -765,6 +765,44 @@ impl Engine {
         ctx
     }
 
+    /// 【S3】按当前布局矩形重算指定 Tree 的 v_scroll（保证选中项可见）。
+    /// 渲染只读 v_scroll，回写统一收口到这里；calc_scroll_offset 幂等，重复调无害。
+    pub fn recalc_tree_scroll(
+        &mut self,
+        tree_name: &str,
+        all_rects: &[(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)],
+    ) {
+        let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == tree_name) else {
+            return;
+        };
+        let (_, content_h) = crate::layout::content_size(rect, *border);
+        let max_rows = content_h as usize;
+        if let Some(Component::Tree(t)) = self.components.get_mut(tree_name) {
+            t.v_scroll = crate::ui::calc_scroll_offset(
+                t.selected_idx,
+                t.visible_ids.len(),
+                max_rows,
+                t.v_scroll,
+            );
+        }
+    }
+
+    /// 【S3】重算 all_rects 里所有可见 Tree 的 v_scroll（主循环渲染前统一调用）。
+    /// 老行为是渲染期对每个可见 Tree 逐个回写（含非焦点 Tree 的 resize/数据更新自愈）；
+    /// S3 渲染只读后，由这里在渲染前做等价替代。幂等：与事件路径的重算重复调无害。
+    pub fn recalc_all_tree_scrolls(
+        &mut self,
+        all_rects: &[(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)],
+    ) {
+        let tree_names: Vec<String> = all_rects.iter()
+            .map(|(_, n, _, _)| n.clone())
+            .filter(|n| matches!(self.components.get(n), Some(Component::Tree(_))))
+            .collect();
+        for name in tree_names {
+            self.recalc_tree_scroll(&name, all_rects);
+        }
+    }
+
     pub fn update_view_rects(&mut self, view_rects: HashMap<String, (usize, u16, u16)>) {
         for (name, (max_rows, width, height)) in view_rects {
             if let Some(Component::View(v)) = self.components.get_mut(&name) {

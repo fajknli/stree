@@ -275,7 +275,9 @@ fn render_tree_comp(
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let max_rows = renderer.content_height() as usize;
-    t.v_scroll = calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, t.v_scroll);
+    // 【S3】渲染只读 v_scroll：回写收口在导航期（event_handler 四条事件路径 + navigation 的
+    // scroll_half_page）与主循环渲染前（Engine::recalc_all_tree_scrolls）。
+    // 多投影时各 sink 各自渲染同一棵树，渲染期回写会让"谁后渲染谁改基准"互相污染。
     let scroll_offset = t.v_scroll;
     let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, is_focused, ui_theme)?;
     for i in drawn as u16..max_rows as u16 { renderer.clear_row(i)?; }

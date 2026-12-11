@@ -1968,3 +1968,86 @@ d1               29659    Alive  /run/user/1000/stree_29659.sock
 要我把 baseline 脚本改成"能录 attach + j/k + update + 过期"的版本吗？
 
 ---
+
+你怀疑得对。4b 到底做了什么，为什么"看起来一样"——我拆开说。
+
+## 4b 改了什么（不是没用，是"搬家"）
+
+**4a 之前**：`PREV_BUFFER`/`CURR_BUFFER`/`CURSOR_POS` 是 `thread_local!` 单例。
+**4a 之后**：它们是 `RenderSink` 结构体字段，`render_all` 收 `&mut RenderSink`。
+
+**4b 之前**：`RenderSink` 是**具体结构体**，`render_all` 收 `&mut RenderSink`。
+**4b 之后**：
+
+- `RenderSink` 变成 **trait**
+- `BasicSink` 是唯一实现（`#[derive(Default)] struct BasicSink { ... }`）
+- `render_all` 收 `&mut dyn RenderSink`（**不认具体类型，只认 trait**）
+- `prev_buffer` 改名 `last_sent`（语义：上次真正发出去的）
+- `attach.rs` 的 `last_sent_show` 字段**删掉**，迁进 sink
+- `send_frame` / `accept_pending` 加 `sink` 参数
+
+## 为什么"测试结果一样"
+
+**因为 4b 是"行为冻结"的重构，不是"改行为"。** 它把：
+
+- 具体类型 → trait（为多投影、多 sink 实现铺路）
+- `prev_buffer` → `last_sent`（语义更准，但单投影下值一样）
+- `attach` 的 `last_sent_show` → sink（状态归位）
+
+**这些改动的输出一个字节没变**，所以基线 `diff` 为空。**这正是重构该有的样子**——搬结构，不改行为。
+
+## 但 4b 确实做了事，只是你看不见
+
+**看得见的**：`render_all` 签名从 `&mut RenderSink` 变成 `&mut dyn RenderSink`。
+**看不见的**：
+
+- 4b 之后，**可以加第二个 sink 实现**（比如 `FrameSink`、`TtySink` 分开），`render_all` 不用改
+- `last_sent` 语义明确——**下一步 4c/Phase 2 完整版**要把"diff 对 `last_sent` 算"落地，4b 是前置
+- `attach` 不再持有 `last_sent_show`，**状态归位到 sink**，多投影时每个投影有自己的 sink
+
+**4b 是"为下一步铺路"，本身不改行为。** 所以测试结果一样——**这是对的，不是"没做事"。**
+
+## 你怎么确认 4b 真做了事
+
+**看代码 diff**：
+
+```bash
+git diff HEAD~1 --stat
+```
+
+应该显示：
+
+```
+ src/attach.rs    | ...
+ src/main.rs      | ...
+ src/ui/mod.rs    | ...
+ 3 files changed
+```
+
+**看 `ui/mod.rs` 的 `RenderSink`**：
+
+```bash
+grep -n "pub trait RenderSink" src/ui/mod.rs
+grep -n "struct BasicSink" src/ui/mod.rs
+```
+
+4a 时是 `pub struct RenderSink`，4b 后是 `pub trait RenderSink` + `pub struct BasicSink`。**结构变了。**
+
+**看 `render_all` 签名**：
+
+```bash
+grep -n "pub fn render_all" src/ui/mod.rs
+```
+
+4a：`sink: &mut RenderSink`
+4b：`sink: &mut dyn RenderSink`
+
+**签名变了。**
+
+## 一句话
+
+**4b 把 `RenderSink` 从具体结构体变成 trait + `BasicSink`，`render_all` 收 `&mut dyn RenderSink`，`prev_buffer` 改名 `last_sent`，`attach` 的 `last_sent_show` 迁进 sink。这些是"结构搬家"，不改行为，所以基线 `diff` 为空——这是对的，不是"没做事"。4b 的价值在"为多 sink 实现铺路"，不在"改输出"。**
+
+要我把 4a → 4b 的具体代码 diff 列出来（`RenderSink` 从 struct 到 trait 的变化），你对照看吗？
+
+---

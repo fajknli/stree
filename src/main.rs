@@ -445,6 +445,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【重构】初始化引擎状态
         engine.initialize_if_needed(columns, rows);
 
+        // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（渲染只读，回写收口在导航期+此处）。
+        // 覆盖：启动 select_id、IPC @select/@update、异步数据装载，以及事件路径的兜底。
+        // 老行为=渲染期逐 Tree 回写（含非焦点 Tree），此处全体重算是其等价替代；幂等。
+        engine.recalc_all_tree_scrolls(&all_rects);
+
         let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine };
 
         // 【优化2】直接使用外部的 out，不再重复创建
@@ -652,6 +657,9 @@ fn run_daemon_loop(
         engine.update_status_bars(columns, rows, &all_rects);
         engine.process_async_view_updates(columns, rows);
         engine.initialize_if_needed(columns, rows);
+
+        // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（同前台；daemon 覆盖 IPC @select/@update 路径）
+        engine.recalc_all_tree_scrolls(&all_rects);
 
         let mut ctx = ui::RenderCtx {
             engine: &mut engine,
