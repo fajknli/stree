@@ -208,7 +208,10 @@ pub struct Engine {
     pub signals: SignalState,
     pub is_initialized: bool,
     pub max_lines: usize,
-    pub prev_rects: std::collections::HashMap<String, WindowRect>,
+    // 【S5】原 prev_rects: HashMap（三重身份：布局真相/脏标记/渲染比对）拆分：
+    // 本旗标承接前两者（置 true → 渲染前重算布局 + render_all force_full）；
+    // "渲染比对"（上次渲染矩形集）迁入 RenderSink（per-sink，见 ui::BasicSink）。
+    pub needs_relayout: bool,
     pub dirty_components: std::collections::HashSet<String>,
     pub pending_selection_changed: Option<String>,
     pub pending_blur: Option<String>,
@@ -522,7 +525,7 @@ impl Engine {
             signals: SignalState::default(),
             is_initialized: false,
             max_lines,
-            prev_rects: std::collections::HashMap::new(),
+            needs_relayout: true, // 【S5】首帧即"布局真相未渲染"，等价旧 prev_rects 为空
             dirty_components: std::collections::HashSet::new(),
             pending_selection_changed: None,
             pending_blur: None,
@@ -658,7 +661,7 @@ impl Engine {
         }
 
         self.mark_all_dirty();
-        self.prev_rects.clear();
+        self.needs_relayout = true;
     }
 
     pub fn toggle_layout_visible(&mut self, name: &str) {

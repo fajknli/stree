@@ -11,7 +11,7 @@
 //
 // v1 为什么不动渲染结构（对照源码核实，2a 手术推迟到 Phase 3 多投影时再做）：
 // - buffer.rs diff_and_flush 每帧开头强制 SGR 复位 → 帧自带对齐能力；
-// - ui/mod.rs render_all 在 prev_rects 为空时 force_full → 新投影 = 清 prev_rects 即全量帧；
+// - ui/mod.rs render_all 在 needs_relayout 或 sink.prev_rects 为空时 force_full → 新投影 = 置 needs_relayout 即全量帧；
 // - CURR/PREV buffer 尺寸不符自动重建 → 投影 resize 后布局/缓冲自愈。
 
 mod app;
@@ -266,7 +266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if layout_changed {
             engine.window_rect_overrides.clear();
             engine.prev_term_size = (columns, rows);
-            engine.prev_rects.clear();
+            engine.needs_relayout = true;
             engine.mark_all_dirty();
         }
         // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
@@ -424,9 +424,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 3. 渲染 (渲染器只看 all_rects，不知道谁改了它)
         // ==========================================
 
-        // 【关键修复】事件可能改变了图层显隐状态，如果触发了全屏重绘(prev_rects被清空)，
+        // 【关键修复】事件可能改变了图层显隐状态，如果触发了全屏重绘(needs_relayout 置位)，
         // 必须重算 all_rects，确保渲染的是最新的布局真相，不留空白！
-        if engine.prev_rects.is_empty() {
+        if engine.needs_relayout {
             all_rects = engine.calc_all_rects(columns, rows);
         }
 
@@ -591,15 +591,15 @@ fn run_daemon_loop(
 
         // ---- attach：收新投影 + 上行消息 ----
         if attach.accept_pending(&mut sink) {
-            // 新投影终端是空屏：清 prev_rects → 本次渲染强制全量帧（ui/mod.rs force_full 路径）
-            engine.prev_rects.clear();
+            // 新投影终端是空屏：置 needs_relayout → 本次渲染重算布局真相 + force_full（【S5】原"清 prev_rects"）
+            engine.needs_relayout = true;
         }
         let (mut pending_keys, resize) = attach.drain_upstream();
         // 【@sync 修复】@sync / 新投影请求全量时，本帧渲染必须走 force_full：
-        // 清 prev_rects → render_all 输出 SGR Reset + Clear All + 整屏字节，
+        // 置 needs_relayout → render_all 输出 SGR Reset + Clear All + 整屏字节，
         // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
         if attach.needs_full() {
-            engine.prev_rects.clear();
+            engine.needs_relayout = true;
         }
         if let Some((c, r)) = resize {
             if c > 0 && r > 0 && (c, r) != (columns, rows) {
@@ -610,7 +610,7 @@ fn run_daemon_loop(
                 engine.prev_term_size = (columns, rows);
                 // 【2a 步骤 4b】尺寸随 sink 走（与前台 resize 语义对应）
                 sink.set_term_size(ui::TermSize { columns, rows });
-                engine.prev_rects.clear();
+                engine.needs_relayout = true;
                 engine.mark_all_dirty();
             }
         }
@@ -647,8 +647,8 @@ fn run_daemon_loop(
             attach.kick_client();
         }
 
-        // 与前台一致：事件/数据更新可能清过 prev_rects，渲染前重算布局真相
-        if engine.prev_rects.is_empty() {
+        // 与前台一致：事件/数据更新可能置过 needs_relayout，渲染前重算布局真相
+        if engine.needs_relayout {
             all_rects = engine.calc_all_rects(columns, rows);
         }
 

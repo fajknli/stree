@@ -2,7 +2,7 @@
 //
 // 投影管线 v1（单投影）：
 // - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，单客户端槽位。
-//   新客户端 → 引擎 prev_rects 清空 → 下一次渲染强制全量帧（ui/mod.rs 的 force_full 路径）；
+//   新客户端 → 调用方置 engine.needs_relayout → 下一次渲染重算布局 + force_full（【S5】原"清 prev_rects"）；
 //   每个 tick 把渲染字节装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
 // - 客户端 run_attach_client：自己的 TTY 进 raw mode + alternate screen，
 //   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。
@@ -18,7 +18,7 @@
 // 为什么 v1 不需要动 buffer 结构（对照源码核实）：
 // - buffer.rs diff_and_flush 每次调用开头强制 SetAttribute(Reset)：帧自带 SGR 复位，
 //   投影终端状态永远能对齐；
-// - ui/mod.rs render_all 在 prev_rects 为空时走 force_full（SGR 复位 + Clear All + 全量 diff）；
+// - ui/mod.rs render_all 在 needs_relayout 或 sink.prev_rects 为空时走 force_full（SGR 复位 + Clear All + 全量 diff）；
 // - CURR/PREV buffer 尺寸不符时自动重建（ui/mod.rs L81/L168）：投影 resize 后布局/缓冲自愈。
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
@@ -172,7 +172,7 @@ impl AttachServer {
     }
 
     /// 收新连接。v1 单投影：槽位被占时直接拒绝多余连接。
-    /// 返回 true = 有新投影接入（调用方须清 engine.prev_rects 强制全量帧）。
+    /// 返回 true = 有新投影接入（调用方须置 engine.needs_relayout 强制全量帧）。
     pub fn accept_pending(&mut self, sink: &mut dyn RenderSink) -> bool {
         let mut new_client = false;
         loop {
@@ -330,7 +330,7 @@ impl AttachServer {
     }
 
     /// 【@sync 修复】查询是否有挂起的"需要全量帧"请求（不清标记）。
-    /// 调用方（run_daemon_loop）据此在渲染前清 engine.prev_rects，
+    /// 调用方（run_daemon_loop）据此在渲染前置 engine.needs_relayout，
     /// 让 render_all 走 force_full 产出整屏字节；标记本身仍由 send_frame 消费以贴 FULL 标签。
     pub fn needs_full(&self) -> bool {
         self.pending_full

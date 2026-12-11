@@ -28,6 +28,7 @@ thread_local! {
 // 【2a 步骤 4b】渲染 sink 接口（CODE_MAP §3-S0 收口）：render_all 只认 trait 不认具体类型。
 // v1 唯一实现 BasicSink：前台 stdout 与 daemon 单投影共用一份。
 // Phase 2 多投影时由 attach 侧另出实现，diff 基准 / 尺寸 / 发送状态随投影各持一份。
+// 【S5】prev_rects（上次渲染矩形集）随 sink：per-sink 渲染比对真相；Engine 只留 needs_relayout。
 // 终端能力（256color 等）v1 无对应状态，未迁入 —— Phase 2 StyleEngine 参数化时再议。
 pub trait RenderSink {
     /// 本 sink 的输出尺寸（前台 = 终端实时值，每 tick 更新；daemon = 投影上报值）
@@ -47,6 +48,10 @@ pub trait RenderSink {
     /// 上帧 payload 是否带光标 Show（attach 空转帧过滤用；4b 起随 sink，不再驻留 attach）
     fn last_sent_show(&self) -> bool;
     fn set_last_sent_show(&mut self, show: bool);
+    /// 【S5】per-sink 渲染比对：上次渲染用的矩形集。空 = 本 sink 从未渲染过。
+    /// 原 Engine.prev_rects 的"渲染比对"身份迁入（"布局真相/脏标记"归 Engine.needs_relayout）。
+    fn prev_rects_is_empty(&self) -> bool;
+    fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>);
 }
 
 #[derive(Default)]
@@ -56,6 +61,7 @@ pub struct BasicSink {
     cursor_pos: Option<(u16, u16)>, // 原 CURSOR_POS
     term_size: TermSize,            // 原 RenderCtx.term_size（4b 迁入；默认 0x0，两循环首帧前必 set）
     last_sent_show: bool,           // 原 AttachServer.last_sent_show（4b 迁入）
+    prev_rects: std::collections::HashMap<String, WindowRect>, // 【S5】上次渲染矩形集（原 Engine.prev_rects 渲染比对身份迁入）
 }
 
 impl RenderSink for BasicSink {
@@ -69,6 +75,8 @@ impl RenderSink for BasicSink {
     fn cursor_pos(&self) -> Option<(u16, u16)> { self.cursor_pos }
     fn last_sent_show(&self) -> bool { self.last_sent_show }
     fn set_last_sent_show(&mut self, show: bool) { self.last_sent_show = show; }
+    fn prev_rects_is_empty(&self) -> bool { self.prev_rects.is_empty() }
+    fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>) { self.prev_rects = rects; }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -102,7 +110,9 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
     let term_width = sink_size.columns as usize;
     let term_height = sink_size.rows as usize;
 
-    let force_full = ctx.engine.prev_rects.is_empty();
+    // 【S5】force_full 两个来源：Engine.needs_relayout（布局真相/脏标记，原 prev_rects.clear() 语义）
+    // 或本 sink 从未渲染过（per-sink prev_rects 为空，原"首帧 prev_rects.is_empty"语义）。
+    let force_full = ctx.engine.needs_relayout || sink.prev_rects_is_empty();
     if force_full {
         // ED2 按"当前 SGR 背景"填充整屏 (BCE)。上一帧 diff 的最后一格可能停在
         // selected_bg / error_bg 上，直接 Clear 会把整屏染成那个颜色，
@@ -242,11 +252,14 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         out.queue(cursor::Hide)?;
     }
 
-    ctx.engine.prev_rects.clear();
-    ctx.engine.prev_rects.reserve(all_rects.len());
+    // 【S5】渲染成功 → 回填 per-sink prev_rects（原 Engine.prev_rects 回填），并消费 relayout 旗标。
+    // 位置在所有渲染输出之后：中途 Err 早退则旗标保持、sink 基准不更新，下一帧仍 force_full（与旧行为一致）。
+    let mut rendered_rects = std::collections::HashMap::with_capacity(all_rects.len());
     for (r, n, _, _) in all_rects {
-        ctx.engine.prev_rects.insert(n.clone(), *r);
+        rendered_rects.insert(n.clone(), *r);
     }
+    sink.set_prev_rects(rendered_rects);
+    ctx.engine.needs_relayout = false;
     ctx.engine.dirty_components.clear();
 
     out.flush()?;

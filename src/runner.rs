@@ -49,7 +49,7 @@ pub fn execute_binding(
         // 与前台非静默分支一致：命令结束后同步刷新引擎状态（前台版 L78-83）
         refresh_engine_state(engine, _columns, _rows);
         engine.mark_all_dirty();
-        engine.prev_rects.clear();
+        engine.needs_relayout = true;
         // daemon 无 crossterm 事件源，drain_terminal_events 无意义，跳过。
         return;
     }
@@ -113,7 +113,7 @@ pub fn execute_binding(
 
         drain_terminal_events();
         engine.mark_all_dirty();
-        engine.prev_rects.clear();
+        engine.needs_relayout = true;
     }
 }
 
