@@ -205,6 +205,9 @@ impl Engine {
                 let parsed_layout = crate::layout::parse_layouts(&self.layout_blueprint);
                 self.layout_layers = parsed_layout.layers;
                 self.mark_all_dirty();
+                // 【P2 修复】布局真相重建此前漏置旗标 —— v1 靠每 tick 无条件预键重算兜底；
+                // 多投影时代 render_all 的 force_full 同样依赖旗标，必须显式置位。
+                self.needs_relayout = true;
                 true
             }
             _ => {

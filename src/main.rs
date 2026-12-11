@@ -552,6 +552,22 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// 【P2】per-sink 布局缓存：旗标净 + 指纹/尺寸不变时跳过确定性布局管线
+/// （precalculate/calc_all_rects/rebuild_draggable/process_drag_frame 输出恒等，跳过 = 同值）。
+/// 空态 dims=(0,0)：永不相等 → 首跑必 miss。
+struct SinkLayoutCache {
+    dims: (u16, u16),
+    fingerprint: u64,
+    rects: Vec<(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)>,
+    view_info: std::collections::HashMap<String, (usize, u16, u16)>,
+}
+
+impl SinkLayoutCache {
+    fn empty() -> Self {
+        Self { dims: (0, 0), fingerprint: 0, rects: Vec::new(), view_info: std::collections::HashMap::new() }
+    }
+}
+
 /// daemon 主循环：前台循环的变体。
 /// 与前台的差异只有三处：
 /// 1. 无 crossterm::terminal::size() —— 尺寸来自投影上报（v1 默认 80x24）；
@@ -581,6 +597,10 @@ fn run_daemon_loop(
     // 首端接入后其新 sink 恰好同键 id=0，per-sink 演示态无缝续用）
     let mut void_sink = ui::BasicSink::default();
 
+    // 【P2】per-sink 布局缓存（键随 sink 生灭；void 管线独立一份，不与会话串态）
+    let mut sink_layouts: std::collections::BTreeMap<u64, SinkLayoutCache> = std::collections::BTreeMap::new();
+    let mut void_layout = SinkLayoutCache::empty();
+
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
 
@@ -609,6 +629,7 @@ fn run_daemon_loop(
         for ev in &up_events {
             if let attach::UpEvent::Disconnected(id) = ev {
                 sinks.remove(id);
+                sink_layouts.remove(id);
             }
         }
         // 共享维度同步（v1 = 唯一客户端上报值；无会话时维持上次值，与 v1 断开后尺寸保留一致）
@@ -632,22 +653,24 @@ fn run_daemon_loop(
             void_sink.set_term_size(ui::TermSize { columns, rows });
             if daemon_sink_pass(&mut engine, &style_engine, &mut attach, &mut void_sink, 0,
                                 columns, rows, &mut relayout_tick, &mut up_events,
-                                &mut frame_out, &mut detached)? {
+                                &mut frame_out, &mut void_layout, &mut detached)? {
                 break 'main_loop;
             }
         } else {
             for sid in ids {
                 let Some(sink) = sinks.get_mut(&sid) else { continue };
                 let (cols_x, rows_x) = attach.session_size(sid).unwrap_or((80, 24));
+                let lc = sink_layouts.entry(sid).or_insert_with(SinkLayoutCache::empty);
                 if daemon_sink_pass(&mut engine, &style_engine, &mut attach, sink, sid,
                                     cols_x, rows_x, &mut relayout_tick, &mut up_events,
-                                    &mut frame_out, &mut detached)? {
+                                    &mut frame_out, lc, &mut detached)? {
                     break 'main_loop;
                 }
             }
         }
         if let Some(id) = detached {
             sinks.remove(&id);
+            sink_layouts.remove(&id);
         }
 
         std::thread::sleep(Duration::from_millis(16));
@@ -675,6 +698,7 @@ fn daemon_sink_pass(
     relayout_tick: &mut bool,
     up_events: &mut Vec<attach::UpEvent>,
     frame_out: &mut Vec<u8>,
+    layout_cache: &mut SinkLayoutCache,
     detached: &mut Option<u64>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     // 该端上行：键盘 + resize + @sync（从本轮归集事件里取走属于自己的）
@@ -713,21 +737,40 @@ fn daemon_sink_pass(
     engine.active_sink = sid;
 
     // ==========================================
-    // 布局系统：与本端尺寸逐行对应（原"与前台逐行对应"）
+    // 布局系统（【P2】per-sink 缓存）：旗标净 + 指纹/尺寸不变时复用上次矩形集，
+    // 跳过确定性管线（precalculate/calc/rebuild/drag 输出恒等，跳过 = 同值）；
+    // update_view_rects 仍每 tick 调用（滚动钳制到最新 max_off，v1 语义原样）。
+    // 指纹在管线后取稳态：precalculate 会重写 auto_overrides（冻结魔法），
+    // 命中判定必须以收敛后的值为准，否则缓存永远打不中。
     // ==========================================
-    engine.precalculate_auto_sizes(rows_x);
-    let mut all_rects = engine.calc_all_rects(cols_x, rows_x);
-    engine.rebuild_draggable_edges(cols_x, rows_x);
-    engine.process_drag_frame(&mut all_rects, cols_x, rows_x);
+    let fp = engine.layout_fingerprint();
+    let cache_ok = !*relayout_tick
+        && !engine.needs_relayout
+        && layout_cache.dims == (cols_x, rows_x)
+        && layout_cache.fingerprint == fp;
+    if !cache_ok {
+        engine.precalculate_auto_sizes(rows_x);
+        let mut rects = engine.calc_all_rects(cols_x, rows_x);
+        engine.rebuild_draggable_edges(cols_x, rows_x);
+        engine.process_drag_frame(&mut rects, cols_x, rows_x);
 
-    let mut view_rects_info = std::collections::HashMap::new();
-    for (rect, name, border, _z) in all_rects.iter() {
-        if let Some(app::Component::View(_)) = engine.components.get(name) {
-            let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
-            view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
+        let mut view_rects_info = std::collections::HashMap::new();
+        for (rect, name, border, _z) in rects.iter() {
+            if let Some(app::Component::View(_)) = engine.components.get(name) {
+                let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
+            }
         }
+        *layout_cache = SinkLayoutCache {
+            dims: (cols_x, rows_x),
+            fingerprint: engine.layout_fingerprint(),
+            rects,
+            view_info: view_rects_info,
+        };
     }
-    engine.update_view_rects(view_rects_info);
+    let mut all_rects = layout_cache.rects.clone();
+    let cached_view_info = layout_cache.view_info.clone();
+    engine.update_view_rects(cached_view_info);
 
     // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
     for k in pending_keys.drain(..) {
@@ -751,6 +794,9 @@ fn daemon_sink_pass(
     engine.needs_relayout = false;
     if *relayout_tick {
         all_rects = engine.calc_all_rects(cols_x, rows_x);
+        // v1 post-key 只重算 rects（不重跑 precalculate/drag）；缓存同步矩形与稳态指纹
+        layout_cache.rects = all_rects.clone();
+        layout_cache.fingerprint = engine.layout_fingerprint();
     }
     engine.needs_relayout = *relayout_tick;
 

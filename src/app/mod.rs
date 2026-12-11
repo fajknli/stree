@@ -645,6 +645,50 @@ impl Engine {
         )
     }
 
+    /// 【P2】布局输入指纹（per-sink 布局缓存的命中判定）：O(components+overrides) 廉价内容哈希。
+    /// 覆盖 calc_all_rects 的全部内容型输入（window_rect_overrides / auto_overrides）
+    /// 与 view_rects_info 的成员面（组件键集 / 变体 / is_loading 冻结位）。
+    /// layout_layers 的结构变更不在指纹内 —— 赋值点稀少且一律置 needs_relayout：
+    /// 【P2 修复】@layout-reset 此前漏置旗标（v1 靠每 tick 无条件预键重算兜底；
+    /// 多投影时代 render_all 的 force_full 同样依赖旗标，必须显式置位）。
+    /// 失效方向安全：指纹只用于跳过确定性重算，误差只能是多余重算，不会假命中。
+    pub fn layout_fingerprint(&self) -> u64 {
+        fn fnv1a(s: &str) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in s.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        fn size_tag(v: &layout::WindowSize) -> u64 {
+            match v {
+                layout::WindowSize::Percent(n) => 0x1_0000 + *n as u64,
+                layout::WindowSize::Absolute(n) => 0x2_0000 + *n as u64,
+                layout::WindowSize::Absolute2D(w, h) => 0x3_0000 + *w as u64 * 65536 + *h as u64,
+                layout::WindowSize::Percent2D(w, h) => 0x4_0000 + *w as u64 * 65536 + *h as u64,
+                layout::WindowSize::Auto(n) => 0x5_0000 + *n as u64,
+            }
+        }
+        let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+        for (k, c) in &self.components {
+            h = h.wrapping_mul(31).wrapping_add(fnv1a(k));
+            h = h.wrapping_mul(31).wrapping_add(match c {
+                Component::View(v) => if v.is_loading { 0x11 } else { 0x10 },
+                Component::Tree(_) => 0x20,
+                Component::StatusBar(_) => 0x30,
+                Component::Input(_) => 0x40,
+            });
+        }
+        for (k, v) in &self.window_rect_overrides {
+            h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+        }
+        for (k, v) in &self.auto_overrides {
+            h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+        }
+        h
+    }
+
     // 【新增】提取的统一图层应用逻辑
     fn apply_layer_visibility(&mut self, layer_idx: usize, visible: bool) {
         let layer = &mut self.layout_layers[layer_idx];

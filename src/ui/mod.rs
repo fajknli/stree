@@ -252,7 +252,11 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
 
     // 【2a 步骤 2】帧落盘：last_sent 此刻持有本次渲染的完整文本层（含 force_full 帧）。
     // 回归验收（PLAN Phase 2a）：重构前后各录一份，diff 必须为空。
-    FRAME_DUMP.with(|d| d.borrow_mut().record(sink.last_sent_mut().as_ref().unwrap()));
+    // 【P2 去交织】多投影下 N 端逐帧渲染会交织写入同一文件，回归 diff 无法对齐
+    // → 只记录 sink 0（void 空转 / 首投影）的帧流；其余端渲染照常下发，只是不进落盘。
+    if sink.sink_id() == 0 {
+        FRAME_DUMP.with(|d| d.borrow_mut().record(sink.last_sent_mut().as_ref().unwrap()));
+    }
 
     // 3. 统一绘制新图片（消费 pending_graphics，避免 clone）
     let recovered_content = draw_pending_graphics(out, &mut pending_graphics)?;
