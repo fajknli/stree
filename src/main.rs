@@ -290,7 +290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 1. 布局系统：只计算一次，得到物理真相
         // ==========================================
         // 【新增】在计算布局前，先解析 Auto 高度
-        engine.precalculate_auto_sizes(rows);
+        engine.precalculate_auto_sizes(columns, rows);
 
         let mut all_rects = engine.calc_all_rects(columns, rows);
 
@@ -724,7 +724,9 @@ fn daemon_sink_pass(
     if let Some((c, r)) = my_resize {
         if c > 0 && r > 0 && (sink.term_size().columns, sink.term_size().rows) != (c, r) {
             // 与前台 resize 路径逐行对应（原主循环）；v1 全局清语义保留
-            //（window_rect_overrides 的 per-sink 化 = P3 拍板点）
+            //（【P3 拍板】per-sink 化推迟：daemon 无鼠标上行（UpMsg=Key/Resize/Sync），
+            //  overrides 恒空、此清为空操作；多端鼠标落地时按"写入即盖 dims 戳 +
+            //  calc 按端尺寸门控"方案实施，见 STEP-P3 §3）
             sink.set_term_size(ui::TermSize { columns: c, rows: r });
             engine.window_rect_overrides.clear();
             engine.prev_term_size = (c, r);
@@ -743,13 +745,13 @@ fn daemon_sink_pass(
     // 指纹在管线后取稳态：precalculate 会重写 auto_overrides（冻结魔法），
     // 命中判定必须以收敛后的值为准，否则缓存永远打不中。
     // ==========================================
-    let fp = engine.layout_fingerprint();
+    let fp = engine.layout_fingerprint(cols_x, rows_x);
     let cache_ok = !*relayout_tick
         && !engine.needs_relayout
         && layout_cache.dims == (cols_x, rows_x)
         && layout_cache.fingerprint == fp;
     if !cache_ok {
-        engine.precalculate_auto_sizes(rows_x);
+        engine.precalculate_auto_sizes(cols_x, rows_x);
         let mut rects = engine.calc_all_rects(cols_x, rows_x);
         engine.rebuild_draggable_edges(cols_x, rows_x);
         engine.process_drag_frame(&mut rects, cols_x, rows_x);
@@ -763,7 +765,7 @@ fn daemon_sink_pass(
         }
         *layout_cache = SinkLayoutCache {
             dims: (cols_x, rows_x),
-            fingerprint: engine.layout_fingerprint(),
+            fingerprint: engine.layout_fingerprint(cols_x, rows_x),
             rects,
             view_info: view_rects_info,
         };
@@ -796,7 +798,7 @@ fn daemon_sink_pass(
         all_rects = engine.calc_all_rects(cols_x, rows_x);
         // v1 post-key 只重算 rects（不重跑 precalculate/drag）；缓存同步矩形与稳态指纹
         layout_cache.rects = all_rects.clone();
-        layout_cache.fingerprint = engine.layout_fingerprint();
+        layout_cache.fingerprint = engine.layout_fingerprint(cols_x, rows_x);
     }
     engine.needs_relayout = *relayout_tick;
 

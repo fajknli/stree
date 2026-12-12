@@ -210,7 +210,7 @@ pub struct Engine {
     pub components: HashMap<String, Component>,
     pub layout_layers: Vec<layout::LayoutLayer>,
     pub window_rect_overrides: HashMap<String, layout::WindowSize>,
-    pub auto_overrides: HashMap<String, layout::WindowSize>,
+    pub auto_overrides: HashMap<(u16, u16), HashMap<String, layout::WindowSize>>, // 【P3】按端尺寸分桶：Auto 解析值/冻结高度随端尺寸走，异尺寸多投影不串用
     pub key_bindings: BindConfig,
     pub border_chars: HashMap<String, String>,
     pub global_relations: Vec<crate::protocol::Relation>,
@@ -636,23 +636,27 @@ impl Engine {
     }
 
     pub fn calc_all_rects(&self, term_width: u16, term_height: u16) -> Vec<(WindowRect, String, BorderStyle, usize)> {
+        // 【P3】auto_overrides 按端尺寸分桶：本端只消费本端桶（异尺寸端互不串用）
+        let empty: std::collections::HashMap<String, layout::WindowSize> = std::collections::HashMap::new();
+        let auto = self.auto_overrides.get(&(term_width, term_height)).unwrap_or(&empty);
         layout::calc_window_rects(
             &self.layout_layers,
             term_width,
             term_height,
             &self.window_rect_overrides,
-            &self.auto_overrides // 【新增】
+            auto
         )
     }
 
     /// 【P2】布局输入指纹（per-sink 布局缓存的命中判定）：O(components+overrides) 廉价内容哈希。
     /// 覆盖 calc_all_rects 的全部内容型输入（window_rect_overrides / auto_overrides）
     /// 与 view_rects_info 的成员面（组件键集 / 变体 / is_loading 冻结位）。
+    /// 【P3】auto_overrides 按端尺寸分桶：指纹只看本端桶（他端重算不失效本端缓存）。
     /// layout_layers 的结构变更不在指纹内 —— 赋值点稀少且一律置 needs_relayout：
     /// 【P2 修复】@layout-reset 此前漏置旗标（v1 靠每 tick 无条件预键重算兜底；
     /// 多投影时代 render_all 的 force_full 同样依赖旗标，必须显式置位）。
     /// 失效方向安全：指纹只用于跳过确定性重算，误差只能是多余重算，不会假命中。
-    pub fn layout_fingerprint(&self) -> u64 {
+    pub fn layout_fingerprint(&self, term_width: u16, term_height: u16) -> u64 {
         fn fnv1a(s: &str) -> u64 {
             let mut h: u64 = 0xcbf29ce484222325;
             for b in s.as_bytes() {
@@ -683,8 +687,10 @@ impl Engine {
         for (k, v) in &self.window_rect_overrides {
             h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
         }
-        for (k, v) in &self.auto_overrides {
-            h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+        if let Some(bucket) = self.auto_overrides.get(&(term_width, term_height)) {
+            for (k, v) in bucket {
+                h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+            }
         }
         h
     }
@@ -952,7 +958,9 @@ impl Engine {
     }
 
     // 预计算自适应高度，将 Auto 转化为临时的 Absolute 覆盖
-    pub fn precalculate_auto_sizes(&mut self, term_height: u16) {
+    // 【P3】按端尺寸 (cols, rows) 分桶：冻结继承读"本端上一帧"，异尺寸多投影
+    // 不再串用他端钳制值；单端语义不变（唯一桶 = 原全局桶）。
+    pub fn precalculate_auto_sizes(&mut self, term_width: u16, term_height: u16) {
         let mut next_overrides = std::collections::HashMap::new();
 
         // 1. 扫描布局树，为非加载中的节点计算最新高度
@@ -964,7 +972,8 @@ impl Engine {
         // 这样在异步加载的零点几秒内，窗口尺寸纹丝不动，消灭闪烁。
         // 2. 【冻结魔法】对于正在加载中的视图，如果上一帧有高度，直接继承过来！
         // 这样在异步加载的零点几秒内，窗口尺寸纹丝不动，消灭闪烁。
-        for (name, size) in &self.auto_overrides {
+        let prev = self.auto_overrides.remove(&(term_width, term_height)).unwrap_or_default();
+        for (name, size) in &prev {
             if !next_overrides.contains_key(name) {
                 if let Some(Component::View(v)) = self.components.get(name) {
                     if v.is_loading {
@@ -981,7 +990,7 @@ impl Engine {
             }
         }
 
-        self.auto_overrides = next_overrides;
+        self.auto_overrides.insert((term_width, term_height), next_overrides);
     }
 
     fn scan_auto_nodes(
