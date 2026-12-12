@@ -646,6 +646,9 @@ fn run_daemon_loop(
                 }
                 sinks.remove(id);
                 sink_layouts.remove(id);
+                // 【P7a】断连回收：该投影的演示态（滚动/焦点/h_scroll）一并清除，
+                // 防止长会话多端进出导致 sink_view_states 无界增长（P6a' 审计项）
+                engine.sink_view_states.remove(id);
             }
         }
         // 共享维度同步（v1 = 唯一客户端上报值；无会话时维持上次值，与 v1 断开后尺寸保留一致）
@@ -687,6 +690,7 @@ fn run_daemon_loop(
         if let Some(id) = detached {
             sinks.remove(&id);
             sink_layouts.remove(&id);
+            engine.sink_view_states.remove(&id); // 【P7a】投影主动退出（q）同款回收
         }
 
         std::thread::sleep(Duration::from_millis(16));

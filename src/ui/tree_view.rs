@@ -9,6 +9,7 @@ pub fn draw_tree_window(
     tree: &TreeState,
     style_engine: &StyleEngine,
     scroll_offset: usize,
+    h_scroll: usize,
     is_focused: bool,
     ui_theme: &UiTheme,
 ) -> std::io::Result<usize> {
@@ -79,7 +80,7 @@ pub fn draw_tree_window(
 
         // 【终极修复】画字前先清空该行，彻底消灭旧字符属性（bold/color）残留！
         renderer.clear_row(drawn as u16)?;
-        renderer.print(0, drawn as u16, &display, style, tree.h_scroll)?;
+        renderer.print(0, drawn as u16, &display, style, h_scroll)?; // 【P7】per-sink（原读 tree.h_scroll）
         drawn += 1;
     }
 

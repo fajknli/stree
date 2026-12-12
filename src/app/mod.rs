@@ -204,6 +204,9 @@ pub struct ProjectionViewState {
     pub tree_v_scroll: HashMap<String, usize>,          // 原 TreeState.v_scroll
     pub view_scroll: HashMap<String, usize>,            // 原 ViewState.scroll_offset
     pub view_rect: HashMap<String, (u16, u16)>,         // 原 ViewState.rect_width / rect_height
+    pub tree_h_scroll: HashMap<String, usize>,          // 【P7】原 TreeState.h_scroll：水平滚动随投影
+    pub view_h_scroll: HashMap<String, usize>,          // 【P7】原 ViewState.h_scroll
+    pub focused: Option<String>,                        // 【P7】本端焦点覆盖：Some = 本端自己点/导航的焦点；None = 跟随全局 operator 焦点
 }
 
 #[derive(Debug)]
@@ -621,20 +624,26 @@ impl Engine {
     }
 
     pub fn scroll_left(&mut self) {
-        let focused_name = if let Focus::Component(name) = &self.focus.current { name.clone() } else { return; };
-        if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-            v.h_scroll = v.h_scroll.saturating_sub(5);
-        } else if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-            t.h_scroll = t.h_scroll.saturating_sub(5);
+        // 【P7】焦点读本端生效焦点（本地覆盖 || 全局）；h_scroll 写 per-sink 演示态
+        let Some(focused_name) = self.effective_focused_view() else { return; };
+        if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            let v = self.view_h_scroll_of(&focused_name).saturating_sub(5);
+            self.set_view_h_scroll(&focused_name, v);
+        } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let v = self.tree_h_scroll_of(&focused_name).saturating_sub(5);
+            self.set_tree_h_scroll(&focused_name, v);
         }
     }
 
     pub fn scroll_right(&mut self) {
-        let focused_name = if let Focus::Component(name) = &self.focus.current { name.clone() } else { return; };
-        if let Some(Component::View(v)) = self.components.get_mut(&focused_name) {
-            v.h_scroll = v.h_scroll.saturating_add(5);
-        } else if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-            t.h_scroll = t.h_scroll.saturating_add(5);
+        // 【P7】同 scroll_left：生效焦点 + per-sink 写入
+        let Some(focused_name) = self.effective_focused_view() else { return; };
+        if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            let v = self.view_h_scroll_of(&focused_name).saturating_add(5);
+            self.set_view_h_scroll(&focused_name, v);
+        } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let v = self.tree_h_scroll_of(&focused_name).saturating_add(5);
+            self.set_tree_h_scroll(&focused_name, v);
         }
     }
 
@@ -944,6 +953,34 @@ impl Engine {
 
     pub fn set_view_scroll(&mut self, name: &str, v: usize) {
         self.pvs_mut().view_scroll.insert(name.to_string(), v);
+    }
+
+    /// 【P7】指定 Tree 在当前活动投影下的 h_scroll（无记录 = 0，等价旧字段初值）
+    pub fn tree_h_scroll_of(&self, name: &str) -> usize {
+        self.sink_view_states.get(&self.active_sink)
+            .and_then(|p| p.tree_h_scroll.get(name)).copied().unwrap_or(0)
+    }
+
+    /// 【P7】指定 View 在当前活动投影下的 h_scroll（无记录 = 0，等价旧字段初值）
+    pub fn view_h_scroll_of(&self, name: &str) -> usize {
+        self.sink_view_states.get(&self.active_sink)
+            .and_then(|p| p.view_h_scroll.get(name)).copied().unwrap_or(0)
+    }
+
+    pub fn set_tree_h_scroll(&mut self, name: &str, v: usize) {
+        self.pvs_mut().tree_h_scroll.insert(name.to_string(), v);
+    }
+
+    pub fn set_view_h_scroll(&mut self, name: &str, v: usize) {
+        self.pvs_mut().view_h_scroll.insert(name.to_string(), v);
+    }
+
+    /// 【P7】内容变更 → 所有投影该 View 的 h_scroll 归零（与 reset_view_scroll_all 同语义）。
+    /// 组件字段同步清零保持旧全局层语义（@metrics 兼容），投影态以本函数为准。
+    pub fn reset_view_h_scroll_all(&mut self, name: &str) {
+        for p in self.sink_view_states.values_mut() {
+            p.view_h_scroll.insert(name.to_string(), 0);
+        }
     }
 
     /// 【S6】内容变更（reload / IPC 注入 / 异步回填）→ 所有投影的该 View 滚动归零。

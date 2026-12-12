@@ -60,11 +60,11 @@ impl Engine {
             m.insert("tags".into(), sel.map(|e| e.tags.clone()).unwrap_or_default());
             m.insert("trees".into(), self.components.values().filter(|c| matches!(c, Component::Tree(_))).count().to_string());
             m.insert("markable".into(), if t.markable { "Y" } else { "N" }.into());
-            // 【S6】scroll_v 随投影（per-sink 演示态）；scroll_h 仍是逻辑态（本步范围外）
+            // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影
             let tree_key = match &self.focus.current { Focus::Component(n) => n.clone(), _ => String::new() };
             m.insert("scroll_v".into(), self.sink_view_states.get(&self.active_sink)
                 .and_then(|p| p.tree_v_scroll.get(&tree_key)).copied().unwrap_or(0).to_string());
-            m.insert("scroll_h".into(), t.h_scroll.to_string());
+            m.insert("scroll_h".into(), self.tree_h_scroll_of(&tree_key).to_string());
         }
 
         // --- 2. 预览窗与 I/O 层 ---
@@ -79,7 +79,8 @@ impl Engine {
                     let (rw, rh) = sink_pvs.and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0));
                     let sv = sink_pvs.and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0);
                     m.insert("view_v".into(), sv.to_string());
-                    m.insert("view_h".into(), v.h_scroll.to_string());
+                    // 【P7】view_h 随投影（per-sink 演示态）
+                    m.insert("view_h".into(), self.view_h_scroll_of(name).to_string());
                     m.insert("view_w".into(), rw.to_string());
                     m.insert("view_h_px".into(), rh.to_string());
 

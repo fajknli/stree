@@ -27,6 +27,7 @@ impl Engine {
         let sink_rects = self.sink_view_states.get(&self.active_sink)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
         let mut scroll_resets: Vec<String> = Vec::new();
+        let mut h_scroll_resets: Vec<String> = Vec::new(); // 【P7】h_scroll 同迁 per-sink
 
         for (view_name, comp) in self.components.iter_mut() {
             if let Component::View(v) = comp {
@@ -53,7 +54,7 @@ impl Engine {
 
                 v.cached_entity_id = new_cached_id.clone();
                 v.is_loading = true;
-                v.h_scroll = 0;
+                h_scroll_resets.push(view_name.clone()); // 【P7】原 v.h_scroll = 0，迁 per-sink（循环尾统一执行）
                 scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0，迁 per-sink（循环尾统一执行）
 
                 let ctx = Self::build_exec_context(
@@ -88,6 +89,7 @@ impl Engine {
         }
         // 【S6】内容将变 → 所有投影的这些 View 滚动归零（旧行为：唯一存储清零，多投影下内容共享故全清）
         for n in scroll_resets { self.reset_view_scroll_all(&n); }
+        for n in h_scroll_resets { self.reset_view_h_scroll_all(&n); } // 【P7】h_scroll 全投影归零
         for name in dirty_views { self.mark_dirty(&name); }
     }
 

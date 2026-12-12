@@ -185,6 +185,14 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         // 【S6】per-sink 演示态在 components 可变借用前取好（滚动随投影，不随组件走）
         let sink_tree_v = ctx.engine.tree_v_scroll_of(&rendering_name);
         let sink_view_v = ctx.engine.view_scroll_of(&rendering_name);
+        // 【P7】h_scroll 与焦点同样随投影（本地覆盖 || 全局）
+        let sink_tree_h = ctx.engine.tree_h_scroll_of(&rendering_name);
+        let sink_view_h = ctx.engine.view_h_scroll_of(&rendering_name);
+
+        // 【P7】焦点高亮读本端生效焦点（本地覆盖 || 全局）：双端各自聚焦互不抢框。
+        // 必须在 components 可变借用之前取值 —— effective_focused_view 是 &self 全引擎
+        // 方法，与下方 get_mut 字段借用互斥（旧代码读 focus.current 字段可拆借，方法不行）。
+        let is_focused = ctx.engine.effective_focused_view().as_deref() == Some(name.as_str());
 
         let comp_opt = ctx.engine.components.get_mut(&rendering_name);
 
@@ -197,7 +205,6 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         });
         let title = title_string.as_deref();
 
-        let is_focused = ctx.engine.focus.current == Focus::Component(name.clone());
         let border_chars = ctx.engine.border_chars.get(name).map(|s| s.as_str());
         let border_color = if is_focused { ctx.engine.ui_theme.border_focused } else { ctx.engine.ui_theme.border_unfocused };
 
@@ -208,10 +215,10 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         if let Some(comp) = comp_opt {
             match comp {
                 Component::Tree(t) => {
-                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, is_focused, &ctx.engine.ui_theme)?;
+                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, is_focused, &ctx.engine.ui_theme)?;
                 }
                 Component::View(v) => {
-                    render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
+                    render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
                 }
                 Component::StatusBar(s) => {
                     render_statusbar_comp(&mut renderer, s, &ctx.engine.ui_theme)?;
@@ -310,6 +317,7 @@ fn render_tree_comp(
     t: &mut crate::app::TreeState,
     style_engine: &crate::style::StyleEngine,
     scroll_offset: usize,
+    h_scroll: usize,
     is_focused: bool,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
@@ -317,7 +325,8 @@ fn render_tree_comp(
     // 【S3】渲染只读滚动：回写收口在导航期（event_handler 四条事件路径 + navigation 的
     // scroll_half_page）与主循环渲染前（Engine::recalc_all_tree_scrolls）。
     // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 t.v_scroll 字段）。
-    let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, is_focused, ui_theme)?;
+    // 【P7】h_scroll 同样由 render_all 按 per-sink 演示态传入（原读 t.h_scroll 字段）。
+    let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, h_scroll, is_focused, ui_theme)?;
     for i in drawn as u16..max_rows as u16 { renderer.clear_row(i)?; }
     Ok(())
 }
@@ -329,6 +338,7 @@ fn render_view_comp(
     is_focused: bool,
     rendering_name: &str,
     scroll_offset: usize,
+    h_scroll: usize,
     pending_graphics: &mut Vec<(u16, u16, u16, u16, String, Vec<u8>)>,
     pending_clears: &mut Vec<(u16, u16, u16, u16)>,
     ui_theme: &crate::style::UiTheme,
@@ -359,8 +369,8 @@ fn render_view_comp(
                 v.needs_graphic_clear = false;
             }
 
-            // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 v.scroll_offset 字段）
-            let h_scroll = v.h_scroll;
+            // 【S6】scroll_offset / 【P7】h_scroll 均由 render_all 按 per-sink 演示态传入
+            // （原读 v.scroll_offset / v.h_scroll 字段）
 
             let lines: Vec<&str> = text.lines().collect();
             let max_rows = renderer.content_height() as usize;

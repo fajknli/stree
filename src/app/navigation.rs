@@ -34,9 +34,52 @@ impl Engine {
             }
         }
         self.focus.current = Focus::Component(name.to_string());
+        // 【P7】operator 覆盖生效（@focus / 图层显隐自动聚焦 / 焦点恢复）：清所有投影的
+        // 本地焦点覆盖，全端回到 operator 焦点。本地覆盖只由"本端自己的点击/导航"写入。
+        for p in self.sink_view_states.values_mut() {
+            p.focused = None;
+        }
         self.mark_dirty(name);
 
         // 【防线】如果聚焦的是 Tree，挂起一次选中变化广播，刷新 View
+        if let Some(Component::Tree(_)) = self.components.get(name) {
+            self.pending_selection_changed = Some(name.to_string());
+        }
+
+        for (n, c) in &self.components {
+            if matches!(c, Component::StatusBar(_)) {
+                self.dirty_components.insert(n.clone());
+            }
+        }
+    }
+
+    /// 【P7】本端生效焦点 = 投影本地覆盖 || 全局焦点（operator 层）。
+    /// 渲染高亮（ui::render_all）与键鼠导航（tab/方向/图层循环/水平滚动）读这里；
+    /// operator 命令与数据面（选中→加载、@metrics 树定位）仍读全局 focus.current，
+    /// 两层互不污染。等价旧语义：无本地覆盖时逐位回到全局焦点。
+    pub fn effective_focused_view(&self) -> Option<String> {
+        if let Some(p) = self.sink_view_states.get(&self.active_sink) {
+            if let Some(n) = &p.focused {
+                return Some(n.clone());
+            }
+        }
+        match &self.focus.current {
+            Focus::Component(n) => Some(n.clone()),
+            Focus::None => None,
+        }
+    }
+
+    /// 【P7】本端焦点写入（本端的 Tab/方向键/图层循环）：只动本投影的覆盖层，
+    /// 全局层与其它投影不动 —— 双端各自聚焦各自窗格，互不抢焦点框。
+    /// 保留 set_focus 的可见副作用（脏标记/状态栏/树选广播），跳过全局历史与 blur。
+    pub fn set_focus_for_active_sink(&mut self, name: &str) {
+        // 与 set_focus 同款防线：绝不聚焦 StatusBar / nofocus
+        if self.is_unfocusable(name) { return; }
+
+        self.pvs_mut().focused = Some(name.to_string());
+        self.mark_dirty(name);
+
+        // 与 set_focus 同款：聚焦 Tree 时挂起选中变化广播，刷新关联 View
         if let Some(Component::Tree(_)) = self.components.get(name) {
             self.pending_selection_changed = Some(name.to_string());
         }
@@ -65,14 +108,15 @@ impl Engine {
 
         names.sort();
 
-        if names.is_empty() { self.focus.current = Focus::None; return; }
-        let current_idx = match &self.focus.current {
-            Focus::Component(name) => names.iter().position(|n| n == name).unwrap_or(0),
-            Focus::None => 0,
+        if names.is_empty() { self.pvs_mut().focused = None; return; }
+        // 【P7】Tab 是本端导航：从本端生效焦点起循环，写入本投影覆盖层
+        let current_idx = match self.effective_focused_view() {
+            Some(name) => names.iter().position(|n| n == &name).unwrap_or(0),
+            None => 0,
         };
         let next_idx = (current_idx + 1) % names.len();
         let next_name = names[next_idx].clone();
-        self.set_focus(&next_name);
+        self.set_focus_for_active_sink(&next_name);
 
         let should_emit_focus = if let Some(Component::Tree(t)) = self.components.get(&next_name) {
             t.focus_to_fire
@@ -94,10 +138,8 @@ impl Engine {
 
         if visible_layers.is_empty() { return; }
 
-        let current_name = match &self.focus.current {
-            Focus::Component(n) => n.clone(),
-            _ => String::new(),
-        };
+        // 【P7】图层循环是本端导航：读本端生效焦点，写入本投影覆盖层（历史层仍全局）
+        let current_name = self.effective_focused_view().unwrap_or_default();
 
         let current_z = all_rects.iter().find(|(_, n, _, _)| n == &current_name)
             .map(|(_, _, _, z)| *z)
@@ -123,15 +165,16 @@ impl Engine {
         }
 
         if let Some(name) = next_name {
-            self.set_focus(&name); // set_focus 内部会拦截 StatusBar
+            self.set_focus_for_active_sink(&name); // set_focus_for_active_sink 内部会拦截 StatusBar
         }
     }
 
     // 带空间记忆的方向切换
     pub fn focus_direction(&mut self, dir: &str, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
-        let current_name = match &self.focus.current {
-            Focus::Component(n) => n.clone(),
-            _ => {
+        // 【P7】方向切换是本端导航：读本端生效焦点；无焦点时 recover 走全局历史（operator 层恢复）
+        let current_name = match self.effective_focused_view() {
+            Some(n) => n,
+            None => {
                 self.recover_focus(all_rects);
                 return;
             }
@@ -199,7 +242,7 @@ impl Engine {
         });
 
         let next_name = candidates[0].0.clone();
-        self.set_focus(&next_name);
+        self.set_focus_for_active_sink(&next_name);
     }
 
     fn recover_focus(&mut self, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {

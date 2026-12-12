@@ -102,7 +102,7 @@ impl Engine {
                 // 渲染只读 v_scroll（render_tree_comp 已删回写），所以这里必须调。
                 // 只覆盖 internal_cmd 命中的路径；execute_binding/未绑定键由主循环渲染前的
                 // recalc_all_tree_scrolls 兜底（幂等，重复调无害）。
-                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                let focused = self.effective_focused_view();
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -210,7 +210,8 @@ impl Engine {
             hit_floating_inside = inside;
 
             if let Some((win_name, edge_mask, init_x, init_y, w, h)) = edge_hit {
-                self.focus.current = Focus::Component(win_name.clone());
+                // 【P7】点击归属本端：焦点写入本投影覆盖层（原直写全局 focus.current）
+                self.pvs_mut().focused = Some(win_name.clone());
                 self.mark_dirty(&win_name);
 
                 self.drag.resize_target = Some(crate::app::DragTarget::ResizeFloating(win_name.clone(), edge_mask));
@@ -259,7 +260,8 @@ impl Engine {
                     let neighbor_id = edge.neighbor_id.clone();
                     let dir = edge.direction;
 
-                    self.focus.current = Focus::Component(primary_id.clone());
+                    // 【P7】点击归属本端：焦点写入本投影覆盖层（原直写全局 focus.current）
+                    self.pvs_mut().focused = Some(primary_id.clone());
                     self.mark_dirty(&primary_id);
 
                     let r1 = self.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
@@ -300,7 +302,7 @@ impl Engine {
                 }
                 self.close_overlay(input_name);
                 // 【S3】搜索提交改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                let focused = self.effective_focused_view();
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -325,7 +327,7 @@ impl Engine {
                     self.mark_all_dirty();
                 }
                 // 【S3】搜索取消（直接改 selected_idx/visible_ids），重算焦点 Tree 的 v_scroll（幂等）
-                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                let focused = self.effective_focused_view();
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -340,7 +342,7 @@ impl Engine {
                     }
                 }
                 // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                let focused = self.effective_focused_view();
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -408,7 +410,7 @@ impl Engine {
                     self.mark_all_dirty();
                     // 【S3】Esc 清搜索改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll；
                     // 非焦点 Tree 的清搜索由主循环 recalc_all_tree_scrolls 兜底（幂等）
-                    let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+                    let focused = self.effective_focused_view();
                     if let Some(name) = focused {
                         if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                             self.recalc_tree_scroll(&name, all_rects);
