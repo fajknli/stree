@@ -201,6 +201,7 @@ impl Engine {
             "@ping" => true,
             "@layout-reset" => {
                 self.window_rect_overrides.clear();
+                self.window_rect_overrides_dims = (0, 0); // 【P4】布局真相重建，拖拽几何 dims 戳一并失效
                 self.auto_overrides.clear();
                 let parsed_layout = crate::layout::parse_layouts(&self.layout_blueprint);
                 self.layout_layers = parsed_layout.layers;

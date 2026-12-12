@@ -17,7 +17,6 @@ stree \
 
 --daemon d1 \
 stree \
---daemon d1 \
 --layout "vertical(horizontal(area(50%)[drag]:A,area(50%)[drag]:B),horizontal(area(50%)[drag]:C,area(50%)[drag]:D))" \
 --tree "A:cat $HOME/testarea/min.tsv" \
 --view "B:echo test" \

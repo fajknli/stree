@@ -230,7 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default()
                 .as_secs(),
         })?;
-        return run_daemon_loop(engine, ipc_server, style_engine, attach_server, key);
+        return run_daemon_loop(engine, ipc_server, style_engine, attach_server, key, cli.scroll_step);
     }
 
     stdout().execute(terminal::EnterAlternateScreen)?;
@@ -264,7 +264,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【修改】将尺寸判断结果提取为变量
         let layout_changed = (columns, rows) != engine.prev_term_size;
         if layout_changed {
-            engine.window_rect_overrides.clear();
+            // 【P4 拍板落地】dims 戳：前台唯一端，戳恒等旧尺寸 → 恒清（v1 语义不变）；
+            // 复位使拖拽画布锚点随 resize 失效，新尺寸按已提交百分比重排
+            if engine.window_rect_overrides_dims == engine.prev_term_size {
+                engine.window_rect_overrides.clear();
+                engine.window_rect_overrides_dims = (0, 0);
+            }
             engine.prev_term_size = (columns, rows);
             engine.needs_relayout = true;
             engine.mark_all_dirty();
@@ -553,7 +558,8 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// 【P2】per-sink 布局缓存：旗标净 + 指纹/尺寸不变时跳过确定性布局管线
-/// （precalculate/calc_all_rects/rebuild_draggable/process_drag_frame 输出恒等，跳过 = 同值）。
+/// （precalculate/calc_all_rects/rebuild_draggable 输出恒等，跳过 = 同值；【P4b】drag 推进
+/// 不属此列——tiled 首动只改 drag 坐标不进指纹，已移出缓存门控，见 daemon_sink_pass 内注）。
 /// 空态 dims=(0,0)：永不相等 → 首跑必 miss。
 struct SinkLayoutCache {
     dims: (u16, u16),
@@ -579,6 +585,7 @@ fn run_daemon_loop(
     style_engine: style::StyleEngine,
     mut attach: attach::AttachServer,
     daemon_key: &str,
+    scroll_step: u8, // 【P4】鼠标滚轮步长（与前台共用 cli.scroll_step）
 ) -> Result<(), Box<dyn std::error::Error>> {
     // v1 默认虚拟尺寸；投影 attach 后由其上报的真实尺寸覆盖
     let mut columns: u16 = 80;
@@ -628,6 +635,15 @@ fn run_daemon_loop(
         let mut up_events = attach.drain_upstream();
         for ev in &up_events {
             if let attach::UpEvent::Disconnected(id) = ev {
+                // 【P4】拖拽归属端断开：中止 drag（状态全局唯一，滞留会锁死他端鼠标通道）
+                if engine.drag.resize_target.is_some() && engine.drag.owner_sid == Some(*id) {
+                    engine.drag.resize_target = None;
+                    engine.drag.owner_sid = None;
+                    engine.window_rect_overrides.clear();
+                    engine.window_rect_overrides_dims = (0, 0);
+                    engine.needs_relayout = true;
+                    engine.mark_all_dirty();
+                }
                 sinks.remove(id);
                 sink_layouts.remove(id);
             }
@@ -652,7 +668,7 @@ fn run_daemon_loop(
         if ids.is_empty() {
             void_sink.set_term_size(ui::TermSize { columns, rows });
             if daemon_sink_pass(&mut engine, &style_engine, &mut attach, &mut void_sink, 0,
-                                columns, rows, &mut relayout_tick, &mut up_events,
+                                columns, rows, scroll_step, &mut relayout_tick, &mut up_events,
                                 &mut frame_out, &mut void_layout, &mut detached)? {
                 break 'main_loop;
             }
@@ -662,7 +678,7 @@ fn run_daemon_loop(
                 let (cols_x, rows_x) = attach.session_size(sid).unwrap_or((80, 24));
                 let lc = sink_layouts.entry(sid).or_insert_with(SinkLayoutCache::empty);
                 if daemon_sink_pass(&mut engine, &style_engine, &mut attach, sink, sid,
-                                    cols_x, rows_x, &mut relayout_tick, &mut up_events,
+                                    cols_x, rows_x, scroll_step, &mut relayout_tick, &mut up_events,
                                     &mut frame_out, lc, &mut detached)? {
                     break 'main_loop;
                 }
@@ -695,14 +711,16 @@ fn daemon_sink_pass(
     sid: u64,
     cols_x: u16,
     rows_x: u16,
+    scroll_step: u8, // 【P4】鼠标滚轮步长（与前台共用 cli.scroll_step）
     relayout_tick: &mut bool,
     up_events: &mut Vec<attach::UpEvent>,
     frame_out: &mut Vec<u8>,
     layout_cache: &mut SinkLayoutCache,
     detached: &mut Option<u64>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    // 该端上行：键盘 + resize + @sync（从本轮归集事件里取走属于自己的）
+    // 该端上行：键盘 + resize + @sync + 鼠标（从本轮归集事件里取走属于自己的）
     let mut pending_keys = Vec::new();
+    let mut pending_mice: Vec<crossterm::event::MouseEvent> = Vec::new();
     let mut my_resize: Option<(u16, u16)> = None;
     up_events.retain(|ev| match ev {
         attach::UpEvent::Upstream(eid, msg) if *eid == sid => {
@@ -710,6 +728,7 @@ fn daemon_sink_pass(
                 attach::UpMsg::Key(k) => pending_keys.push(k.clone()),
                 attach::UpMsg::Resize(c, r) => my_resize = Some((*c, *r)),
                 attach::UpMsg::Sync => {}
+                attach::UpMsg::Mouse(m) => pending_mice.push(*m),
             }
             false
         }
@@ -723,12 +742,15 @@ fn daemon_sink_pass(
     }
     if let Some((c, r)) = my_resize {
         if c > 0 && r > 0 && (sink.term_size().columns, sink.term_size().rows) != (c, r) {
-            // 与前台 resize 路径逐行对应（原主循环）；v1 全局清语义保留
-            //（【P3 拍板】per-sink 化推迟：daemon 无鼠标上行（UpMsg=Key/Resize/Sync），
-            //  overrides 恒空、此清为空操作；多端鼠标落地时按"写入即盖 dims 戳 +
-            //  calc 按端尺寸门控"方案实施，见 STEP-P3 §3）
+            // 与前台 resize 路径逐行对应（原主循环）
+            //（【P4 拍板落地】dims 戳：只清以"本端旧尺寸"为戳的拖拽几何（overrides +
+            //  runtime 画布锚点），他端拖拽中的戳不受本端 resize 影响）
+            let old_dims = (sink.term_size().columns, sink.term_size().rows);
+            if engine.window_rect_overrides_dims == old_dims {
+                engine.window_rect_overrides.clear();
+                engine.window_rect_overrides_dims = (0, 0);
+            }
             sink.set_term_size(ui::TermSize { columns: c, rows: r });
-            engine.window_rect_overrides.clear();
             engine.prev_term_size = (c, r);
             engine.needs_relayout = true;
             engine.mark_all_dirty();
@@ -740,8 +762,8 @@ fn daemon_sink_pass(
 
     // ==========================================
     // 布局系统（【P2】per-sink 缓存）：旗标净 + 指纹/尺寸不变时复用上次矩形集，
-    // 跳过确定性管线（precalculate/calc/rebuild/drag 输出恒等，跳过 = 同值）；
-    // update_view_rects 仍每 tick 调用（滚动钳制到最新 max_off，v1 语义原样）。
+    // 跳过确定性管线（precalculate/calc/rebuild 输出恒等，跳过 = 同值；【P4b】drag 推进
+    // 已移出本块，见下方注）；update_view_rects 仍每 tick 调用（滚动钳制到最新 max_off，v1 语义原样）。
     // 指纹在管线后取稳态：precalculate 会重写 auto_overrides（冻结魔法），
     // 命中判定必须以收敛后的值为准，否则缓存永远打不中。
     // ==========================================
@@ -754,7 +776,6 @@ fn daemon_sink_pass(
         engine.precalculate_auto_sizes(cols_x, rows_x);
         let mut rects = engine.calc_all_rects(cols_x, rows_x);
         engine.rebuild_draggable_edges(cols_x, rows_x);
-        engine.process_drag_frame(&mut rects, cols_x, rows_x);
 
         let mut view_rects_info = std::collections::HashMap::new();
         for (rect, name, border, _z) in rects.iter() {
@@ -771,6 +792,12 @@ fn daemon_sink_pass(
         };
     }
     let mut all_rects = layout_cache.rects.clone();
+    // 【P4b】drag 推进移出 P2 缓存门控（与前台主循环每帧无条件调用对齐）：
+    // tiled 拖拽首动只写 drag.last_col/last_row（handle_drag_motion 的 ResizeEdge 分支不写
+    // overrides），坐标不进指纹 → 缓存命中时推进被跳过 → overrides 永不写 → fp 永不变 →
+    // 推进永不跑（互为前提死锁，症状 = 边拖拽纹丝不动；浮窗不受困——其 motion 直写 overrides）。
+    // 无 drag 时空转（process_drag_frame 入口 resize_target 守卫），稳态缓存不受扰。
+    engine.process_drag_frame(&mut all_rects, cols_x, rows_x);
     let cached_view_info = layout_cache.view_info.clone();
     engine.update_view_rects(cached_view_info);
 
@@ -778,6 +805,22 @@ fn daemon_sink_pass(
     for k in pending_keys.drain(..) {
         if engine.handle_key_event(&k, &all_rects, cols_x, rows_x) {
             return Ok(true);
+        }
+    }
+
+    // 【P4】上行鼠标：重建 crossterm 事件，走前台同款分发（Down/Drag/Up/滚轮；Moved 不上行）。
+    // drag 归属：全局唯一 drag 状态，owner = 首个 Down 落地的端；拖拽中他端事件丢弃 ——
+    // 他端 calc 走 dims 戳门控，看到的是上次提交布局（P3 拍板 1 落地）。
+    let drag_busy = engine.drag.resize_target.is_some();
+    let owner_ok = engine.drag.owner_sid.map_or(true, |o| o == sid);
+    if drag_busy && !owner_ok {
+        pending_mice.clear(); // 非归属端：拖拽期间丢弃，防队列积压
+    } else {
+        for m in pending_mice.drain(..) {
+            engine.handle_mouse_event(&m, &all_rects, cols_x, rows_x, scroll_step, false);
+            if engine.drag.resize_target.is_some() && engine.drag.owner_sid.is_none() {
+                engine.drag.owner_sid = Some(sid); // 【P4】首个 Down 落地 = drag 归属端
+            }
         }
     }
 

@@ -187,6 +187,7 @@ impl Engine {
                     self.mark_all_dirty();
                 }
                 self.drag.resize_target = None;
+                self.drag.owner_sid = None; // 【P4】归属随 drag 终结复位（下一次 Down 重新归属）
                 return;
             }
         }
@@ -420,6 +421,8 @@ impl Engine {
     }
     /// 提取拖拽中实时尺寸计算的逻辑，降低 handle_mouse_event 圈复杂度
     fn handle_drag_motion(&mut self, mouse_event: &MouseEvent, columns: u16, rows: u16) {
+        // 【P4】dims 戳先置位：本函数写入的 overrides / runtime 画布锚点按本端尺寸生效
+        self.window_rect_overrides_dims = (columns, rows);
         self.drag.last_col = mouse_event.column;
         self.drag.last_row = mouse_event.row;
 

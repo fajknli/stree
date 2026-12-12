@@ -148,6 +148,7 @@ pub struct DragState {
     pub initial_t1_rect: WindowRect,
     pub initial_t2_rect: WindowRect,
     pub is_restructured: bool,
+    pub owner_sid: Option<u64>, // 【P4】drag 归属端（首个 Down 落地的 sink；前台不设，恒 None）
     pub initial_width: u16,
     pub initial_height: u16,
     pub initial_anchor_x: u16,
@@ -210,6 +211,7 @@ pub struct Engine {
     pub components: HashMap<String, Component>,
     pub layout_layers: Vec<layout::LayoutLayer>,
     pub window_rect_overrides: HashMap<String, layout::WindowSize>,
+    pub window_rect_overrides_dims: (u16, u16), // 【P4】拖拽几何 dims 戳：overrides + runtime 画布锚点的生效端尺寸
     pub auto_overrides: HashMap<(u16, u16), HashMap<String, layout::WindowSize>>, // 【P3】按端尺寸分桶：Auto 解析值/冻结高度随端尺寸走，异尺寸多投影不串用
     pub key_bindings: BindConfig,
     pub border_chars: HashMap<String, String>,
@@ -526,6 +528,7 @@ impl Engine {
             global_relations,
             border_chars: border_chars_map,
             window_rect_overrides: std::collections::HashMap::new(),
+            window_rect_overrides_dims: (0, 0),
             auto_overrides: std::collections::HashMap::new(),
             drag: DragState::default(),
             focus: FocusState {
@@ -637,14 +640,18 @@ impl Engine {
 
     pub fn calc_all_rects(&self, term_width: u16, term_height: u16) -> Vec<(WindowRect, String, BorderStyle, usize)> {
         // 【P3】auto_overrides 按端尺寸分桶：本端只消费本端桶（异尺寸端互不串用）
+        // 【P4】拖拽几何 dims 戳门控：overrides 与 runtime 画布锚点只对"戳过的端尺寸"生效，
+        // 异端走已提交百分比在自身真实画布重排（拖拽中他端 = 上次提交布局）
         let empty: std::collections::HashMap<String, layout::WindowSize> = std::collections::HashMap::new();
         let auto = self.auto_overrides.get(&(term_width, term_height)).unwrap_or(&empty);
+        let drag_geom_live = self.window_rect_overrides_dims == (term_width, term_height);
         layout::calc_window_rects(
             &self.layout_layers,
             term_width,
             term_height,
-            &self.window_rect_overrides,
-            auto
+            if drag_geom_live { &self.window_rect_overrides } else { &empty },
+            auto,
+            drag_geom_live
         )
     }
 
@@ -684,8 +691,12 @@ impl Engine {
                 Component::Input(_) => 0x40,
             });
         }
-        for (k, v) in &self.window_rect_overrides {
-            h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+        // 【P4】overrides 只在 dims 戳匹配时进指纹（与 calc_all_rects 门控一致）：
+        // 他端拖拽中的几何注入不失效本端缓存（本端保持上次提交布局，零重算）
+        if self.window_rect_overrides_dims == (term_width, term_height) {
+            for (k, v) in &self.window_rect_overrides {
+                h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
+            }
         }
         if let Some(bucket) = self.auto_overrides.get(&(term_width, term_height)) {
             for (k, v) in bucket {

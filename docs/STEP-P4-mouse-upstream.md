@@ -40,10 +40,19 @@ bash baseline_2a.sh /tmp/postP4 && diff -r docs/2a-baseline /tmp/postP4 && echo 
 
 注记：attach 客户端启用鼠标捕获（选区让位，tmux 同款）；`--no-mouse` 下 daemon 不处理鼠标（引擎门已有）；客户端 20ms 单事件排水 → 拖拽约 50Hz，够顺滑，批量排水留作可选优化。
 
+## 3b. P4b 热修 — tiled 边拖拽死锁（用户机冒烟发现：点击/树选中/浮窗拖拽通，tile 边拖不动）
+
+**根因 = P2 缓存门控吃掉 drag 推进（main.rs:778 把 `process_drag_frame` 关在 `if !cache_ok` 块内）**。链条：tiled 拖拽首动只写 `drag.last_col/last_row`（`handle_drag_motion` 的 ResizeEdge 分支**不写** overrides——直写 overrides 的只有 ResizeFloating 分支）→ 坐标不进指纹 → 缓存命中 → 推进被跳过 → overrides 永不写 → fp 永不变 → 推进永不跑。**互为前提死锁**。三个用户症状全部对上：点击/树选中通（走 all_rects 直查）、浮窗拖拽通（motion 直写 overrides → fp 变 → 缓存 miss → 推进跑）、tile 边拖死（唯一走推进的路径）。前台无缓存（L305 每帧无条件推进）所以不受困——P2 的"跳过确定性管线（…drag 输出恒等）"注释对稳态为真、对拖拽态为假，P4 之前 daemon 无鼠标拖拽，此雷不可见。
+
+**修法（4 hunks / 44 行，全 main.rs）**：`process_drag_frame` 移出缓存块，在 `all_rects` 取出后每 tick 无条件调用（与前台 L305 对齐）；无 drag 时空转（入口 `resize_target` 守卫），稳态缓存不受扰；两处"输出恒等"注释同步纠正。drag 期间 fp 必变（推进写 overrides）→ 每 tick 重算 = 前台同款节奏；收尾 needs_relayout → 全端收敛。
+
+**闸门**：构建净 + 36/36；基线 7/7 双跑一致且与 P3 参考逐字节不变（稳态空转不扰缓存）；补丁 dry-run + 往返逐字节一致。
+**环境教训在案**：沙箱回收清 `/tmp` → `baseline_2a.sh` 不自建 `$XDG_RUNTIME_DIR` → 全 MISS 假警报（dump 落不了盘，非代码回归）。脚本已依赖外部建目录，跑前 `mkdir -p ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}`。
+
 ## 4. Phase 2 收口
 
 P0 attach 骨架 / P1 多投影 / P2 指纹缓存 / P3 拍板分桶 / P4 鼠标上行——**Phase 2 计划项全部落地**。后续可选清单（不排期）：hover/Moved 上行（需 per-sink hover 态）、客户端事件批量排水、STREE_GRAPHIC 投影端调色按端主题化。
 
 ## 5. 下次
 
-**无需新文件**（前态已存 /tmp/p4pre，全树快照）。下次只贴：P4 三闸门输出 + §3 冒烟结果。
+**无需新文件**。P4b 补丁打在"已应用 P4"的树上（`patch -p1 --dry-run` 应报 1 文件 4 hunks）。贴：P4b 三闸门输出 + §3 冒烟 5 项（重点 2/3：A 拖 tile 边 A 实时变、B 保持提交布局、松手两端收敛；A 拖拽中 Ctrl-Q → B 恢复可拖）。若 tile 边拖拽仍不动，再附：终端类型、单端还是双端、浮窗拖拽是否正常。

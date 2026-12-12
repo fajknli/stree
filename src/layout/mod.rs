@@ -107,6 +107,7 @@ pub fn calc_window_rects(
     term_height: u16,
     overrides: &std::collections::HashMap<String, WindowSize>,
     auto_overrides: &std::collections::HashMap<String, WindowSize>,
+    use_runtime_rect: bool,
 ) -> Vec<(WindowRect, String, BorderStyle, usize)> {
     let mut all_rects = Vec::new();
 
@@ -122,8 +123,9 @@ pub fn calc_window_rects(
         if !layer.visible { continue; }
 
         // 【新增】优先使用运行时拖拽覆盖（浮动窗口专用）
-        let canvas = if let Some(override_rect) = layer.runtime_rect_override {
-            override_rect
+        // 【P4】受 dims 戳门控（use_runtime_rect）：非戳端忽略画布锚点，按已提交百分比重排
+        let canvas = if use_runtime_rect && layer.runtime_rect_override.is_some() {
+            layer.runtime_rect_override.unwrap()
         } else {
             match &layer.anchor {
                 Anchor::FullScreen => WindowRect {

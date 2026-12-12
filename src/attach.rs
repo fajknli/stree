@@ -4,7 +4,7 @@
 // - daemon 侧 AttachServer：bind <runtime>/stree_attach_<pid>.sock，多客户端槽位（MAX_SINKS）。
 //   每端一个 ClientSession（独立 epoch/seq/read_acc/pending_full/上报尺寸）+ 一个 BasicSink；
 //   新端 → 调用方建 sink 并置 engine.needs_relayout → 渲染重算布局 + force_full（【S5】原"清 prev_rects"）；
-//   每个 tick 逐端渲染装帧下发；上行有 键盘 + resize + @sync 重同步请求（鼠标/拖拽 = Phase 3）。
+//   每个 tick 逐端渲染装帧下发；上行有 键盘 + resize + @sync 重同步请求 + 鼠标（【P4】拖拽/滚轮上行落地）。
 // - 客户端 run_attach_client：自己的 TTY 进 raw mode + alternate screen，
 //   帧字节直写 stdout，键盘/resize 编码上行，Ctrl-Q 本地脱离。协议零改动，v1 客户端兼容 v2 daemon。
 //
@@ -15,6 +15,8 @@
 //   type 2 = Resize: [cols u16 LE][rows u16 LE]
 //   type 3 = Sync:   无 payload。客户端检测到 epoch/seq 断号/乱序时发送；
 //            daemon 收到后置 pending_full，下一帧（含空转帧）走 Full 通道对齐状态。
+//   type 4 = Mouse:  [kind u8][btn u8][col u16 LE][row u16 LE]。只上行 Down/Drag/Up/垂直滚轮；
+//            Moved 纯悬停不上行（daemon 无 hover 态，转发只会灌爆 socket）【P4】。
 //
 // 为什么 v1 不需要动 buffer 结构（对照源码核实）：
 // - buffer.rs diff_and_flush 每次调用开头强制 SetAttribute(Reset)：帧自带 SGR 复位，
@@ -22,7 +24,7 @@
 // - ui/mod.rs render_all 在 needs_relayout 或 sink.prev_rects 为空时走 force_full（SGR 复位 + Clear All + 全量 diff）；
 // - CURR/PREV buffer 尺寸不符时自动重建（ui/mod.rs L81/L168）：投影 resize 后布局/缓冲自愈。
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind, MouseButton, EnableMouseCapture, DisableMouseCapture};
 use crossterm::{cursor, terminal, ExecutableCommand};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -38,6 +40,7 @@ pub const FRAME_TYPE_REJECT: u8 = 3; // 拒绝新投影：payload = 原因文本
 const UP_TYPE_KEY: u8 = 1;
 const UP_TYPE_RESIZE: u8 = 2;
 const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
+const UP_TYPE_MOUSE: u8 = 4; // 【P4】鼠标上行：Down/Drag/Up/垂直滚轮（Moved 纯悬停不上行）
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024; // STREE_GRAPHIC 上限 4MB，留余量
 
@@ -135,6 +138,55 @@ fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
     buf
 }
 
+/// 【P4】鼠标上行编码：[UP_TYPE_MOUSE][kind u8][btn u8][col u16 LE][row u16 LE]（7 字节定长）。
+/// 只转发拖拽/滚轮相关事件（Down/Drag/Up/ScrollUp/ScrollDown）；纯悬停 Moved 不上行 ——
+/// daemon 无 hover 态，转发只会灌爆 socket（每像素一条）。ScrollLeft/Right 等其余丢弃。
+fn encode_mouse(m: &MouseEvent) -> Option<Vec<u8>> {
+    let (kind_code, btn) = match m.kind {
+        MouseEventKind::Down(b) => (0u8, b),
+        MouseEventKind::Drag(b) => (1, b),
+        MouseEventKind::Up(b) => (2, b),
+        MouseEventKind::ScrollUp => (3, MouseButton::Left),
+        MouseEventKind::ScrollDown => (4, MouseButton::Left),
+        _ => return None,
+    };
+    let mut buf = Vec::with_capacity(7);
+    buf.push(UP_TYPE_MOUSE);
+    buf.push(kind_code);
+    buf.push(match btn {
+        MouseButton::Left => 0u8,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    });
+    buf.extend_from_slice(&m.column.to_le_bytes());
+    buf.extend_from_slice(&m.row.to_le_bytes());
+    Some(buf)
+}
+
+/// 【P4】鼠标上行解码：6 字节 payload [kind][btn][col LE][row LE]；非法 kind/btn 丢弃（同 decode_key 加固思路）
+fn decode_mouse(payload: &[u8]) -> Option<MouseEvent> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let btn = match payload[1] {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        _ => return None,
+    };
+    let kind = match payload[0] {
+        0 => MouseEventKind::Down(btn),
+        1 => MouseEventKind::Drag(btn),
+        2 => MouseEventKind::Up(btn),
+        3 => MouseEventKind::ScrollUp,
+        4 => MouseEventKind::ScrollDown,
+        _ => return None,
+    };
+    let column = u16::from_le_bytes([payload[2], payload[3]]);
+    let row = u16::from_le_bytes([payload[4], payload[5]]);
+    Some(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+}
+
 // ============================================================
 // daemon 侧
 // ============================================================
@@ -156,6 +208,7 @@ pub enum UpMsg {
     Key(KeyEvent),
     Resize(u16, u16),
     Sync,
+    Mouse(MouseEvent), // 【P4】拖拽/滚轮上行（daemon 侧重建为 crossterm 事件，走前台同款分发）
 }
 
 /// 上行事件：消息或断开（调用方据 Disconnected 删除对应 sink）
@@ -302,6 +355,16 @@ impl AttachServer {
                         events.push(UpEvent::Upstream(id, UpMsg::Sync));
                         consumed += 1;
                     }
+                    UP_TYPE_MOUSE => {
+                        // 【P4】7 字节定长：[type][kind][btn][col LE][row LE]；畸形丢弃整条自愈
+                        if sess.read_acc.len() - consumed < 7 {
+                            break;
+                        }
+                        if let Some(m) = decode_mouse(&sess.read_acc[consumed + 1..consumed + 7]) {
+                            events.push(UpEvent::Upstream(id, UpMsg::Mouse(m)));
+                        }
+                        consumed += 7;
+                    }
                     _ => {
                         consumed += 1; // 未知类型：丢一个字节自愈
                     }
@@ -427,12 +490,14 @@ pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     stdout.execute(terminal::EnterAlternateScreen)?;
     stdout.execute(cursor::Hide)?;
+    stdout.execute(EnableMouseCapture)?; // 【P4】鼠标上行：拖拽/滚轮转发 daemon（选区让位，同 tmux 语义）
     stdout.flush()?;
 
     let result = attach_main_loop(&stream, &mut stdout);
 
     // 无条件恢复终端
     let _ = terminal::disable_raw_mode();
+    let _ = stdout.execute(DisableMouseCapture); // 【P4】无条件恢复（异常退出也走这里）
     let _ = stdout.execute(terminal::LeaveAlternateScreen);
     let _ = stdout.execute(cursor::Show);
     let _ = stdout.flush();
@@ -516,6 +581,14 @@ fn attach_main_loop(
                     let mut s = sock;
                     s.write_all(&encode_resize(c, r))?;
                     s.flush()?;
+                }
+                Event::Mouse(m) => {
+                    // 【P4】拖拽/滚轮相关事件编码转发；Moved 纯悬停不上行（encode_mouse 内过滤）
+                    if let Some(msg) = encode_mouse(&m) {
+                        let mut s = sock;
+                        s.write_all(&msg)?;
+                        s.flush()?;
+                    }
                 }
                 _ => {}
             }

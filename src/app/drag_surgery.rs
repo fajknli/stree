@@ -340,6 +340,8 @@ impl Engine {
         for layer in &mut self.layout_layers {
             Self::recalc_node_percentages_recursive(&mut layer.root, &rect_map);
         }
+        // 【P4】层百分比已变 —— P2 不变量"层变更必置旗标"：否则他端 P2 缓存吃到陈旧布局
+        self.needs_relayout = true;
     }
 
     fn recalc_node_percentages_recursive(
@@ -816,6 +818,9 @@ impl Engine {
         rows: u16,
     ) {
         if self.drag.resize_target.is_some() {
+            // 【P4】dims 戳先置位：拖拽几何（overrides + runtime 画布锚点）按写入端尺寸生效，
+            // 异端 calc 忽略；戳必须先于本帧内部 calc_all_rects 调用（L914/929/976）
+            self.window_rect_overrides_dims = (columns, rows);
             // 【终极架构】拖拽时注入 Absolute 覆盖，让布局引擎自然计算，彻底消灭 AST 突变与布局偏移
             if let Some(crate::app::DragTarget::ResizeFloating(layer_name, edge_mask)) = self.drag.resize_target.clone() {
                 let dx = self.drag.last_col as i32 - self.drag.start_col as i32;

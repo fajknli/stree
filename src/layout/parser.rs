@@ -427,7 +427,7 @@ mod tests {
     fn test_flexbox_remainder_handling() {
         let layout_str = "horizontal(area(33%)[none]:A, area(33%)[none]:B, area(33%)[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new());
+        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
 
         assert_eq!(rects.len(), 3);
 
@@ -444,7 +444,7 @@ mod tests {
     fn test_undeclared_nodes_share_remaining() {
         let layout_str = "horizontal(area(50%)[none]:A, area[none]:B, area[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new());
+        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
 
         assert_eq!(rects.len(), 3);
         assert_eq!(rects[0].0.width, 50);
@@ -474,7 +474,7 @@ mod tests {
         let layout = parse_layouts(&layouts);
         assert_eq!(layout.layers.len(), 2);
 
-        let rects = calc_window_rects(&layout.layers, 100, 50, &std::collections::HashMap::new(), &std::collections::HashMap::new());
+        let rects = calc_window_rects(&layout.layers, 100, 50, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
         assert_eq!(rects.len(), 3);
 
         let popup = rects.iter().find(|(_, name, _, _)| name == "Popup").unwrap();
