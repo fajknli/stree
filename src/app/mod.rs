@@ -698,18 +698,58 @@ impl Engine {
                 h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
             }
         }
-        // 【P5a/P5b】浮窗层显隐 + 提交百分比进指纹：toggle/收尾发生在"先跑端"的 pass 尾
-        // （relayout 折算只续供同 tick 后跑的端），先跑端下 tick 缓存命中会永久吃旧布局
-        // （症状：后开浮窗的端立即见、先跑端要按键/点击才见；浮窗收尾他端退回默认尺寸）。
-        // visible/float_pct 变 → 全端 fp 变 → 缓存全失效，与端序无关。层结构变更仍靠旗标。
+        // 【P5a/P5b/P6】浮窗层显隐 + 提交百分比 + 布局 AST 进指纹：toggle/收尾/recalc/重组/
+        // @layout-reset 改的都是层与 AST，不动 components —— 此前他端指纹不变，"先跑端"
+        // 缓存永命中吃旧布局（症状族：显隐要按键刷新、浮窗收尾退默认、tile 松手收敛端序不对称）。
+        // 全部几何要素变 → 全端 fp 变 → 缓存全失效，与端序无关。纯几何哈希，无分配；
+        // 容器 id 不进哈希（解析计数器生成，与几何无关）。
+        fn hash_anchor_tag(a: &layout::Anchor) -> u64 {
+            match a {
+                layout::Anchor::FullScreen => 1,
+                layout::Anchor::ScreenAbsolute { x, y } => {
+                    let ct = |c: &layout::Coord| match c {
+                        layout::Coord::Pixels(p) => 0x1000 + *p as u64,
+                        layout::Coord::Percent(p) => 0x2000 + *p as u64,
+                    };
+                    2 ^ ct(x).rotate_left(16) ^ ct(y).rotate_left(32)
+                }
+            }
+        }
+        fn hash_node_fp(h: &mut u64, node: &layout::LayoutNode) {
+            match node {
+                layout::LayoutNode::Window { name, size, border, .. } => {
+                    *h = h.wrapping_mul(31).wrapping_add(0x5700 ^ fnv1a(name));
+                    *h = h.wrapping_mul(31).wrapping_add(match border {
+                        layout::BorderStyle::Box => 1,
+                        layout::BorderStyle::Line => 2,
+                        layout::BorderStyle::None => 3,
+                    });
+                    *h = h.wrapping_mul(31).wrapping_add(size.as_ref().map(size_tag).unwrap_or(0));
+                }
+                layout::LayoutNode::Container { direction, percent, children, .. } => {
+                    *h = h.wrapping_mul(31).wrapping_add(match direction {
+                        layout::Direction::Horizontal => 0xD1,
+                        layout::Direction::Vertical => 0xD2,
+                    });
+                    *h = h.wrapping_mul(31).wrapping_add(percent.unwrap_or(0) as u64 + 0xE000);
+                    *h = h.wrapping_mul(31).wrapping_add(children.len() as u64);
+                    for c in children {
+                        hash_node_fp(h, c);
+                    }
+                }
+            }
+        }
         h = h.wrapping_mul(31).wrapping_add(self.layout_layers.len() as u64);
         for l in &self.layout_layers {
             h = h.wrapping_mul(31).wrapping_add(l.visible as u64);
+            h = h.wrapping_mul(31).wrapping_add(l.z_index as u64 + 0xF000);
+            h = h.wrapping_mul(31).wrapping_add(hash_anchor_tag(&l.anchor));
             if let Some((a, b, c, d)) = l.float_pct {
                 for v in [a, b, c, d] {
                     h = h.wrapping_mul(31).wrapping_add(v.to_bits());
                 }
             }
+            hash_node_fp(&mut h, &l.root);
         }
         if let Some(bucket) = self.auto_overrides.get(&(term_width, term_height)) {
             for (k, v) in bucket {

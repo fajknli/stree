@@ -984,3 +984,143 @@ impl Engine {
         }
     }
 }
+
+// 【P6】tile 拖拽收敛不变量探针（纯布局函数驱动，无需 Engine 实例，helper 为无 self 关联函数）：
+// 拖拽(override 渲染) → 松手 recalc(百分比提交) → 清 override 重渲染，锁四个不变量：
+//   ① 同画布往返：逐窗物理矩形漂移 ≤1 格（bps + 最大余数法的数学界）；
+//   ② 跨画布比例保真：拖拽意图在另一尺寸画布按比例重现（±1 格 + 3%）；
+//   ③ Σ flex 百分比 == 10000（末位吃余量）；
+//   ④ 精确 tiling：相邻窗共享边、贴满画布（累计坐标构造性保证，防回归）。
+#[cfg(test)]
+mod tile_convergence_tests {
+    use super::Engine;
+    use crate::layout::{calc_window_rects, parse_layouts, BorderStyle, LayoutNode, WindowRect, WindowSize};
+    use std::collections::HashMap;
+
+    fn rect_of(rects: &[(WindowRect, String, BorderStyle, usize)], name: &str) -> WindowRect {
+        rects.iter().find(|(_, n, ..)| n == name).unwrap().0
+    }
+    fn oh_of(rects: &[(WindowRect, String, BorderStyle, usize)], name: &str, horizontal: bool) -> u16 {
+        let (_, _, b, _) = rects.iter().find(|(_, n, ..)| n == name).unwrap();
+        let (ox, oy) = b.overhead();
+        if horizontal { ox } else { oy }
+    }
+    fn flex_pct_sum(node: &LayoutNode) -> u16 {
+        match node {
+            LayoutNode::Container { children, .. } => children.iter().filter_map(|c| match c {
+                LayoutNode::Window { size: Some(WindowSize::Percent(p)), .. } => Some(*p),
+                _ => None,
+            }).sum(),
+            _ => 0,
+        }
+    }
+    fn commit_from(rects: &[(WindowRect, String, BorderStyle, usize)], ls: &[String]) -> Vec<crate::layout::LayoutLayer> {
+        let mut layers = parse_layouts(ls);
+        let map: HashMap<String, WindowRect> = rects.iter().map(|(r, n, _, _)| (n.clone(), *r)).collect();
+        for layer in layers.layers.iter_mut() {
+            Engine::recalc_node_percentages_recursive(&mut layer.root, &map);
+        }
+        layers.layers
+    }
+    fn assert_roundtrip(rects_drag: &[(WindowRect, String, BorderStyle, usize)], rects_release: &[(WindowRect, String, BorderStyle, usize)], tag: &str) {
+        for (r1, name, _, _) in rects_drag {
+            let r2 = rect_of(rects_release, name);
+            assert!((r1.width as i32 - r2.width as i32).abs() <= 1, "{} {} 宽漂移 {}→{}", tag, name, r1.width, r2.width);
+            assert!((r1.start_col as i32 - r2.start_col as i32).abs() <= 1, "{} {} 起点漂移 {}→{}", tag, name, r1.start_col, r2.start_col);
+            assert!((r1.start_row as i32 - r2.start_row as i32).abs() <= 1, "{} {} 行漂移 {}→{}", tag, name, r1.start_row, r2.start_row);
+            assert!((r1.height as i32 - r2.height as i32).abs() <= 1, "{} {} 高漂移 {}→{}", tag, name, r1.height, r2.height);
+        }
+    }
+
+    /// 双列水平：A|B 分隔线右移到 col 45（50% → 37.5%）
+    #[test]
+    fn twocol_release_roundtrip_and_cross_canvas() {
+        let ls = vec!["horizontal(area(50%)[drag]:A,area(50%)[drag]:B)".to_string()];
+        let (w1, h1) = (120u16, 40u16);
+        let empty: HashMap<String, WindowSize> = HashMap::new();
+
+        let layout0 = parse_layouts(&ls);
+        let rects0 = calc_window_rects(&layout0.layers, w1, h1, &empty, &empty, false);
+        assert_eq!(rects0.len(), 2);
+        let (ra0, rb0) = (rect_of(&rects0, "A"), rect_of(&rects0, "B"));
+
+        // 拖拽帧（仿 process_drag_frame tiled 分支：Absolute(内容宽) 覆盖 primary/neighbor）
+        let split = ra0.start_col + 45u16;
+        let mut ov: HashMap<String, WindowSize> = HashMap::new();
+        ov.insert("A".into(), WindowSize::Absolute(split - ra0.start_col - oh_of(&rects0, "A", true)));
+        ov.insert("B".into(), WindowSize::Absolute(rb0.start_col + rb0.width - split - oh_of(&rects0, "B", true)));
+        let rects1 = calc_window_rects(&layout0.layers, w1, h1, &ov, &empty, true);
+        let a_dragged = rect_of(&rects1, "A");
+
+        // 松手提交 + ③ Σ == 10000
+        let layers1 = commit_from(&rects1, &ls);
+        assert_eq!(flex_pct_sum(&layers1[0].root), 10000);
+
+        // ① 同画布往返
+        let rects2 = calc_window_rects(&layers1, w1, h1, &empty, &empty, false);
+        assert_eq!(rects2.len(), 2);
+        assert_roundtrip(&rects1, &rects2, "twocol@120");
+
+        // ②④ 跨画布（80×24）：比例保真 + 精确 tiling
+        let rects3 = calc_window_rects(&layers1, 80, 24, &empty, &empty, false);
+        assert_eq!(rects3.len(), 2);
+        let (ra3, rb3) = (rect_of(&rects3, "A"), rect_of(&rects3, "B"));
+        assert_eq!(ra3.start_col + ra3.width, rb3.start_col, "A|B 共享边");
+        assert_eq!(rb3.start_col + rb3.width, 80, "右缘贴边");
+        let before = a_dragged.width as f64 / w1 as f64;
+        let after = ra3.width as f64 / 80.0;
+        assert!((before - after).abs() < 0.03, "比例保真 {} vs {}", before, after);
+    }
+
+    /// 四象限：拖 A|B 分隔线（嵌套容器，外层 vertical 两行 + 内层 horizontal）
+    #[test]
+    fn quad_release_roundtrip_and_tiling() {
+        let ls = vec!["vertical(horizontal(area(50%)[drag]:A,area(50%)[drag]:B),horizontal(area(50%)[drag]:C,area(50%)[drag]:D))".to_string()];
+        let (w1, h1) = (120u16, 40u16);
+        let empty: HashMap<String, WindowSize> = HashMap::new();
+
+        let layout0 = parse_layouts(&ls);
+        let rects0 = calc_window_rects(&layout0.layers, w1, h1, &empty, &empty, false);
+        assert_eq!(rects0.len(), 4);
+        let ra0 = rect_of(&rects0, "A");
+        let rb0 = rect_of(&rects0, "B");
+
+        let split = ra0.start_col + 40u16; // 50% → 33.3%
+        let mut ov: HashMap<String, WindowSize> = HashMap::new();
+        ov.insert("A".into(), WindowSize::Absolute(split - ra0.start_col - oh_of(&rects0, "A", true)));
+        ov.insert("B".into(), WindowSize::Absolute(rb0.start_col + rb0.width - split - oh_of(&rects0, "B", true)));
+        let rects1 = calc_window_rects(&layout0.layers, w1, h1, &ov, &empty, true);
+        let a_dragged = rect_of(&rects1, "A");
+
+        // ③ 两个内层容器的 flex 百分比各自 == 10000
+        let layers1 = commit_from(&rects1, &ls);
+        fn walk_sum(node: &LayoutNode, out: &mut Vec<u16>) {
+            if let LayoutNode::Container { children, .. } = node {
+                out.push(flex_pct_sum(node));
+                for c in children { walk_sum(c, out); }
+            }
+        }
+        let mut sums = Vec::new();
+        walk_sum(&layers1[0].root, &mut sums);
+        // 外层 vertical 的直接子是容器（无 Percent 窗）→ sum=0，过滤后只看装窗的容器
+        let inner: Vec<u16> = sums.into_iter().filter(|s| *s > 0).collect();
+        assert_eq!(inner, vec![10000, 10000], "两个内层 horizontal 容器各自满额");
+
+        // ① 同画布往返：四窗全部 ≤1 格
+        let rects2 = calc_window_rects(&layers1, w1, h1, &empty, &empty, false);
+        assert_eq!(rects2.len(), 4);
+        assert_roundtrip(&rects1, &rects2, "quad@120");
+
+        // ②④ 跨画布（80×24）：行内共享边 + 比例保真
+        let rects3 = calc_window_rects(&layers1, 80, 24, &empty, &empty, false);
+        let (ra3, rb3) = (rect_of(&rects3, "A"), rect_of(&rects3, "B"));
+        let (rc3, rd3) = (rect_of(&rects3, "C"), rect_of(&rects3, "D"));
+        assert_eq!(ra3.start_col + ra3.width, rb3.start_col, "A|B 共享边");
+        assert_eq!(rc3.start_col + rc3.width, rd3.start_col, "C|D 共享边");
+        assert_eq!(rb3.start_col + rb3.width, 80, "右缘贴边");
+        assert_eq!(rd3.start_row + rd3.height, 24, "下缘贴边");
+        let before = a_dragged.width as f64 / w1 as f64;
+        let after = ra3.width as f64 / 80.0;
+        assert!((before - after).abs() < 0.03, "比例保真 {} vs {}", before, after);
+    }
+}
