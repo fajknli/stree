@@ -698,6 +698,19 @@ impl Engine {
                 h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));
             }
         }
+        // 【P5a/P5b】浮窗层显隐 + 提交百分比进指纹：toggle/收尾发生在"先跑端"的 pass 尾
+        // （relayout 折算只续供同 tick 后跑的端），先跑端下 tick 缓存命中会永久吃旧布局
+        // （症状：后开浮窗的端立即见、先跑端要按键/点击才见；浮窗收尾他端退回默认尺寸）。
+        // visible/float_pct 变 → 全端 fp 变 → 缓存全失效，与端序无关。层结构变更仍靠旗标。
+        h = h.wrapping_mul(31).wrapping_add(self.layout_layers.len() as u64);
+        for l in &self.layout_layers {
+            h = h.wrapping_mul(31).wrapping_add(l.visible as u64);
+            if let Some((a, b, c, d)) = l.float_pct {
+                for v in [a, b, c, d] {
+                    h = h.wrapping_mul(31).wrapping_add(v.to_bits());
+                }
+            }
+        }
         if let Some(bucket) = self.auto_overrides.get(&(term_width, term_height)) {
             for (k, v) in bucket {
                 h = h.wrapping_mul(31).wrapping_add(fnv1a(k) ^ size_tag(v));

@@ -176,7 +176,8 @@ impl Engine {
             // 只处理窗口调整
             if self.drag.resize_target.is_some() {
                 if let Some(crate::app::DragTarget::ResizeFloating(_, _)) = &self.drag.resize_target {
-                    self.mark_all_dirty();
+                    // 【P5b】浮窗收尾：最终几何折算画布百分比 + 清锚点/overrides（内含 mark_all_dirty）
+                    self.commit_floating_drag(columns, rows);
                 } else if let Some(crate::app::DragTarget::ResizeEdge(_, _, _)) = &self.drag.resize_target {
                     let has_dragged = self.drag.last_col != self.drag.start_col
                         || self.drag.last_row != self.drag.start_row;
@@ -489,6 +490,33 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// 【P5b】浮窗拖拽收尾：把最终几何（画布锚点，拖拽端 cells）折算为画布百分比写入层，
+    /// 清掉画布锚点与该窗口的 overrides —— 全端（含拖拽端）改按百分比渲染，尺寸无关收敛。
+    /// 只动当前拖拽目标所在的层（他层不碰）；无运动收尾（点边不拖）时无锚点可折，自然空转。
+    pub fn commit_floating_drag(&mut self, columns: u16, rows: u16) {
+        let target = match self.drag.resize_target {
+            Some(crate::app::DragTarget::ResizeFloating(ref name, _)) => name.clone(),
+            _ => return,
+        };
+        if columns == 0 || rows == 0 { return; }
+        for layer in &mut self.layout_layers {
+            if crate::app::Engine::layout_contains_window(layer, &target) {
+                if let Some(r) = layer.runtime_rect_override {
+                    layer.float_pct = Some((
+                        r.start_col as f64 / columns as f64,
+                        r.start_row as f64 / rows as f64,
+                        r.width as f64 / columns as f64,
+                        r.height as f64 / rows as f64,
+                    ));
+                    layer.runtime_rect_override = None;
+                }
+            }
+        }
+        self.window_rect_overrides.remove(&target);
+        self.needs_relayout = true;
+        self.mark_all_dirty();
     }
 
     /// 处理窗口内容区的点击、滚动与标记逻辑

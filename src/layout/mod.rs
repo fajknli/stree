@@ -86,6 +86,9 @@ pub struct LayoutLayer {
     pub root: LayoutNode,
     pub visible: bool,
     pub runtime_rect_override: Option<WindowRect>,
+    /// 【P5b】拖拽收尾提交的画布百分比 (x, y, w, h ∈ [0,1])：尺寸无关的浮窗几何真相，
+    /// 全端（含拖拽端）按此在各自画布重排（与 tiled 百分比同构）；None = 未拖拽过，按 anchor 默认。
+    pub float_pct: Option<(f64, f64, f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,9 +126,19 @@ pub fn calc_window_rects(
         if !layer.visible { continue; }
 
         // 【新增】优先使用运行时拖拽覆盖（浮动窗口专用）
-        // 【P4】受 dims 戳门控（use_runtime_rect）：非戳端忽略画布锚点，按已提交百分比重排
+        // 【P4】受 dims 戳门控（use_runtime_rect）：拖拽中非戳端忽略画布锚点；
+        // 【P5b】收尾时画布锚点已折算成 float_pct 并清掉，全端按提交百分比渲染（尺寸无关收敛）
         let canvas = if use_runtime_rect && layer.runtime_rect_override.is_some() {
             layer.runtime_rect_override.unwrap()
+        } else if let Some((fx, fy, fw, fh)) = layer.float_pct {
+            // 【P5b】提交百分比 → 本端画布 cells（提交端画布上逐 cell 往返精确；他端按比例）。
+            // 防小画布越界：起点钳到画布内，尺寸保底 1。
+            WindowRect {
+                start_col: ((fx * term_width as f64).round() as u16).min(term_width.saturating_sub(1)),
+                start_row: ((fy * term_height as f64).round() as u16).min(term_height.saturating_sub(1)),
+                width: ((fw * term_width as f64).round() as u16).max(1).min(term_width.max(1)),
+                height: ((fh * term_height as f64).round() as u16).max(1).min(term_height.max(1)),
+            }
         } else {
             match &layer.anchor {
                 Anchor::FullScreen => WindowRect {
@@ -439,6 +452,7 @@ pub fn default_layout() -> Layout {
             anchor: Anchor::FullScreen,
             visible: true,
             runtime_rect_override: None,
+            float_pct: None,
             root: LayoutNode::Window {
                 border_chars: None,
                 name: "Main".to_string(),

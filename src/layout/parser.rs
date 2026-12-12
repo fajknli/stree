@@ -40,6 +40,7 @@ impl Layout {
                     root: node,
                     visible: true,
                     runtime_rect_override: None,
+                    float_pct: None,
                 }],
             },
             None => {
@@ -70,6 +71,7 @@ pub fn parse_layouts(layout_args: &[String]) -> Layout {
                 root: node,
                 visible: true,
                 runtime_rect_override: None,
+                float_pct: None,
             });
         } else {
             eprintln!("[WARN] 布局字符串无效，已跳过: {}", s);
@@ -120,6 +122,7 @@ fn parse_anchored_layer(s: &str, z_index: usize) -> Option<LayoutLayer> {
         root: node,
         visible, // 使用动态判断的 visible
         runtime_rect_override: None,
+        float_pct: None,
     })
 }
 
