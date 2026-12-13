@@ -7,89 +7,117 @@ use crate::app::quote_if_needed;
 
 impl Engine {
     pub fn broadcast_selection_changed(&mut self, tree_name: &str, _term_width: u16, _term_height: u16) {
-        let is_focused_tree = match &self.focus.current {
-            crate::app::Focus::Component(n) => n == tree_name,
-            crate::app::Focus::None => false,
-        };
+        // 【P9】焦点与选中都读本端生效层（原全局 focus.current + t.get_selected_entity）：
+        // flush/broadcast 在 sink pass 内跑（active_sink 正确）——本端 j/k 后 View 预览
+        // 跟随本端选中刷新；P8 后全局层只由 operator 写入，再读它会拿冻结的旧值。
+        // 无覆盖端逐位回到旧全局行为。
+        let is_focused_tree = self.effective_focused_view().as_deref() == Some(tree_name);
         if !is_focused_tree { return; }
 
         let selected_entity = if let Some(Component::Tree(t)) = self.components.get(tree_name) {
-            t.get_selected_entity().cloned()
+            let (sel_id, _) = self.tree_selection_of(tree_name);
+            sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id)).cloned()
         } else { return; };
 
         let ids_str = selected_entity.as_ref().map(|e| quote_if_needed(&e.id)).unwrap_or_default();
         let paths_str = selected_entity.as_ref().map(|e| quote_if_needed(&e.path)).unwrap_or_default();
         let window_name = tree_name.to_string();
-        let mut dirty_views = Vec::new();
         // 【S6】视图 rect 尺寸是 per-sink 演示态：循环前快照当前活动投影的（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self.sink_view_states.get(&self.active_sink)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
+
+        let sid = self.active_sink;
+        // 【P10】视图名快照：槽读写（sink_view_states）与组件读取（components）分两段，
+        // 规避 self 双可变借用；槽内判定/写入全走本端 ViewSlot。
+        let view_names: Vec<String> = self.components.iter()
+            .filter(|(_, c)| matches!(c, Component::View(_)))
+            .map(|(n, _)| n.clone()).collect();
         let mut scroll_resets: Vec<String> = Vec::new();
-        let mut h_scroll_resets: Vec<String> = Vec::new(); // 【P7】h_scroll 同迁 per-sink
+        let mut dirty_views = Vec::new();
 
-        for (view_name, comp) in self.components.iter_mut() {
-            if let Component::View(v) = comp {
-                let new_cached_id = selected_entity.as_ref().map(|e| e.id.clone());
+        for view_name in &view_names {
+            let new_cached_id = selected_entity.as_ref().map(|e| e.id.clone());
 
-                let is_empty = matches!(v.content, crate::app::view::ViewContent::Empty);
-                if v.cached_entity_id == new_cached_id && !is_empty { continue; }
+            let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
+            let width_str = width_v.to_string();
+            let height_str = height_v.to_string();
+            let template_args_vec = match self.components.get(view_name) {
+                Some(Component::View(v)) => crate::config::split_args(&v.cmd_template),
+                _ => continue,
+            };
+            let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
 
-                if v.is_loading { self.pending_view_reload.insert(view_name.clone()); continue; }
-
-                let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
-                let width_str = width_v.to_string();
-                let height_str = height_v.to_string();
-                let template_args_vec = crate::config::split_args(&v.cmd_template);
-                let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
-                if !depends_on_selection && !is_empty {
-                    continue;
+            enum Action { Skip, Pending, Load }
+            let mut kill_pid: Option<u32> = None;
+            let mut spawn_pid = None;
+            let action = {
+                let is_empty;
+                let act;
+                {
+                    let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                    is_empty = matches!(slot.content, crate::app::view::ViewContent::Empty);
+                    if slot.cached_entity_id == new_cached_id && !is_empty {
+                        act = Action::Skip;
+                    } else if slot.is_loading {
+                        self.pending_view_reload.insert((sid, view_name.clone()));
+                        act = Action::Pending;
+                    } else if !depends_on_selection && !is_empty {
+                        act = Action::Skip;
+                    } else {
+                        // 【核心魔法】杀掉上一个还在跑的预览进程树！防止孤儿进程吃 CPU
+                        kill_pid = slot.child_pid.lock().unwrap().take();
+                        slot.cached_entity_id = new_cached_id.clone();
+                        slot.is_loading = true;
+                        spawn_pid = Some(slot.child_pid.clone());
+                        act = Action::Load;
+                    }
                 }
-
-                // 【核心魔法】杀掉上一个还在跑的预览进程树！防止孤儿进程吃 CPU
-                if let Some(pid) = v.child_pid.lock().unwrap().take() {
+                if let Some(pid) = kill_pid {
                     crate::exec::kill_process_group(pid);
                 }
+                act
+            };
 
-                v.cached_entity_id = new_cached_id.clone();
-                v.is_loading = true;
-                h_scroll_resets.push(view_name.clone()); // 【P7】原 v.h_scroll = 0，迁 per-sink（循环尾统一执行）
-                scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0，迁 per-sink（循环尾统一执行）
+            match action {
+                Action::Skip | Action::Pending => { continue; }
+                Action::Load => {
+                    scroll_resets.push(view_name.clone()); // 【S6→P10】内容将变 → 仅本端滚动归零（循环尾执行）
 
-                let ctx = Self::build_exec_context(
-                    selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                    &width_str, &height_str, "", None
-                );
-                let full_cmd_args = exec::replace_placeholders_in_args(&template_args_vec, &ctx);
+                    let ctx = Self::build_exec_context(
+                        selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
+                        &width_str, &height_str, "", None
+                    );
+                    let full_cmd_args = exec::replace_placeholders_in_args(&template_args_vec, &ctx);
 
-                if is_empty_command(&full_cmd_args) {
-                    v.content = crate::app::view::ViewContent::Empty;
-                    scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0
-                    v.is_loading = false;
-                    dirty_views.push(view_name.clone()); continue;
-                }
+                    if is_empty_command(&full_cmd_args) {
+                        let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                        slot.content = crate::app::view::ViewContent::Empty;
+                        slot.is_loading = false;
+                        dirty_views.push(view_name.clone());
+                        continue;
+                    }
 
-                let tx = self.async_view_tx.clone();
-                let view_name_clone = view_name.clone();
-                let target_id_clone = new_cached_id.clone();
-                let max_lines = self.max_lines;
+                    let tx = self.async_view_tx.clone();
+                    let view_name_clone = view_name.clone();
+                    let target_id_clone = new_cached_id.clone();
+                    let max_lines = self.max_lines;
+                    // 克隆 PID 共享指针传给后台线程（本端槽专属 Arc）
+                    let child_pid = spawn_pid.take().unwrap();
 
-                // 克隆 PID 共享指针传给后台线程
-                let child_pid = v.child_pid.clone();
-
-                std::thread::spawn(move || {
-                    let result = std::panic::catch_unwind(|| {
-                        crate::exec::execute_command_args(&full_cmd_args, max_lines, child_pid)
+                    std::thread::spawn(move || {
+                        let result = std::panic::catch_unwind(|| {
+                            crate::exec::execute_command_args(&full_cmd_args, max_lines, child_pid)
+                        });
+                        let (content_bytes, is_graphic) = format_command_result(result);
+                        let _ = tx.send((sid, view_name_clone, target_id_clone, content_bytes, is_graphic));
                     });
-                    let (content_bytes, is_graphic) = format_command_result(result);
-                    let _ = tx.send((view_name_clone, target_id_clone, content_bytes, is_graphic));
-                });
+                }
             }
         }
-        // 【S6】内容将变 → 所有投影的这些 View 滚动归零（旧行为：唯一存储清零，多投影下内容共享故全清）
-        for n in scroll_resets { self.reset_view_scroll_all(&n); }
-        for n in h_scroll_resets { self.reset_view_h_scroll_all(&n); } // 【P7】h_scroll 全投影归零
+        // 【S6→P10】内容将变 → 仅本端（操作端）滚动归零；他端内容未变不再跟着清
+        for n in scroll_resets { self.reset_view_scroll_active(&n); }
         for name in dirty_views { self.mark_dirty(&name); }
     }
 
@@ -100,45 +128,57 @@ impl Engine {
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self.sink_view_states.get(&self.active_sink)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
+        let sid = self.active_sink;
+        let view_names: Vec<String> = self.components.iter()
+            .filter(|(_, c)| matches!(c, Component::View(_)))
+            .map(|(n, _)| n.clone()).collect();
         let mut scroll_resets: Vec<String> = Vec::new();
-        for (view_name, comp) in self.components.iter_mut() {
-            if let Component::View(v) = comp {
-                let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
-                let width_str = width_v.to_string();
-                let height_str = height_v.to_string();
-                let window_name = view_name.clone();
-                let template_args_vec = crate::config::split_args(&v.cmd_template);
-                let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
-                if depends_on_selection {
-                    continue;
+        for view_name in &view_names {
+            let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
+            let width_str = width_v.to_string();
+            let height_str = height_v.to_string();
+            let window_name = view_name.clone();
+            let template_args_vec = match self.components.get(view_name) {
+                Some(Component::View(v)) => crate::config::split_args(&v.cmd_template),
+                _ => continue,
+            };
+            let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
+            if depends_on_selection {
+                continue;
+            }
+
+            let ctx = Self::build_exec_context(None, "", "", &window_name, &width_str, &height_str, "", None);
+            let full_cmd_args = exec::replace_placeholders_in_args(&template_args_vec, &ctx);
+
+            if is_empty_command(&full_cmd_args) { continue; }
+
+            // 传入 PID 共享指针（本端槽专属）
+            let child_pid = self.sink_view_states.entry(sid).or_default()
+                .view_data.entry(view_name.clone()).or_default().child_pid.clone();
+            match exec::execute_command_args(&full_cmd_args, self.max_lines, child_pid) {
+                Ok(res) => {
+                    let (content_bytes, is_graphic) = format_command_result(Ok(Ok(res)));
+                    // 【P10】内容写本端槽（原共享字段）
+                    let slot = self.sink_view_states.entry(sid).or_default()
+                        .view_data.entry(view_name.clone()).or_default();
+                    slot.content = if is_graphic {
+                        crate::app::view::ViewContent::Graphic(content_bytes)
+                    } else {
+                        let text = String::from_utf8_lossy(&content_bytes).to_string();
+                        crate::app::view::ViewContent::Text(text)
+                    };
+                    slot.graphic_dirty = true;
+                    scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0
                 }
-
-                let ctx = Self::build_exec_context(None, "", "", &window_name, &width_str, &height_str, "", None);
-                let full_cmd_args = exec::replace_placeholders_in_args(&template_args_vec, &ctx);
-
-                if is_empty_command(&full_cmd_args) { continue; }
-
-                // 传入 PID 共享指针
-                match exec::execute_command_args(&full_cmd_args, self.max_lines, v.child_pid.clone()) {
-                    Ok(res) => {
-                        let (content_bytes, is_graphic) = format_command_result(Ok(Ok(res)));
-                        v.content = if is_graphic {
-                            crate::app::view::ViewContent::Graphic(content_bytes)
-                        } else {
-                            let text = String::from_utf8_lossy(&content_bytes).to_string();
-                            crate::app::view::ViewContent::Text(text)
-                        };
-                        scroll_resets.push(view_name.clone()); // 【S6】原 v.scroll_offset = 0
-                        v.graphic_dirty = true;
-                    }
-                    Err(e) => {
-                        let (content_bytes, _) = format_command_result(Ok(Err(e)));
-                        v.content = crate::app::view::ViewContent::Text(String::from_utf8_lossy(&content_bytes).to_string());
-                    }
+                Err(e) => {
+                    let (content_bytes, _) = format_command_result(Ok(Err(e)));
+                    let slot = self.sink_view_states.entry(sid).or_default()
+                        .view_data.entry(view_name.clone()).or_default();
+                    slot.content = crate::app::view::ViewContent::Text(String::from_utf8_lossy(&content_bytes).to_string());
                 }
             }
         }
-        // 【S6】内容已加载 → 滚动归零（原 Ok 分支内 v.scroll_offset = 0）
+        // 【S6】内容已加载 → 滚动归零（init 只有活动端存在，_all 与 _active 同效）
         for n in scroll_resets { self.reset_view_scroll_all(&n); }
     }
 
@@ -170,6 +210,10 @@ impl Engine {
                         } else if let Some(first_id) = t.visible_ids.first().cloned() {
                             t.select_id(&first_id);
                         }
+                        // 【P8】全局选中已按新数据集解析；各端自己的选中覆盖逐端重解析
+                        //（保留各自选中，失效端按 select_id 同款契约回退），无覆盖端跟随全局。
+                        let target_for_revalidate = target.to_string();
+                        self.revalidate_tree_selection_all(&target_for_revalidate);
                         let target_owned = target.to_string();
                         self.broadcast_selection_changed(&target_owned, term_width, term_height);
                         self.emit_select_if_changed(term_width, term_height);
@@ -178,8 +222,16 @@ impl Engine {
                     self.mark_dirty(target);
                 }
                 Component::View(v) => {
-                    v.content = crate::app::view::ViewContent::Text(data.to_string());
-                    v.cached_entity_id = None;
+                    let _ = v;
+                    // 【P10】@update 属 operator 面：写所有端的槽（原共享内容全局生效语义保持）
+                    let sids: Vec<u64> = self.sink_view_states.keys().cloned().collect();
+                    for sid in sids {
+                        let slot = self.sink_view_states.entry(sid).or_default()
+                            .view_data.entry(target.to_string()).or_default();
+                        slot.content = crate::app::view::ViewContent::Text(data.to_string());
+                        slot.cached_entity_id = None;
+                        slot.is_loading = false;
+                    }
                     // 【S6】原 v.scroll_offset = 0：内容注入 → 所有投影的滚动归零
                     self.reset_view_scroll_all(target);
                     self.mark_dirty(target);

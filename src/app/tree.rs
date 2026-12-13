@@ -84,69 +84,44 @@ impl TreeState {
         self.dataset.entity_map.get(id)
     }
 
-    pub fn move_up(&mut self) {
-        if self.visible_ids.is_empty() { return; }
-        if self.selected_idx > 0 {
-            self.selected_idx -= 1;
-            self.selected_id = Some(self.visible_ids[self.selected_idx].clone());
+    /// 【P8】选中解析纯函数（select_id 的无副作用形态，Bug #12 契约单一事实源）：
+    /// - id 在数据集中：选中该 id；可见则 idx 跟到它的行，不可见（被折叠）则 idx 原地不动（防视图跳动）；
+    /// - id 不在数据集中（数据集更新丢失）：尽量保持原地索引，回退到当前可见项。
+    /// 返回 (新选中 id, 新 idx)。Engine 层 per-sink 导航与全局 select_id 共用本契约。
+    pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
+        if self.dataset.entity_map.contains_key(id) {
+            let idx = self.visible_ids.iter().position(|v| v == id).unwrap_or(cur_idx);
+            (Some(id.to_string()), idx)
+        } else {
+            // 【修复 Bug #12】契约延续：不存在/不可见时不强行跳第一项
+            let new_len = self.visible_ids.len();
+            let idx = if cur_idx >= new_len && new_len > 0 { new_len - 1 } else { cur_idx };
+            (self.visible_ids.get(idx).cloned(), idx)
         }
-    }
-
-    pub fn move_down(&mut self) {
-        if self.visible_ids.is_empty() { return; }
-        if self.selected_idx < self.visible_ids.len().saturating_sub(1) {
-            self.selected_idx += 1;
-            self.selected_id = Some(self.visible_ids[self.selected_idx].clone());
-        }
-    }
-
-    pub fn toggle_expand(&mut self) {
-        let target_id = self.selected_id.clone();
-        if let Some(id) = target_id {
-            let has_children = crate::tree::find_node_in_roots(&self.root_tree, &id)
-                .map(|n| !n.children.is_empty())
-                .unwrap_or(false);
-            if has_children {
-                if self.expanded_ids.contains(&id) {
-                    self.expanded_ids.remove(&id);
-                } else {
-                    self.expanded_ids.insert(id.clone());
-                }
-                self.rebuild_visible_ids();
-                self.select_id(&id);
-            }
-        }
-    }
-
-    pub fn jump_to_top(&mut self) {
-        if self.visible_ids.is_empty() { return; }
-        self.selected_idx = 0;
-        self.selected_id = Some(self.visible_ids[0].clone());
-    }
-
-    pub fn jump_to_bottom(&mut self) {
-        if self.visible_ids.is_empty() { return; }
-        self.selected_idx = self.visible_ids.len().saturating_sub(1);
-        self.selected_id = Some(self.visible_ids.last().unwrap().clone());
     }
 
     pub fn select_id(&mut self, id: &str) {
-        if self.dataset.entity_map.contains_key(id) {
-            self.selected_id = Some(id.to_string());
-            if let Some(idx) = self.visible_ids.iter().position(|v| v == id) {
-                self.selected_idx = idx;
-            } else {
-                // 【修复 Bug #12】节点存在但不可见（被折叠），保持选中 ID 不变，但不强行跳到第一项
-                // 不修改 selected_idx，防止视图跳动
-            }
+        let cur_idx = self.selected_idx;
+        let (new_id, new_idx) = self.resolve_selection(id, cur_idx);
+        self.selected_id = new_id;
+        self.selected_idx = new_idx;
+    }
+
+    /// 【P8】toggle_expand 的展开/收起半边（共享逻辑态）：只动 expanded_ids + 重建可见集，
+    /// 不碰选中（选中随投影，由 Engine 层按本端覆盖解析）。返回是否实际发生了切换
+    /// （无子节点 = false，调用方据此保持旧的无操作语义）。
+    pub fn toggle_expanded(&mut self, id: &str) -> bool {
+        let has_children = crate::tree::find_node_in_roots(&self.root_tree, id)
+            .map(|n| !n.children.is_empty())
+            .unwrap_or(false);
+        if !has_children { return false; }
+        if self.expanded_ids.contains(id) {
+            self.expanded_ids.remove(id);
         } else {
-            // ID 不在数据集中（例如数据集更新丢失了该节点），尽量保持原地索引，防止视图跳动
-            let new_len = self.visible_ids.len();
-            if self.selected_idx >= new_len && new_len > 0 {
-                self.selected_idx = new_len - 1;
-            }
-            self.selected_id = self.visible_ids.get(self.selected_idx).cloned();
+            self.expanded_ids.insert(id.to_string());
         }
+        self.rebuild_visible_ids();
+        true
     }
 }
 

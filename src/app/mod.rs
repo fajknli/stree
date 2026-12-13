@@ -175,7 +175,9 @@ pub struct SignalState {
     // 【S2】select 事件去重键 = 实际载荷的输入全集（活动树名 + 选中 id + {ids}/{paths} 聚合串）。
     // 旧键只有 selected_id：同 id 跨树切换（payload 的 {window}/{display} 已变）会被误吞。
     // None 表示"从未发过"；节流窗口内不发也不记键 → flush 每帧尾沿兜底重试，最终值必达。
-    pub last_emitted_select_key: Option<(String, Option<String>, String, String)>,
+    // 【P8】键随投影分桶（active_sink）：双端各自选中互不吞并 —— 共享单键时两端选中不同
+    // 会让去重键逐帧翻转，select 事件洪泛（去重彻底失效）。
+    pub last_emitted_select_key: std::collections::HashMap<u64, Option<(String, Option<String>, String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +209,9 @@ pub struct ProjectionViewState {
     pub tree_h_scroll: HashMap<String, usize>,          // 【P7】原 TreeState.h_scroll：水平滚动随投影
     pub view_h_scroll: HashMap<String, usize>,          // 【P7】原 ViewState.h_scroll
     pub focused: Option<String>,                        // 【P7】本端焦点覆盖：Some = 本端自己点/导航的焦点；None = 跟随全局 operator 焦点
+    pub tree_selected: HashMap<String, Option<String>>, // 【P8】本端选中覆盖（key 存在 = 本端已自主选中；None = 本端显式空选）；无 key = 跟随全局组件字段
+    pub tree_selected_idx: HashMap<String, usize>,      // 【P8】覆盖配套 idx（Bug #12 契约：不可见选中时 idx 原地，供后续导航）
+    pub view_data: HashMap<String, crate::app::view::ViewSlot>, // 【P10】本端视图内容槽：content/cached_id/loading/图形脏标/PID 随端独立
 }
 
 #[derive(Debug)]
@@ -238,13 +243,15 @@ pub struct Engine {
     pub dirty_components: std::collections::HashSet<String>,
     pub pending_selection_changed: Option<String>,
     pub pending_blur: Option<String>,
-    pub async_view_tx: Sender<(String, Option<String>, Vec<u8>, bool)>,
-    pub async_view_rx: Receiver<(String, Option<String>, Vec<u8>, bool)>,
+    pub async_view_tx: Sender<(u64, String, Option<String>, Vec<u8>, bool)>, // 【P10】载荷带发起端 sid：结果写回该端槽
+    pub async_view_rx: Receiver<(u64, String, Option<String>, Vec<u8>, bool)>,
     pub async_reload_tx: Sender<(String, std::io::Result<String>)>,
     pub async_reload_rx: Receiver<(String, std::io::Result<String>)>,
     pub async_exec_tx: Sender<()>,       // 【新增】异步脚本执行完成通知
     pub async_exec_rx: Receiver<()>,     // 【新增】异步脚本执行完成接收
-    pub pending_view_reload: std::collections::HashSet<String>,
+    pub active_key_source: u64, // 【P10/E】当前按键来源端（0 = 本地键盘/void；attach 键 = 其 sink_id）：非静默绑定据此路由 RUN 帧
+    pub attach_run_tx: Option<Sender<(u64, String)>>, // 【P10/E】RUN 帧请求通道（daemon 循环装配；None = 无 attach 场景）
+    pub pending_view_reload: std::collections::HashSet<(u64, String)>, // 【P10】挂起重载按 (端, 视图) 记账
     pub prev_term_size: (u16, u16),
     pub ui_theme: crate::style::UiTheme,
     pub focus_history: Vec<String>,
@@ -439,7 +446,6 @@ impl Engine {
                 no_focus,
                 graphic_dirty: false,
                 needs_graphic_clear: false,
-                child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 keymap, // 【修复】注入 keymap
             }));
         }
@@ -557,6 +563,8 @@ impl Engine {
             async_reload_rx: rrx,
             async_exec_tx: etx,   // 【新增】
             async_exec_rx: erx,   // 【新增】
+            active_key_source: 0,
+            attach_run_tx: None,
             pending_view_reload: std::collections::HashSet::new(),
             prev_term_size: (0, 0),
             ui_theme: crate::style::UiTheme::parse(&ui_colors),
@@ -694,7 +702,11 @@ impl Engine {
         for (k, c) in &self.components {
             h = h.wrapping_mul(31).wrapping_add(fnv1a(k));
             h = h.wrapping_mul(31).wrapping_add(match c {
-                Component::View(v) => if v.is_loading { 0x11 } else { 0x10 },
+                // 【P10】加载态读本端槽（内容已 per-sink；渲染差分按端判定）
+                Component::View(_) => {
+                    let loading = self.view_slot_of(self.active_sink, k).map(|s| s.is_loading).unwrap_or(false);
+                    if loading { 0x11 } else { 0x10 }
+                }
                 Component::Tree(_) => 0x20,
                 Component::StatusBar(_) => 0x30,
                 Component::Input(_) => 0x40,
@@ -786,8 +798,9 @@ impl Engine {
                     while let Some(prev_name) = self.focus_history.pop() {
                         let is_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev_name));
                         if is_visible {
-                            self.focus.current = Focus::Component(prev_name.clone());
-                            self.mark_dirty(&prev_name);
+                            // 【P9】走 set_focus（与 783/801 同款）：恢复属 operator 级结构变更，
+                            // 直写全局字段会留下各端覆盖层（恢复后本端还盯着旧窗）
+                            self.set_focus(&prev_name);
                             restored = true;
                             break;
                         }
@@ -934,6 +947,66 @@ impl Engine {
             .and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0))
     }
 
+    /// 【P10】指定端的视图内容槽读取。本端无槽时回退前台（sink 0）槽 ——
+    /// 新接入端立即看到前台已加载内容；本端首刷（写入自己的槽）后完全独立。
+    pub fn view_slot_of(&self, sink: u64, view: &str) -> Option<&crate::app::view::ViewSlot> {
+        if let Some(p) = self.sink_view_states.get(&sink) {
+            if let Some(s) = p.view_data.get(view) { return Some(s); }
+        }
+        if sink != 0 {
+            if let Some(p) = self.sink_view_states.get(&0) {
+                return p.view_data.get(view);
+            }
+        }
+        None
+    }
+
+    /// 【P10】渲染期水合：把本端各视图槽整体换出成草稿表（槽位清为默认，内容零拷贝移动），
+    /// 交 ui::render_all 与共享草稿字段 swap —— 渲染管线照旧读写共享字段，帧尾 stash 回槽。
+    /// 本端缺槽时懒种子：复制前台槽（一次性内容 clone，child_pid 换新 Arc）。
+    pub fn hydrate_view_scratch(&mut self) -> HashMap<String, crate::app::view::ViewSlot> {
+        let sid = self.active_sink;
+        let names: Vec<String> = self.components.iter()
+            .filter(|(_, c)| matches!(c, Component::View(_)))
+            .map(|(n, _)| n.clone()).collect();
+        let mut out = HashMap::new();
+        for name in names {
+            let need_seed = sid != 0 && self.sink_view_states.get(&sid)
+                .map(|p| !p.view_data.contains_key(&name)).unwrap_or(true);
+            if need_seed {
+                if let Some(src) = self.sink_view_states.get(&0).and_then(|p| p.view_data.get(&name)) {
+                    let seeded = src.seed_clone();
+                    self.sink_view_states.entry(sid).or_default().view_data.insert(name.clone(), seeded);
+                }
+            }
+            let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(name.clone()).or_default();
+            let mut s = crate::app::view::ViewSlot::default();
+            std::mem::swap(slot, &mut s);
+            out.insert(name, s);
+        }
+        out
+    }
+
+    /// 【P10】渲染尾换回：草稿表写回本端槽（与 hydrate 严格成对，渲染体提前返回也要执行，
+    /// 由 ui::render_all 的包裹层保证）。
+    pub fn stash_view_scratch(&mut self, mut scratch: HashMap<String, crate::app::view::ViewSlot>) {
+        let sid = self.active_sink;
+        for (name, mut s) in scratch.drain() {
+            let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(name).or_default();
+            std::mem::swap(slot, &mut s);
+        }
+    }
+
+    /// 【P10】仅本端滚动归零：per-sink 内容下，内容变更只发生在操作端槽，
+    /// 无需像共享内容时代那样全投影清零。
+    pub fn reset_view_scroll_active(&mut self, name: &str) {
+        let sid = self.active_sink;
+        if let Some(p) = self.sink_view_states.get_mut(&sid) {
+            p.view_scroll.insert(name.to_string(), 0);
+            p.view_h_scroll.insert(name.to_string(), 0);
+        }
+    }
+
     /// 【S4】exec 上下文 {width}/{height} 解析唯一入口。
     /// v1 契约（保持不变）：
     /// - `Some(view)`：活动 sink 下该视图的 rect 尺寸（走 view_rect_of）——视图命令模板路径
@@ -975,11 +1048,70 @@ impl Engine {
         self.pvs_mut().view_h_scroll.insert(name.to_string(), v);
     }
 
-    /// 【P7】内容变更 → 所有投影该 View 的 h_scroll 归零（与 reset_view_scroll_all 同语义）。
+    /// 【P8】内容变更 → 所有投影该 View 的 h_scroll 归零（与 reset_view_scroll_all 同语义）。
     /// 组件字段同步清零保持旧全局层语义（@metrics 兼容），投影态以本函数为准。
     pub fn reset_view_h_scroll_all(&mut self, name: &str) {
         for p in self.sink_view_states.values_mut() {
             p.view_h_scroll.insert(name.to_string(), 0);
+        }
+    }
+
+    /// 【P8】指定 Tree 在当前活动投影下的生效选中 = 本端覆盖 || 全局组件字段。
+    /// 返回 (选中 id, idx) 双值：Bug #12 契约下 idx 与 id 同存（不可见选中时 idx 原地不动，
+    /// 供后续 move_up/down 从原地继续走）。渲染高亮、导航与数据操作统一读这里。
+    pub fn tree_selection_of(&self, name: &str) -> (Option<String>, usize) {
+        if let Some(p) = self.sink_view_states.get(&self.active_sink) {
+            if let Some(ov) = p.tree_selected.get(name) {
+                let idx = p.tree_selected_idx.get(name).copied().unwrap_or(0);
+                return (ov.clone(), idx);
+            }
+        }
+        match self.components.get(name) {
+            Some(Component::Tree(t)) => (t.selected_id.clone(), t.selected_idx),
+            _ => (None, 0),
+        }
+    }
+
+    /// 【P8】本端选中写入（本端的键导航/点击/搜索）：只动本投影覆盖层，全局层与其它投影不动。
+    pub fn set_tree_selection(&mut self, name: &str, id: Option<String>, idx: usize) {
+        let p = self.pvs_mut();
+        p.tree_selected.insert(name.to_string(), id);
+        p.tree_selected_idx.insert(name.to_string(), idx);
+    }
+
+    /// 【P8】清该 Tree 的全端选中覆盖（数据集重建后由 revalidate 调用前的重置入口；
+    /// 各端无覆盖即自动跟随全局 operator 选中）。
+    pub fn reset_tree_selection_all(&mut self, name: &str) {
+        for p in self.sink_view_states.values_mut() {
+            p.tree_selected.remove(name);
+            p.tree_selected_idx.remove(name);
+        }
+    }
+
+    /// 【P8】数据集重建后：全端该 Tree 的选中覆盖按新数据集重新解析 —— 每端保留自己的
+    /// 选中（id 仍存在 → 原位/原地 idx；失效 → select_id 同款契约回退可见项）。
+    /// 无覆盖端不写（自动跟随调用方已解析好的全局选中）。与 reset_*_all 同款直写实现，
+    /// 不经 active_sink（@update 在 pass 外处理，改 active_sink 反而污染后续帧前状态）。
+    pub fn revalidate_tree_selection_all(&mut self, name: &str) {
+        let resolved: Vec<(u64, Option<String>, usize)> = {
+            let Some(Component::Tree(t)) = self.components.get(name) else { return };
+            let mut out = Vec::new();
+            for (sid, p) in &self.sink_view_states {
+                let Some(ov) = p.tree_selected.get(name) else { continue };
+                let cur_idx = p.tree_selected_idx.get(name).copied().unwrap_or(0);
+                let (nid, nidx) = match ov {
+                    Some(id) => t.resolve_selection(id, cur_idx),
+                    None => (None, cur_idx), // 显式空选端保持空选
+                };
+                out.push((*sid, nid, nidx));
+            }
+            out
+        };
+        for (sid, nid, nidx) in resolved {
+            if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                p.tree_selected.insert(name.to_string(), nid);
+                p.tree_selected_idx.insert(name.to_string(), nidx);
+            }
         }
     }
 
@@ -1006,15 +1138,17 @@ impl Engine {
         let (_, content_h) = crate::layout::content_size(rect, *border);
         let max_rows = content_h as usize;
         let old_v = self.tree_v_scroll_of(tree_name);
-        let mut new_v: Option<usize> = None;
-        if let Some(Component::Tree(t)) = self.components.get_mut(tree_name) {
-            new_v = Some(crate::ui::calc_scroll_offset(
-                t.selected_idx,
+        // 【P8】基准行取本端生效选中（原读 t.selected_idx 全局字段）
+        let (_, sel_idx) = self.tree_selection_of(tree_name);
+        let new_v = match self.components.get(tree_name) {
+            Some(Component::Tree(t)) => Some(crate::ui::calc_scroll_offset(
+                sel_idx,
                 t.visible_ids.len(),
                 max_rows,
                 old_v,
-            ));
-        }
+            )),
+            _ => None,
+        };
         if let Some(nv) = new_v {
             self.set_tree_v_scroll(tree_name, nv);
         }
@@ -1064,20 +1198,40 @@ impl Engine {
     pub fn precalculate_auto_sizes(&mut self, term_width: u16, term_height: u16) {
         let mut next_overrides = std::collections::HashMap::new();
 
+        // 【P10】视图加载态/内容行数快照 = 本端槽（内容已 per-sink），一次预取供 scan/冻结用
+        let view_snap: std::collections::HashMap<String, (bool, usize)> = self.components.iter().filter_map(|(n, c)| {
+            if let Component::View(v) = c {
+                let (loading, lines) = match self.view_slot_of(self.active_sink, n) {
+                    Some(s) => (s.is_loading, match &s.content {
+                        crate::app::view::ViewContent::Text(t) => t.lines().count(),
+                        _ => 1,
+                    }),
+                    None => (v.is_loading, v.total_lines()),
+                };
+                Some((n.clone(), (loading, lines)))
+            } else { None }
+        }).collect();
+
         // 1. 扫描布局树，为非加载中的节点计算最新高度
+        // 【P9】浮层跳过 Auto 重拟合：拖拽收尾（float_pct/runtime_rect_override 已设）=
+        // 几何被用户钉死，重排时再按内容钳高会把拖好的窗口弹回（单端浮窗拖拽释放跳变病根）。
+        // 浮层几何改由 float_pct 四元组全权驱动（x/y/w/h），attach 异尺寸按比例收敛；
+        // 未拖过的层不受影响（Auto 自适应语义保持）。
         for layer in &self.layout_layers {
-            Self::scan_auto_nodes(&layer.root, &self.components, term_height, &mut next_overrides);
+            if layer.float_pct.is_some() || layer.runtime_rect_override.is_some() {
+                continue;
+            }
+            Self::scan_auto_nodes(&layer.root, &self.components, term_height, &mut next_overrides, &view_snap);
         }
 
-        // 2. 【冻结魔法】对于正在加载中的视图，如果上一帧有高度，直接继承过来！
-        // 这样在异步加载的零点几秒内，窗口尺寸纹丝不动，消灭闪烁。
         // 2. 【冻结魔法】对于正在加载中的视图，如果上一帧有高度，直接继承过来！
         // 这样在异步加载的零点几秒内，窗口尺寸纹丝不动，消灭闪烁。
         let prev = self.auto_overrides.remove(&(term_width, term_height)).unwrap_or_default();
         for (name, size) in &prev {
             if !next_overrides.contains_key(name) {
-                if let Some(Component::View(v)) = self.components.get(name) {
-                    if v.is_loading {
+                if let Some(Component::View(_)) = self.components.get(name) {
+                    // 【P10】冻结判定读本端槽快照（原共享 v.is_loading）
+                    if view_snap.get(name).map(|s| s.0).unwrap_or(false) {
                         // 【修复】恢复正确的 match 语法，不要用 if let Some(h) = size
                         let clamped_size = match size {
                             layout::WindowSize::Absolute(h) => {
@@ -1098,7 +1252,8 @@ impl Engine {
         node: &layout::LayoutNode,
         components: &std::collections::HashMap<String, Component>,
         term_height: u16,
-        overrides: &mut std::collections::HashMap<String, layout::WindowSize>
+        overrides: &mut std::collections::HashMap<String, layout::WindowSize>,
+        view_snap: &std::collections::HashMap<String, (bool, usize)>,
     ) {
         match node {
             layout::LayoutNode::Window { name, size, .. } => {
@@ -1106,21 +1261,13 @@ impl Engine {
 
                     // 【核心防御】如果视图正在加载，直接跳过，不生成新高度
                     // 让外层逻辑把上一帧的高度继承过来
-                    let is_loading = if let Some(Component::View(v)) = components.get(name) {
-                        v.is_loading
-                    } else {
-                        false
-                    };
+                    // 【P10】加载态/内容行数读预取的本端槽快照（原共享 v.is_loading / v.content）
+                    let is_loading = view_snap.get(name).map(|s| s.0).unwrap_or(false);
 
                     if !is_loading {
                         let content_lines = match components.get(name) {
-                            Some(Component::View(v)) => {
-                                match &v.content {
-                                    crate::app::view::ViewContent::Text(text) => {
-                                        if text.is_empty() { *fallback as usize } else { text.lines().count() }
-                                    }
-                                    _ => *fallback as usize,
-                                }
+                            Some(Component::View(_)) => {
+                                view_snap.get(name).map(|s| s.1).unwrap_or(*fallback as usize)
                             }
                             Some(Component::Tree(t)) => {
                                 if t.visible_ids.is_empty() {
@@ -1140,23 +1287,28 @@ impl Engine {
             }
             layout::LayoutNode::Container { children, .. } => {
                 for child in children {
-                    Self::scan_auto_nodes(child, components, term_height, overrides);
+                    Self::scan_auto_nodes(child, components, term_height, overrides, view_snap);
                 }
             }
         }
     }
     // 【新增】提取：获取当前活动的 Tree 名称
+    // 【P8】读本端生效焦点（本地覆盖 || 全局）；非 Tree 焦点端回退主树 —— 与旧全局语义同构，
+    // 双端各自聚焦不同树时各取各树（flush/emit 均在 sink pass 内跑，active_sink 正确）。
     fn get_active_tree_name(&self) -> Option<String> {
-        match &self.focus.current {
-            Focus::Component(n) if matches!(self.components.get(n), Some(Component::Tree(_))) => Some(n.clone()),
+        match self.effective_focused_view() {
+            Some(n) if matches!(self.components.get(&n), Some(Component::Tree(_))) => Some(n),
             _ => self.focus.main_tree_name.clone(),
         }
     }
 
     // 【新增】提取：获取目标的 ids 和 paths 字符串
+    // 【P8】选中读本端生效选中（原读 t.get_selected_entity 全局字段）：
+    // 本端回车/确认/emit 载荷里的 {ids}/{paths} 来自本端自己选中的实体。
     fn get_target_strings(&self, tree_name: &str) -> (String, String) {
         if let Some(Component::Tree(t)) = self.components.get(tree_name) {
-            let sel = t.get_selected_entity();
+            let (sel_id, _) = self.tree_selection_of(tree_name);
+            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
             // 【清理】不再检查 marked_ids，直接用 selected
             let entities: Vec<&crate::protocol::Entity> = sel.map(|e| vec![e]).unwrap_or_default();
 
@@ -1187,7 +1339,9 @@ impl Engine {
 
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                    let sel = t.get_selected_entity().cloned();
+                    // 【P8】选中读本端生效选中（原读 t.get_selected_entity 全局字段）
+                    let (sel_id, _) = self.tree_selection_of(&tree_name);
+                    let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id)).cloned();
                     let (ids, paths) = self.get_target_strings(&tree_name);
                     (sel, ids, paths)
                 } else {
@@ -1242,7 +1396,12 @@ impl Engine {
             self.get_target_strings(&tree_name)
         };
         let key = (tree_name, current_id, ids_str, paths_str);
-        if Some(&key) == self.signals.last_emitted_select_key.as_ref() { return; }
+        // 【P8】去重键随投影分桶：双端各自选中互不吞并（共享单键会逐帧翻转 → select 洪泛）
+        let dup = match self.signals.last_emitted_select_key.get(&self.active_sink) {
+            Some(Some(prev)) => prev == &key,
+            _ => false,
+        };
+        if dup { return; }
 
         let now = Instant::now();
         let ready = self.signals.last_emit.get("select")
@@ -1251,7 +1410,7 @@ impl Engine {
         if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
 
         if self.emit("select", term_width, term_height) {
-            self.signals.last_emitted_select_key = Some(key);
+            self.signals.last_emitted_select_key.insert(self.active_sink, Some(key));
         }
     }
 
@@ -1267,12 +1426,15 @@ impl Engine {
     }
 
     pub fn get_selected_entity(&self) -> Option<&crate::protocol::Entity> {
-        let name = match &self.focus.current {
-            Focus::Component(n) => n,
-            Focus::None => self.focus.main_tree_name.as_ref()?,
+        // 【P8】生效焦点树 + 本端生效选中：无覆盖端逐位回到旧全局行为；
+        // 语义同构保持 —— 非 Tree 焦点端不回退主树（原样），无焦点端回退主树（原样）。
+        let name = match self.effective_focused_view() {
+            Some(n) => n,
+            None => self.focus.main_tree_name.as_ref()?.clone(),
         };
-        if let Some(Component::Tree(t)) = self.components.get(name) {
-            return t.get_selected_entity();
+        if let Some(Component::Tree(t)) = self.components.get(&name) {
+            let (sel_id, _) = self.tree_selection_of(&name);
+            return sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
         }
         None
     }
@@ -1372,14 +1534,16 @@ impl Engine {
             // 1. 重新加载 Tree 数据源
             self.trigger_reload();
             // 2. 清空 View 缓存
-            for comp in self.components.values_mut() {
-                if let Component::View(v) = comp {
-                    v.cached_entity_id = None;
+            // 【P10】缓存清所有端槽（operator 面全局刷新语义保持）
+            for p in self.sink_view_states.values_mut() {
+                for slot in p.view_data.values_mut() {
+                    slot.cached_entity_id = None;
                 }
             }
             // 3. 刷新 View 内容
-            if let Focus::Component(tree_name) = &self.focus.current.clone() {
-                let tree_name = tree_name.clone();
+            // 【P10】读本端生效焦点（原全局 focus.current）：静默脚本完成后的刷新落到
+            // 操作端聚焦的树（P9 生效层语义同款收口，多端不串刷）
+            if let Some(tree_name) = self.effective_focused_view() {
                 self.broadcast_selection_changed(&tree_name, columns, rows);
             }
             self.mark_all_dirty();
@@ -1397,6 +1561,20 @@ impl Engine {
             }
         }
         self.mark_all_dirty();
+    }
+
+    /// 【P10/E】交互式命令退出后的统一刷新（前台与 attach 客户端共用）：
+    /// 重载数据源 + 清所有端视图槽缓存 + 刷新本端生效焦点树的视图。
+    pub fn post_interactive_refresh(&mut self, columns: u16, rows: u16) {
+        self.trigger_reload();
+        for p in self.sink_view_states.values_mut() {
+            for slot in p.view_data.values_mut() {
+                slot.cached_entity_id = None;
+            }
+        }
+        if let Some(tree_name) = self.effective_focused_view() {
+            self.broadcast_selection_changed(&tree_name, columns, rows);
+        }
     }
 
     /// 清理过期的状态栏临时消息
@@ -1420,13 +1598,15 @@ impl Engine {
 
     /// 统一接收并处理异步视图更新，收口 main.rs 的零散逻辑
     pub fn process_async_view_updates(&mut self, columns: u16, rows: u16) {
-        while let Ok((view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
-            if let Some(Component::View(v)) = self.components.get_mut(&view_name) {
-                v.is_loading = false;
-                if v.cached_entity_id == target_id {
+        while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
+            // 【P10】结果写回"发起端"的槽（内容随端独立）；过期结果由 cached 比对丢弃
+            let accepted = {
+                let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                slot.is_loading = false;
+                if slot.cached_entity_id != target_id { false } else {
 
                     // 【修复】检测内容是否真的改变了，防止相同图片重复渲染导致卡顿！
-                    let changed = match &v.content {
+                    let changed = match &slot.content {
                         crate::app::view::ViewContent::Graphic(old_bytes) => {
                             if is_graphic {
                                 // 对比新旧字节流，只有不一样才重绘
@@ -1440,33 +1620,37 @@ impl Engine {
 
                     if changed {
                         // 【修复缺失的代码】在这里检测是否从图片切换到了非图片
-                        let was_graphic = matches!(v.content, crate::app::view::ViewContent::Graphic(_));
+                        let was_graphic = matches!(slot.content, crate::app::view::ViewContent::Graphic(_));
                         let will_be_graphic = is_graphic;
 
                         if was_graphic && !will_be_graphic {
-                            v.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
+                            slot.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
                         }
 
-                        v.content = if is_graphic {
+                        slot.content = if is_graphic {
                             crate::app::view::ViewContent::Graphic(content_bytes)
                         } else {
                             let text = String::from_utf8_lossy(&content_bytes).to_string();
                             crate::app::view::ViewContent::Text(text)
                         };
-                        v.graphic_dirty = true; // 只有真正改变时才标记 dirty
+                        slot.graphic_dirty = true; // 只有真正改变时才标记 dirty
                     }
-                    // 【S6】原 v.scroll_offset = 0：内容变更 → 所有投影的滚动归零
-                    self.reset_view_scroll_all(&view_name);
-                    self.mark_dirty(&view_name);
+                    true
                 }
+            };
+            if accepted {
+                // 【S6→P10】内容变更只发生在本端槽 → 只归零本端滚动（原全投影归零）
+                self.reset_view_scroll_active(&view_name);
+                self.mark_dirty(&view_name);
             }
         }
 
         // 如果之前有因加载中而被挂起的更新，现在重新触发
+        // 【P10】挂起项按 (端, 视图) 记账；重触发仍走活动端上下文（与旧单次广播口径一致）
         if !self.pending_view_reload.is_empty() {
             self.pending_view_reload.clear();
-            if let Focus::Component(tree_name) = &self.focus.current.clone() {
-                let tree_name = tree_name.clone(); // 【修复】提前 clone，释放不可变借用
+            // 【P10】读本端生效焦点（原全局 focus.current）
+            if let Some(tree_name) = self.effective_focused_view() {
                 self.broadcast_selection_changed(&tree_name, columns, rows);
             }
         }

@@ -34,9 +34,12 @@ impl Engine {
             }
         }
         self.focus.current = Focus::Component(name.to_string());
-        // 【P7】operator 覆盖生效（@focus / 图层显隐自动聚焦 / 焦点恢复）：清所有投影的
-        // 本地焦点覆盖，全端回到 operator 焦点。本地覆盖只由"本端自己的点击/导航"写入。
-        for p in self.sink_view_states.values_mut() {
+        // 【P7→P11】operator 覆盖生效（@focus / 图层显隐自动聚焦 / 焦点恢复）：只清"当前
+        // 操作端"（active_sink）的本地焦点覆盖。原实现清所有投影 —— 共享会话（screen -x
+        // 模型）里 A 端刚 TAB/点击选好的焦点，会被 B 端按 f/z/' 开关浮层时的 set_focus
+        // 一并抹掉（跨端焦点抢夺）。前台单端行为逐位不变：唯一端覆盖被清 → 回到全局焦点，
+        // 与旧语义一致。
+        if let Some(p) = self.sink_view_states.get_mut(&self.active_sink) {
             p.focused = None;
         }
         self.mark_dirty(name);
@@ -79,10 +82,9 @@ impl Engine {
         self.pvs_mut().focused = Some(name.to_string());
         self.mark_dirty(name);
 
-        // 与 set_focus 同款：聚焦 Tree 时挂起选中变化广播，刷新关联 View
-        if let Some(Component::Tree(_)) = self.components.get(name) {
-            self.pending_selection_changed = Some(name.to_string());
-        }
+        // 【P10】不再挂起选中变化广播（原与 set_focus 同款）：本端焦点切换（TAB/图层循环）
+        // 不改变任何选中项 —— 触发 View 刷新会重跑用户的视图脚本、并在脚本重入时误杀运行中
+        // 进程（实测：TAB 切树即弹 reload-hook Err）。选中驱动的刷新仍由 j/k/点击/搜索/加载承担。
 
         for (n, c) in &self.components {
             if matches!(c, Component::StatusBar(_)) {
@@ -272,89 +274,145 @@ impl Engine {
 
     pub fn toggle_expand(&mut self) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.toggle_expand();
-                self.mark_dirty(&focused_name);
-            }
+        // 【P8】生效焦点 + 本端选中；展开/收起是共享逻辑态（动组件 expanded_ids），
+        // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) { return; }
+        let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+        let Some(target_id) = sel_id.clone() else { return }; // 旧语义：无选中 = 无操作
+        let toggled = match self.components.get_mut(&focused_name) {
+            Some(Component::Tree(t)) => t.toggle_expanded(&target_id),
+            _ => false,
+        };
+        if toggled {
+            // 旧 t.toggle_expand 尾部的 select_id(&id)：展开后选中保持该节点（Bug #12 契约）
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) => t.resolve_selection(&target_id, sel_idx),
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
         }
+        self.mark_dirty(&focused_name);
     }
 
     pub fn move_up(&mut self) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.move_up();
-                self.mark_dirty(&focused_name);
-                // move 转移所有权，消灭第二次 clone
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】视图滚动随投影（per-sink 演示态，原 ViewState.scroll_offset）
-                let cur = self.view_scroll_of(&focused_name);
-                self.set_view_scroll(&focused_name, cur.saturating_sub(1));
-                self.mark_dirty(&focused_name);
-            }
+        // 【P8】生效焦点 + 选中随投影：Tree 选中写本端覆盖层（无覆盖端读全局字段，
+        // 逐位等价旧行为）；View 滚动分支为 P6 已迁的 per-sink 演示态（不动）。
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                // 旧 t.move_up 契约：idx==0 或空可见集 = 原样不动（id 不重取）
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
+                    let ni = sel_idx - 1;
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            // move 转移所有权，消灭第二次 clone
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】视图滚动随投影（per-sink 演示态，原 ViewState.scroll_offset）
+            let cur = self.view_scroll_of(&focused_name);
+            self.set_view_scroll(&focused_name, cur.saturating_sub(1));
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn move_down(&mut self) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.move_down();
-                self.mark_dirty(&focused_name);
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】钳制 = 内容总行数（组件逻辑态）- per-sink rect_height，与旧 max_offset_for 同值
-                let total = match self.components.get(&focused_name) {
-                    Some(Component::View(v)) => v.total_lines(), _ => 0
-                };
-                let (_, rect_h) = self.view_rect_of(&focused_name);
-                let cur = self.view_scroll_of(&focused_name);
-                self.set_view_scroll(&focused_name, (cur + 1).min(total.saturating_sub(rect_h as usize)));
-                self.mark_dirty(&focused_name);
-            }
+        // 【P8】同 move_up：生效焦点 + 选中随投影
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                // 旧 t.move_down 契约：已到末行或空可见集 = 原样不动
+                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
+                    let ni = sel_idx + 1;
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】钳制 = 内容总行数（组件逻辑态）- per-sink rect_height，与旧 max_offset_for 同值
+            let total = match self.components.get(&focused_name) {
+                Some(Component::View(v)) => v.total_lines(), _ => 0
+            };
+            let (_, rect_h) = self.view_rect_of(&focused_name);
+            let cur = self.view_scroll_of(&focused_name);
+            self.set_view_scroll(&focused_name, (cur + 1).min(total.saturating_sub(rect_h as usize)));
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn jump_to_top(&mut self) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.jump_to_top();
-                self.mark_dirty(&focused_name);
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】per-sink 演示态
-                self.set_view_scroll(&focused_name, 0);
-                self.mark_dirty(&focused_name);
-            }
+        // 【P8】同 move_up：生效焦点 + 选中随投影（空可见集 = 原样不动，旧 t.jump_to_top 契约）
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
+                    (Some(t.visible_ids[0].clone()), 0)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】per-sink 演示态
+            self.set_view_scroll(&focused_name, 0);
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn jump_to_bottom(&mut self) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                t.jump_to_bottom();
-                self.mark_dirty(&focused_name);
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】per-sink rect_height + 内容总行数现算钳制
-                let total = match self.components.get(&focused_name) {
-                    Some(Component::View(v)) => v.total_lines(), _ => 0
-                };
-                let (_, rect_h) = self.view_rect_of(&focused_name);
-                self.set_view_scroll(&focused_name, total.saturating_sub(rect_h as usize));
-                self.mark_dirty(&focused_name);
-            }
+        // 【P8】同 move_up：生效焦点 + 选中随投影
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
+                    let last = t.visible_ids.len() - 1;
+                    (Some(t.visible_ids[last].clone()), last)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】per-sink rect_height + 内容总行数现算钳制
+            let total = match self.components.get(&focused_name) {
+                Some(Component::View(v)) => v.total_lines(), _ => 0
+            };
+            let (_, rect_h) = self.view_rect_of(&focused_name);
+            self.set_view_scroll(&focused_name, total.saturating_sub(rect_h as usize));
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn select_id(&mut self, tree_name: &str, id: &str) {
         self.last_error = None;
-        if let Some(Component::Tree(t)) = self.components.get_mut(tree_name) {
-            t.select_id(id);
+        // 【P8】选中随投影：解析走 resolve_selection（Bug #12 契约），写入本端覆盖层；
+        // 树不存在时不写覆盖（旧行为 = 不改选中），广播/脏标记副作用原样保留。
+        let resolved = match self.components.get(tree_name) {
+            Some(Component::Tree(t)) => {
+                let (_, cur_idx) = self.tree_selection_of(tree_name);
+                Some(t.resolve_selection(id, cur_idx))
+            }
+            _ => None,
+        };
+        if let Some((new_id, new_idx)) = resolved {
+            self.set_tree_selection(tree_name, new_id, new_idx);
         }
         self.pending_selection_changed = Some(tree_name.to_string());
         self.mark_dirty(tree_name);
@@ -362,53 +420,62 @@ impl Engine {
 
     pub fn move_up_n(&mut self, n: usize) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                for _ in 0..n {
-                    if t.selected_idx > 0 {
-                        t.selected_idx -= 1;
-                        t.selected_id = Some(t.visible_ids[t.selected_idx].clone());
-                    } else { break; }
+        // 【P8】同 move_up；n 步循环在 idx==0 处截停 = saturating_sub 同值
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
+                    let ni = sel_idx.saturating_sub(n);
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
                 }
-                self.mark_dirty(&focused_name);
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】per-sink 演示态
-                let cur = self.view_scroll_of(&focused_name);
-                self.set_view_scroll(&focused_name, cur.saturating_sub(n));
-                self.mark_dirty(&focused_name);
-            }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】per-sink 演示态
+            let cur = self.view_scroll_of(&focused_name);
+            self.set_view_scroll(&focused_name, cur.saturating_sub(n));
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn move_down_n(&mut self, n: usize) {
         self.last_error = None;
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                for _ in 0..n {
-                    if t.selected_idx < t.visible_ids.len().saturating_sub(1) {
-                        t.selected_idx += 1;
-                        t.selected_id = Some(t.visible_ids[t.selected_idx].clone());
-                    } else { break; }
+        // 【P8】同 move_down；n 步循环在末行截停 = min(len-1) 同值
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (new_id, new_idx) = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
+                    let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
                 }
-                self.mark_dirty(&focused_name);
-                self.pending_selection_changed = Some(focused_name);
-            } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-                // 【S6】per-sink rect_height + 内容总行数现算钳制
-                let total = match self.components.get(&focused_name) {
-                    Some(Component::View(v)) => v.total_lines(), _ => 0
-                };
-                let (_, rect_h) = self.view_rect_of(&focused_name);
-                let cur = self.view_scroll_of(&focused_name);
-                self.set_view_scroll(&focused_name, (cur + n).min(total.saturating_sub(rect_h as usize)));
-                self.mark_dirty(&focused_name);
-            }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.mark_dirty(&focused_name);
+            self.pending_selection_changed = Some(focused_name);
+        } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
+            // 【S6】per-sink rect_height + 内容总行数现算钳制
+            let total = match self.components.get(&focused_name) {
+                Some(Component::View(v)) => v.total_lines(), _ => 0
+            };
+            let (_, rect_h) = self.view_rect_of(&focused_name);
+            let cur = self.view_scroll_of(&focused_name);
+            self.set_view_scroll(&focused_name, (cur + n).min(total.saturating_sub(rect_h as usize)));
+            self.mark_dirty(&focused_name);
         }
     }
 
     pub fn apply_search(&mut self, query: &str, term_width: u16, term_height: u16) {
-        if let Focus::Component(focused_name) = self.focus.current.clone() {
-            if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
+        // 【P8】生效焦点；search_query 沿用旧共享语义（组件字段，本步不动），
+        // 搜索后的选中落本端覆盖层（打字的这端选中跳到首条可见项，他端选中保持）。
+        let Some(focused_name) = self.effective_focused_view() else { return };
+        let sel: Option<(Option<String>, usize)> = match self.components.get_mut(&focused_name) {
+            Some(Component::Tree(t)) => {
                 if query.is_empty() {
                     t.search_query = None;
                 } else {
@@ -417,30 +484,36 @@ impl Engine {
                 t.rebuild_visible_ids();
 
                 if !t.visible_ids.is_empty() {
-                    t.selected_idx = 0;
-                    t.selected_id = Some(t.visible_ids[0].clone());
+                    Some((Some(t.visible_ids[0].clone()), 0))
                 } else {
-                    t.selected_idx = 0;
-                    t.selected_id = None;
+                    Some((None, 0))
                 }
-
-                // NLL 会在 t 不再使用后自动释放 &mut self.components 的借用
-                self.broadcast_selection_changed(&focused_name, term_width, term_height);
-                self.emit_select_if_changed(term_width, term_height);
-                self.mark_dirty(&focused_name);
             }
+            _ => None,
+        };
+        if let Some((id, idx)) = sel {
+            self.set_tree_selection(&focused_name, id, idx);
         }
+
+        // NLL 会在 t 不再使用后自动释放 &mut self.components 的借用
+        self.broadcast_selection_changed(&focused_name, term_width, term_height);
+        self.emit_select_if_changed(term_width, term_height);
+        self.mark_dirty(&focused_name);
     }
     // 【新增】针对指定组件进行滚动，而非当前焦点组件
+    // 【P8】鼠标滚轮在 pass 内处理（active_sink 正确）：Tree 分支的选中移动随投影落覆盖层
     pub fn scroll_target_up(&mut self, name: &str, n: usize) {
         self.last_error = None;
-        if let Some(Component::Tree(t)) = self.components.get_mut(name) {
-            for _ in 0..n {
-                if t.selected_idx > 0 {
-                    t.selected_idx -= 1;
-                    t.selected_id = Some(t.visible_ids[t.selected_idx].clone());
-                } else { break; }
-            }
+        if matches!(self.components.get(name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(name);
+            let (new_id, new_idx) = match self.components.get(name) {
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
+                    let ni = sel_idx.saturating_sub(n);
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(name, new_id, new_idx);
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
@@ -453,13 +526,16 @@ impl Engine {
 
     pub fn scroll_target_down(&mut self, name: &str, n: usize) {
         self.last_error = None;
-        if let Some(Component::Tree(t)) = self.components.get_mut(name) {
-            for _ in 0..n {
-                if t.selected_idx < t.visible_ids.len().saturating_sub(1) {
-                    t.selected_idx += 1;
-                    t.selected_id = Some(t.visible_ids[t.selected_idx].clone());
-                } else { break; }
-            }
+        if matches!(self.components.get(name), Some(Component::Tree(_))) {
+            let (sel_id, sel_idx) = self.tree_selection_of(name);
+            let (new_id, new_idx) = match self.components.get(name) {
+                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
+                    let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
+                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                }
+                _ => (sel_id, sel_idx),
+            };
+            self.set_tree_selection(name, new_id, new_idx);
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
@@ -486,9 +562,9 @@ impl Engine {
     ) {
         self.last_error = None;
 
-        let focused_name = match &self.focus.current {
-            Focus::Component(n) => n.clone(),
-            Focus::None => return,
+        let focused_name = match self.effective_focused_view() {
+            Some(n) => n,
+            None => return,
         };
 
         // 与 WindowRenderer::content_height() 同源：rect.height - 边框纵向开销
@@ -508,13 +584,16 @@ impl Engine {
             Some(Component::View(v)) => v.total_lines(), _ => 0
         };
 
+        // 【P8】基准行取本端生效选中（components 借用前取，避免借用交叉）；选中随投影写覆盖层
+        let (_, eff_sel_idx) = self.tree_selection_of(&focused_name);
+        let mut new_sel: Option<(Option<String>, usize)> = None;
         let mut new_tree_v: Option<usize> = None;
         if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
             let len = t.visible_ids.len();
             if len == 0 { return; }
 
             let max_offset = len.saturating_sub(content_h);
-            let base = t.selected_idx.min(len - 1);
+            let base = eff_sel_idx.min(len - 1);
             let new_idx = if up {
                 base.saturating_sub(half)
             } else {
@@ -526,8 +605,7 @@ impl Engine {
                 old_tree_v.saturating_add(half).min(max_offset)
             };
 
-            t.selected_idx = new_idx;
-            t.selected_id = Some(t.visible_ids[new_idx].clone());
+            new_sel = Some((Some(t.visible_ids[new_idx].clone()), new_idx));
             // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
             new_tree_v = Some(crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate));
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -542,6 +620,9 @@ impl Engine {
             return;
         }
 
+        if let Some((nid, nidx)) = new_sel {
+            self.set_tree_selection(&focused_name, nid, nidx);
+        }
         if let Some(nv) = new_tree_v {
             self.set_tree_v_scroll(&focused_name, nv);
         }

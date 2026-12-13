@@ -24,10 +24,48 @@ pub struct ViewState {
     pub no_focus: bool,
     pub graphic_dirty: bool,
     pub needs_graphic_clear: bool,
-
-    // 【修改】统一使用 PID (u32) 方案，干净利落
-    pub child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
     pub keymap: String,
+}
+
+/// 【P10】per-sink 视图内容槽：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立，
+/// 随 ProjectionViewState.view_data 存储。ViewState.content 等同名共享字段退化为
+/// "渲染期换入换出的草稿区"（ui::render_all 每帧与活动端槽零拷贝 swap，见水合注释）。
+#[derive(Debug)]
+pub struct ViewSlot {
+    pub content: ViewContent,
+    pub cached_entity_id: Option<String>,
+    pub is_loading: bool,
+    pub graphic_dirty: bool,
+    pub needs_graphic_clear: bool,
+    pub child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+}
+
+impl Default for ViewSlot {
+    fn default() -> Self {
+        Self {
+            content: ViewContent::Empty,
+            cached_entity_id: None,
+            is_loading: false,
+            graphic_dirty: false,
+            needs_graphic_clear: false,
+            child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl ViewSlot {
+    /// 种子克隆：新端懒初始化复制前台槽内容（内容 clone 一次可接受），
+    /// child_pid 换新 Arc —— 子进程归属绝不跨端共享，杀进程互不波及。
+    pub fn seed_clone(&self) -> Self {
+        Self {
+            content: self.content.clone(),
+            cached_entity_id: self.cached_entity_id.clone(),
+            is_loading: self.is_loading,
+            graphic_dirty: self.graphic_dirty,
+            needs_graphic_clear: self.needs_graphic_clear,
+            child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
 }
 
 impl ViewState {

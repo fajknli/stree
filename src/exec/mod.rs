@@ -127,14 +127,37 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>) -> std::io::Result<String> {
         .args(&parts[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped()) // 【P11】原来 stderr 直接丢弃 —— "退出码非零: Some(2)" 无法定位
         .output()?;
 
     if !output.status.success() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("reload-hook 退出码非零: {:?}", output.status.code())
-        ));
+        // 【P11】报错带上命令与 stderr 尾部：之前只有退出码，排障只能靠猜
+        // （实测案例：脚本 dot-source _common.sh 时 `: > mark_pool` 落在被删目录上，
+        //   dash 特殊内建重定向失败 → 整脚本 exit 2，stderr 第一行就写着病因）。
+        // 状态栏空间有限：错误串整体截到 300 字符。
+        let mut msg = format!("reload-hook 退出码非零: {:?} (cmd: {})", output.status.code(), cmd);
+        let err_tail: String = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let err_tail = err_tail.trim();
+        if !err_tail.is_empty() {
+            msg.push_str(&format!(" — stderr: {}", err_tail));
+        }
+        if msg.len() > 300 {
+            // 状态栏一行放不下；按字符边界截，避免多字节中文被切出 panic
+            let mut cut = 297;
+            while cut > 0 && !msg.is_char_boundary(cut) { cut -= 1; }
+            msg.truncate(cut);
+            msg.push_str("...");
+        }
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, msg));
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).to_string())

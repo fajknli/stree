@@ -5,7 +5,7 @@ pub mod renderer;
 pub mod tree_view;
 pub mod buffer;
 
-use crate::app::{Component, Engine, Focus};
+use crate::app::{Component, Engine}; // 【P7】Focus 移除：焦点高亮改走 effective_focused_view（P8 选中同）
 use crate::app::view::ViewContent; // 【新增】引入枚举
 use crate::layout::{WindowRect, BorderStyle};
 use crossterm::style::Color;
@@ -119,12 +119,45 @@ impl Default for TextStyle {
 }
 
 pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
+    // 【S6】声明本帧活动投影（原 impl 内逻辑前置：【P10】水合必须在 active_sink 就位后进行）
+    ctx.engine.active_sink = sink.sink_id();
+
+    // 【P10】per-sink 视图内容水合：本端槽 ↔ 共享草稿字段零拷贝 swap —— 渲染管线照旧
+    // 读写 ViewState.content/graphic_dirty/needs_graphic_clear，帧尾换回本端槽。
+    // 本端缺槽时 hydrate 已懒种子（复制前台槽）。渲染体带 ? 提前返回也必须换回 →
+    // 拆 render_all_impl 包裹，换回无条件执行。
+    let mut view_scratch = ctx.engine.hydrate_view_scratch();
+    for (name, comp) in ctx.engine.components.iter_mut() {
+        if let Component::View(v) = comp {
+            if let Some(s) = view_scratch.get_mut(name) {
+                std::mem::swap(&mut v.content, &mut s.content);
+                std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
+                std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
+            }
+        }
+    }
+    let r = render_all_impl(ctx, sink, all_rects, out);
+    for (name, comp) in ctx.engine.components.iter_mut() {
+        if let Component::View(v) = comp {
+            if let Some(s) = view_scratch.get_mut(name) {
+                std::mem::swap(&mut v.content, &mut s.content);
+                std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
+                std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
+            }
+        }
+    }
+    ctx.engine.stash_view_scratch(view_scratch);
+    r
+}
+
+fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
     let sink_size = sink.term_size();
     let term_width = sink_size.columns as usize;
     let term_height = sink_size.rows as usize;
 
     // 【S6】声明本帧活动投影：per-sink 演示态（滚动/矩形）随 sink.sink_id 走。
     // v1 单 sink id=0；Phase 2 多投影逐 sink 调 render_all 时天然 per-projection。
+    // 【P10】已在包裹层赋值（水合依赖），此处保留为幂等声明。
     ctx.engine.active_sink = sink.sink_id();
 
     // 【S5】force_full 两个来源：Engine.needs_relayout（布局真相/脏标记，原 prev_rects.clear() 语义）
@@ -188,6 +221,8 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         // 【P7】h_scroll 与焦点同样随投影（本地覆盖 || 全局）
         let sink_tree_h = ctx.engine.tree_h_scroll_of(&rendering_name);
         let sink_view_h = ctx.engine.view_h_scroll_of(&rendering_name);
+        // 【P8】选中随投影（本端覆盖 || 全局组件字段）：渲染高亮行读本端生效选中
+        let (sink_tree_sel, _) = ctx.engine.tree_selection_of(&rendering_name);
 
         // 【P7】焦点高亮读本端生效焦点（本地覆盖 || 全局）：双端各自聚焦互不抢框。
         // 必须在 components 可变借用之前取值 —— effective_focused_view 是 &self 全引擎
@@ -215,7 +250,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
         if let Some(comp) = comp_opt {
             match comp {
                 Component::Tree(t) => {
-                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, is_focused, &ctx.engine.ui_theme)?;
+                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, sink_tree_sel.as_deref(), is_focused, &ctx.engine.ui_theme)?;
                 }
                 Component::View(v) => {
                     render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
@@ -318,6 +353,7 @@ fn render_tree_comp(
     style_engine: &crate::style::StyleEngine,
     scroll_offset: usize,
     h_scroll: usize,
+    selected_id: Option<&str>,
     is_focused: bool,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
@@ -326,7 +362,8 @@ fn render_tree_comp(
     // scroll_half_page）与主循环渲染前（Engine::recalc_all_tree_scrolls）。
     // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 t.v_scroll 字段）。
     // 【P7】h_scroll 同样由 render_all 按 per-sink 演示态传入（原读 t.h_scroll 字段）。
-    let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, h_scroll, is_focused, ui_theme)?;
+    // 【P8】selected_id 由 render_all 按 per-sink 生效选中传入（原读 t.selected_id 字段）。
+    let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, h_scroll, selected_id, is_focused, ui_theme)?;
     for i in drawn as u16..max_rows as u16 { renderer.clear_row(i)?; }
     Ok(())
 }

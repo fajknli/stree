@@ -44,24 +44,30 @@ impl Engine {
         m.clear();
 
         // --- 1. 树拓扑与图谱层 ---
-        if let Some(t) = self.get_focused_tree_state() {
-            let sel = t.get_selected_entity();
+        // 【P8】生效焦点树 + 本端生效选中（原 get_focused_tree_state 全局焦点 + 组件字段）
+        let tree_state = self.get_active_tree_name().and_then(|tn| {
+            self.components.get(&tn).map(|c| (tn, c))
+        });
+        if let Some((tn, Component::Tree(t))) = tree_state {
+            let (sel_id, sel_idx) = self.tree_selection_of(&tn);
+            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
             m.insert("visible".into(), t.visible_ids.len().to_string());
             m.insert("total".into(), t.dataset.entities.len().to_string());
             m.insert("expanded".into(), t.expanded_ids.len().to_string());
             m.insert("roots".into(), t.root_tree.len().to_string());
             m.insert("relations".into(), t.dataset.relations.len().to_string());
-            m.insert("idx".into(), (t.selected_idx + 1).to_string());
-            m.insert("depth".into(), t.visible_depths.get(t.selected_idx).map(|d| d.to_string()).unwrap_or_else(|| "0".into()));
+            m.insert("idx".into(), (sel_idx + 1).to_string());
+            m.insert("depth".into(), t.visible_depths.get(sel_idx).map(|d| d.to_string()).unwrap_or_else(|| "0".into()));
             m.insert("search".into(), t.search_query.clone().unwrap_or_default());
-            m.insert("id".into(), t.selected_id.clone().unwrap_or_default());
+            m.insert("id".into(), sel_id.clone().unwrap_or_default());
             m.insert("display".into(), sel.map(|e| e.display.clone()).unwrap_or_default());
             m.insert("path".into(), sel.map(|e| e.path.clone()).unwrap_or_default());
             m.insert("tags".into(), sel.map(|e| e.tags.clone()).unwrap_or_default());
             m.insert("trees".into(), self.components.values().filter(|c| matches!(c, Component::Tree(_))).count().to_string());
             m.insert("markable".into(), if t.markable { "Y" } else { "N" }.into());
-            // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影
-            let tree_key = match &self.focus.current { Focus::Component(n) => n.clone(), _ => String::new() };
+            // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影；
+            // 【P8】树定位键统一用生效树名（原 match focus.current）
+            let tree_key = tn;
             m.insert("scroll_v".into(), self.sink_view_states.get(&self.active_sink)
                 .and_then(|p| p.tree_v_scroll.get(&tree_key)).copied().unwrap_or(0).to_string());
             m.insert("scroll_h".into(), self.tree_h_scroll_of(&tree_key).to_string());

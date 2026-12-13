@@ -20,14 +20,25 @@ impl Engine {
                     p = p.replace(&format!("{{stree_var_{}}}", k), v);
                 }
 
-                if let Some(tree) = self.get_focused_tree_state() {
-                    // 计算真实目标数量：引擎不再持有 marked_ids，直接用选中项回退
-                    let target_count = if tree.selected_id.is_some() { 1 } else { 0 };
-                    p = p.replace("{stree_targets}", &target_count.to_string());
-                    p = p.replace("{stree_marked}", "0"); // 引擎无知于标记
-                    p = p.replace("{stree_idx}", &(tree.selected_idx + 1).to_string());
-                    p = p.replace("{stree_total}", &tree.dataset.entities.len().to_string());
-                    p = p.replace("{stree_visible}", &tree.visible_ids.len().to_string());
+                // 【P8】生效焦点树 + 本端生效选中（原 get_focused_tree_state 全局焦点 + 组件字段）：
+                // 输入框提示语的 {stree_idx}/{stree_targets} 随本端选中走
+                if let Some(tree_name) = self.get_active_tree_name() {
+                    if let Some(Component::Tree(tree)) = self.components.get(&tree_name) {
+                        let (sel_id, sel_idx) = self.tree_selection_of(&tree_name);
+                        // 计算真实目标数量：引擎不再持有 marked_ids，直接用选中项回退
+                        let target_count = if sel_id.is_some() { 1 } else { 0 };
+                        p = p.replace("{stree_targets}", &target_count.to_string());
+                        p = p.replace("{stree_marked}", "0"); // 引擎无知于标记
+                        p = p.replace("{stree_idx}", &(sel_idx + 1).to_string());
+                        p = p.replace("{stree_total}", &tree.dataset.entities.len().to_string());
+                        p = p.replace("{stree_visible}", &tree.visible_ids.len().to_string());
+                    } else {
+                        p = p.replace("{stree_targets}", "0");
+                        p = p.replace("{stree_marked}", "0");
+                        p = p.replace("{stree_idx}", "0");
+                        p = p.replace("{stree_total}", "0");
+                        p = p.replace("{stree_visible}", "0");
+                    }
                 } else {
                     p = p.replace("{stree_targets}", "0");
                     p = p.replace("{stree_marked}", "0");
@@ -163,15 +174,15 @@ impl Engine {
         if let Some(template) = template_opt {
             let args = crate::config::split_args(&template);
 
-            let tree_name = match &self.focus.current {
-                crate::app::Focus::Component(n) if matches!(self.components.get(n), Some(Component::Tree(_))) => n.clone(),
-                _ => self.focus.main_tree_name.clone().unwrap_or_default(),
-            };
+            // 【P9】生效树名 + 本端生效选中（原全局 focus.current + t.get_selected_entity）：
+            // 输入提交载荷 {id}/{path}/{window} 来自本端焦点树的本端选中实体
+            let tree_name = self.get_active_tree_name().unwrap_or_default();
 
             // 【重构后】直接调用提取的方法，干净利落！
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                    let sel = t.get_selected_entity().cloned();
+                    let (sel_id, _) = self.tree_selection_of(&tree_name);
+                    let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id)).cloned();
                     let (ids, paths) = self.get_target_strings(&tree_name);
                     (sel, ids, paths)
                 } else {
@@ -181,7 +192,7 @@ impl Engine {
                 (None, String::new(), String::new())
             };
 
-            let window_name = match &self.focus.current { crate::app::Focus::Component(n) => n.clone(), _ => String::new() };
+            let window_name = self.effective_focused_view().unwrap_or_default();
 
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);

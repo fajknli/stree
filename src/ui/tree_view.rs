@@ -10,6 +10,7 @@ pub fn draw_tree_window(
     style_engine: &StyleEngine,
     scroll_offset: usize,
     h_scroll: usize,
+    selected_id: Option<&str>,
     is_focused: bool,
     ui_theme: &UiTheme,
 ) -> std::io::Result<usize> {
@@ -31,7 +32,8 @@ pub fn draw_tree_window(
         let depth = tree.visible_depths[i];
         // 【P2-5】IPC 坏数据防御：entity 不在 dataset 里就跳过该行，避免 panic
         let entity = match tree.dataset.entity_map.get(id) { Some(e) => e, None => continue };
-        let is_selected = tree.selected_id.as_deref() == Some(id.as_str());
+        // 【P8】选中高亮读本端生效选中（render_all 注入，原读 tree.selected_id 全局字段）
+        let is_selected = selected_id == Some(id.as_str());
 
         let mut display = String::with_capacity(depth * 2 + entity.display.len() + 5);
         display.push(' ');

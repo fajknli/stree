@@ -1,5 +1,5 @@
 // src/app/event_handler.rs
-use crate::app::{Component, Engine, Focus, InternalCommand};
+use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
 use crate::layout::{WindowRect, BorderStyle};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind, MouseButton};
@@ -140,7 +140,8 @@ impl Engine {
         // 【S3】鼠标点击/滚轮可能改变 selected_idx/v_scroll，统一重算焦点 Tree。
         // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
         // 幂等，与主循环渲染前的 recalc_all_tree_scrolls 重复调无害。
-        let focused = match &self.focus.current { Focus::Component(n) => Some(n.clone()), _ => None };
+        // 【P9】读本端生效焦点（原全局 focus.current）：与点击写入面同源。
+        let focused = self.effective_focused_view();
         if let Some(name) = focused {
             if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                 self.recalc_tree_scroll(&name, all_rects);
@@ -312,15 +313,17 @@ impl Engine {
             crate::app::input::InputKeyResult::Cancelled => {
                 self.close_overlay(input_name);
                 if self.is_search_input(input_name) {
-                    if let Focus::Component(focused_name) = self.focus.current.clone() {
+                    // 【P8】生效焦点（P7c 双层）；选中落本端覆盖层（原直写组件全局字段）
+                    if let Some(focused_name) = self.effective_focused_view() {
+                        let mut first_id: Option<String> = None;
                         if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
                             if t.search_query.take().is_some() {
                                 t.rebuild_visible_ids();
-                                if !t.visible_ids.is_empty() {
-                                    t.selected_idx = 0;
-                                    t.selected_id = Some(t.visible_ids[0].clone());
-                                }
+                                first_id = t.visible_ids.first().cloned();
                             }
+                        }
+                        if let Some(fid) = first_id {
+                            self.set_tree_selection(&focused_name, Some(fid), 0);
                         }
                         self.pending_selection_changed = Some(focused_name);
                     }
@@ -359,13 +362,20 @@ impl Engine {
         let tree_name = self.get_active_tree_name();
         let tree_comp = tree_name.as_deref().and_then(|n| self.components.get(n));
         let (selected_entity, ids_str, paths_str) = if let Some(Component::Tree(t)) = tree_comp {
-            let (ids, paths) = self.get_target_strings(tree_name.as_deref().unwrap());
-            (t.get_selected_entity(), ids, paths)
+            // 【P9】选中读本端生效选中（原 t.get_selected_entity 全局字段）：P8 后全局层
+            // 只由 operator 写入，键绑定命令载荷 {id}/{path} 再读它会永远命中初始化首项
+            // ——"j/k 高亮在动、命令永远打第一项"的病根。
+            let tn = tree_name.as_deref().unwrap();
+            let (sel_id, _) = self.tree_selection_of(tn);
+            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
+            let (ids, paths) = self.get_target_strings(tn);
+            (sel, ids, paths)
         } else {
             (None, String::new(), String::new())
         };
 
-        let window_name = match &self.focus.current { Focus::Component(n) => n.clone(), Focus::None => String::new() };
+        // 【P9】{window} 占位符读本端生效焦点（原全局 focus.current，与选中同源）
+        let window_name = self.effective_focused_view().unwrap_or_default();
         // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
         let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
         let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &w_str, &h_str, "", None);
@@ -383,7 +393,8 @@ impl Engine {
             self.close_top_overlay();
         } else {
             let mut hid_layer = false;
-            if let Focus::Component(name) = self.focus.current.clone() {
+            // 【P9】读本端生效焦点（原全局 focus.current）：Esc 收起的是用户正看着的那层
+            if let Some(name) = self.effective_focused_view() {
                 if let Some((_, _, _, z)) = all_rects.iter().find(|(_, n, _, _)| n == &name) {
                     if *z > 0 {
                         self.set_layout_visible(&name, false);
@@ -393,18 +404,21 @@ impl Engine {
             }
             if !hid_layer {
                 let mut cleared_search = false;
+                let mut cleared_sels: Vec<(String, String)> = Vec::new(); // 【P8】清搜索后的选中跳首（本端覆盖层，循环后统一写）
                 for (name, comp) in self.components.iter_mut() {
                     if let Component::Tree(t) = comp {
                         if t.search_query.take().is_some() {
                             t.rebuild_visible_ids();
-                            if !t.visible_ids.is_empty() {
-                                t.selected_idx = 0;
-                                t.selected_id = Some(t.visible_ids[0].clone());
+                            if let Some(first) = t.visible_ids.first().cloned() {
+                                cleared_sels.push((name.clone(), first));
                             }
                             self.pending_selection_changed = Some(name.clone());
                             cleared_search = true;
                         }
                     }
+                }
+                for (name, first) in cleared_sels {
+                    self.set_tree_selection(&name, Some(first), 0);
                 }
                 if cleared_search {
                     self.mark_all_dirty();
@@ -516,7 +530,10 @@ impl Engine {
                 }
             }
         }
-        self.window_rect_overrides.remove(&target);
+        // 【P10】保留该窗口的 Absolute2D 物理钉死（拖拽中写入的拖后尺寸）：float_pct 只驱动
+        // "层"画布矩形，窗内 Auto 子窗尺寸仍靠 overrides —— 若清掉，重排时 Auto 落 fallback
+        // （P9 后）或内容钳高（P9 前）→ 释放/点击边框即跳变缩小甚至消失。
+        // 钉死几何优先于自适应；@layout-reset 仍整体清除回规格。
         self.needs_relayout = true;
         self.mark_all_dirty();
     }
@@ -546,11 +563,15 @@ impl Engine {
             if is_press {
                 // 【防线】如果点击的是 nofocus 组件，不夺焦
                 if !self.is_unfocusable(name) {
-                    let old_focus = self.focus.current.clone();
-                    self.focus.current = Focus::Component(name.to_string());
+                    // 【P9】鼠标点击是本端操作：焦点写走 set_focus_for_active_sink（P7 双层写入）。
+                    // 原直写全局 focus.current 绕过覆盖层 —— TAB（写覆盖层）与点击（写全局）
+                    // 各写一层，出现"TAB 视觉切了数据面不切 / 点击数据面切了视觉不切"的双源倒挂。
+                    // 变化判定改读本端生效焦点（覆盖层存在时旧的全局比较会漏判变化）。
+                    let old_eff = self.effective_focused_view();
+                    self.set_focus_for_active_sink(name);
 
-                    if old_focus != self.focus.current {
-                        if let Focus::Component(old_name) = &old_focus {
+                    if old_eff.as_deref() != Some(name.as_str()) {
+                        if let Some(old_name) = &old_eff {
                             self.mark_dirty(old_name);
                         }
                         self.mark_dirty(name);
@@ -583,7 +604,9 @@ impl Engine {
                         let top_offset = match border { BorderStyle::None => 0, _ => 1 };
                         // 【S6】v_scroll 用 per-sink 演示态（components 为不可变借用，&self 读安全）
                         let old_v = self.tree_v_scroll_of(name);
-                        let scroll_offset = crate::ui::calc_scroll_offset(t.selected_idx, t.visible_ids.len(), max_rows, old_v);
+                        // 【P8】基准行取本端生效选中（原读 t.selected_idx 全局字段）
+                        let (_, sel_idx_eff) = self.tree_selection_of(name);
+                        let scroll_offset = crate::ui::calc_scroll_offset(sel_idx_eff, t.visible_ids.len(), max_rows, old_v);
                         let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row.saturating_add(top_offset)) as usize;
                         let is_valid_click = target_idx < t.visible_ids.len();
                         let clicked_id = if is_valid_click { Some(t.visible_ids[target_idx].clone()) } else { None };
@@ -687,12 +710,13 @@ impl Engine {
                 // 【修改】扩展免疫防线：StatusBar 和 开启了 no_hover 的组件均不抢夺焦点
                 if self.is_hover_immune(name) || self.is_unfocusable(name) { break; }
 
-                if self.focus.current != Focus::Component(name.to_string()) {
+                // 【P9】同点击路径：悬停夺焦是本端操作，写走 set_focus_for_active_sink，
+                // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）
+                if self.effective_focused_view().as_deref() != Some(name.as_str()) {
+                    let old_eff = self.effective_focused_view();
+                    self.set_focus_for_active_sink(name);
 
-                    let old_focus = self.focus.current.clone();
-                    self.focus.current = Focus::Component(name.to_string());
-
-                    if let Focus::Component(old_name) = &old_focus {
+                    if let Some(old_name) = &old_eff {
                         self.mark_dirty(old_name);
                     }
                     self.mark_dirty(name);

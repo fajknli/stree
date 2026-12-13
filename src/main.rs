@@ -477,9 +477,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     stdout().execute(terminal::LeaveAlternateScreen)?;
     let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
 
-    if let app::Focus::Component(name) = &engine.focus.current {
-        if let Some(app::Component::Tree(t)) = engine.components.get(name) {
-            if let Some(id) = &t.selected_id { println!("{}", id); }
+    // 【P9】前台退出打印 = sink 0 生效焦点的生效选中（TAB/点击现走覆盖层，全局字段可能滞后）
+    if let Some(name) = engine.effective_focused_view() {
+        if let Some(app::Component::Tree(_)) = engine.components.get(&name) {
+            let (sel_id, _) = engine.tree_selection_of(&name);
+            if let Some(id) = sel_id { println!("{}", id); }
         }
     }
     Ok(())
@@ -608,6 +610,10 @@ fn run_daemon_loop(
     let mut sink_layouts: std::collections::BTreeMap<u64, SinkLayoutCache> = std::collections::BTreeMap::new();
     let mut void_layout = SinkLayoutCache::empty();
 
+    // 【P10/E】RUN 通道：attach 键触发的非静默绑定下发到来源端本地交互执行（客户端 RUN 帧）
+    let (run_tx, run_rx) = std::sync::mpsc::channel::<(u64, String)>();
+    engine.attach_run_tx = Some(run_tx);
+
     'main_loop: loop {
         if signal::check_and_clear_quit() { break 'main_loop; }
 
@@ -633,6 +639,10 @@ fn run_daemon_loop(
             engine.needs_relayout = true;
         }
         let mut up_events = attach.drain_upstream();
+        // 【P10/E】attach 键触发的交互式绑定 → RUN 帧下发到来源端本地执行
+        while let Ok((rsid, rcmd)) = run_rx.try_recv() {
+            attach.send_run_frame(rsid, &rcmd);
+        }
         for ev in &up_events {
             if let attach::UpEvent::Disconnected(id) = ev {
                 // 【P4】拖拽归属端断开：中止 drag（状态全局唯一，滞留会锁死他端鼠标通道）
@@ -726,6 +736,7 @@ fn daemon_sink_pass(
     let mut pending_keys = Vec::new();
     let mut pending_mice: Vec<crossterm::event::MouseEvent> = Vec::new();
     let mut my_resize: Option<(u16, u16)> = None;
+    let mut exec_done = false; // 【P10/E】本端本地交互命令完成回执
     up_events.retain(|ev| match ev {
         attach::UpEvent::Upstream(eid, msg) if *eid == sid => {
             match msg {
@@ -733,11 +744,18 @@ fn daemon_sink_pass(
                 attach::UpMsg::Resize(c, r) => my_resize = Some((*c, *r)),
                 attach::UpMsg::Sync => {}
                 attach::UpMsg::Mouse(m) => pending_mice.push(*m),
+                attach::UpMsg::ExecDone => exec_done = true,
             }
             false
         }
         _ => true,
     });
+    // 【P10/E】客户端本地交互命令退出：统一刷新（重载数据源/清槽缓存/刷新生效焦点树视图）
+    if exec_done {
+        engine.post_interactive_refresh(cols_x, rows_x);
+        engine.mark_all_dirty();
+        engine.needs_relayout = true;
+    }
     // 【@sync 修复】该端失步请求全量时，本帧渲染必须走 force_full：
     // 置 needs_relayout → render_all 输出 SGR Reset + Clear All + 整屏字节，
     // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
@@ -806,6 +824,8 @@ fn daemon_sink_pass(
     engine.update_view_rects(cached_view_info);
 
     // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
+    // 【P10/E】按键来源端记账：非静默绑定据此路由 RUN 帧（0 = 本地键盘/void）
+    engine.active_key_source = sid;
     for k in pending_keys.drain(..) {
         if engine.handle_key_event(&k, &all_rects, cols_x, rows_x) {
             return Ok(true);
@@ -820,6 +840,7 @@ fn daemon_sink_pass(
     if drag_busy && !owner_ok {
         pending_mice.clear(); // 非归属端：拖拽期间丢弃，防队列积压
     } else {
+        engine.active_key_source = sid; // 【P10/E】鼠标来源端记账（click_to_fire 等信号绑定同路由）
         for m in pending_mice.drain(..) {
             engine.handle_mouse_event(&m, &all_rects, cols_x, rows_x, scroll_step, false);
             if engine.drag.resize_target.is_some() && engine.drag.owner_sid.is_none() {

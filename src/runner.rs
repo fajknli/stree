@@ -21,6 +21,18 @@ pub fn execute_binding(
     _columns: u16,
     _rows: u16,
 ) {
+    // 【P10/E】attach 端按键触发的非静默绑定：交互式命令必须跑在按键来源端的本地终端。
+    // 原路径在 daemon 门控下 stdin=null 执行（attach 用户完全看不到），在前台同进程场景
+    // 也会误开在操作员终端。经 RUN 帧下发到该端客户端本地交互执行，客户端退出后
+    // ExecDone 回执 → daemon 侧 post_interactive_refresh 统一刷新。
+    if !is_silent && engine.active_key_source != 0 {
+        if let Some(tx) = &engine.attach_run_tx {
+            let _ = tx.send((engine.active_key_source, full_cmd_args.join(" ")));
+            return;
+        }
+        // 无 RUN 通道（理论不达：attach 键必然伴随 AttachServer）→ 落回旧行为
+    }
+
     let is_daemon = engine.is_daemon;
 
     if is_daemon && !is_silent {
@@ -56,22 +68,24 @@ pub fn execute_binding(
 
     if is_silent {
         // 【防死锁修复】静默执行必须放入后台线程，绝不能用 status() 阻塞主线程！
-        let tx = engine.async_exec_tx.clone();
+        // 【P11】静默脚本完成不再向主循环发完成通知（原 async_exec_tx.send(()) → 主循环
+        // 消费后全局 trigger_reload）。这条链是两个实锤病灶的根：
+        //   1) TAB → focus 信号 → 静默脚本完成 → 全部树数据源重跑 → 任一非零退出码
+        //      直接变成状态栏 "Err: reload from …: reload-hook 退出码非零: Some(2)"；
+        //   2) 每个 @ 绑定按键（space/y/c/p/…）完成后都全量重跑所有树数据源 —— 纯浪费，
+        //      且与脚本自己的 `stree update <Tree>` IPC 刷新双重竞速。
+        // 刷新协议自此唯一：脚本要改树数据就自己 `stree update <Tree>`（引擎
+        // handle_ipc_update 自带 选中重解析/View 广播/脏标记 完整链路）；
+        // 显式整树重载仍保留 signal reload 路径（trigger_reload 不受影响）。
         let args: Vec<String> = full_cmd_args.to_vec();
 
         std::thread::spawn(move || {
-            let status = Command::new(&args[0])
+            let _ = Command::new(&args[0])
                 .args(&args[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-
-            if let Ok(s) = status {
-                if s.success() {
-                    let _ = tx.send(()); // 脚本成功退出后，通知主线程刷新
-                }
-            }
         });
 
         drain_terminal_events();
@@ -117,25 +131,7 @@ pub fn execute_binding(
     }
 }
 
-// 引擎状态刷新的通用函数
+// 引擎状态刷新的通用函数（【P10/E】主体迁 Engine::post_interactive_refresh，前台/客户端共用）
 fn refresh_engine_state(engine: &mut Engine, columns: u16, rows: u16) {
-    // 1. 重新加载所有 Tree 组件的数据源
-    engine.trigger_reload();
-
-    // 2. 清空所有 View 的缓存，强制它们在下一帧重新执行命令获取最新内容
-    for comp in engine.components.values_mut() {
-        if let crate::app::Component::View(v) = comp {
-            v.cached_entity_id = None;
-        }
-    }
-
-    // 3. 寻找有效的 Tree 上下文来刷新 View
-    let tree_to_refresh = match &engine.focus.current {
-        crate::app::Focus::Component(n) if matches!(engine.components.get(n), Some(crate::app::Component::Tree(_))) => Some(n.clone()),
-        _ => engine.focus.main_tree_name.clone(),
-    };
-
-    if let Some(tree_name) = tree_to_refresh {
-        engine.broadcast_selection_changed(&tree_name, columns, rows);
-    }
+    engine.post_interactive_refresh(columns, rows);
 }

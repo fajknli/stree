@@ -15,8 +15,9 @@
 //   type 2 = Resize: [cols u16 LE][rows u16 LE]
 //   type 3 = Sync:   无 payload。客户端检测到 epoch/seq 断号/乱序时发送；
 //            daemon 收到后置 pending_full，下一帧（含空转帧）走 Full 通道对齐状态。
-//   type 4 = Mouse:  [kind u8][btn u8][col u16 LE][row u16 LE]。只上行 Down/Drag/Up/垂直滚轮；
-//            Moved 纯悬停不上行（daemon 无 hover 态，转发只会灌爆 socket）【P4】。
+//   type 4 = Mouse:  [kind u8][btn u8][col u16 LE][row u16 LE]。上行 Down/Drag/Up/垂直滚轮
+//            + Moved 悬停（【P11】kind=5：悬停夺焦依赖 Moved；客户端跨格节流防灌爆 socket）。
+//            Down/Drag/Up/滚轮 kind=0..4，Moved kind=5，编码仍为 7 字节定长。
 //
 // 为什么 v1 不需要动 buffer 结构（对照源码核实）：
 // - buffer.rs diff_and_flush 每次调用开头强制 SetAttribute(Reset)：帧自带 SGR 复位，
@@ -36,11 +37,13 @@ pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_TYPE_FULL: u8 = 1;
 pub const FRAME_TYPE_DIFF: u8 = 2;
 pub const FRAME_TYPE_REJECT: u8 = 3; // 拒绝新投影：payload = 原因文本，客户端显示后干净退出
+pub const FRAME_TYPE_RUN: u8 = 4;    // 【P10/E】交互命令下发：payload = 命令串，客户端本地挂起 TUI 执行
 
 const UP_TYPE_KEY: u8 = 1;
 const UP_TYPE_RESIZE: u8 = 2;
 const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
-const UP_TYPE_MOUSE: u8 = 4; // 【P4】鼠标上行：Down/Drag/Up/垂直滚轮（Moved 纯悬停不上行）
+const UP_TYPE_MOUSE: u8 = 4; // 【P4→P11】鼠标上行：Down/Drag/Up/垂直滚轮 + Moved 悬停（跨格节流）
+const UP_TYPE_EXECDONE: u8 = 5; // 【P10/E】客户端本地交互命令执行完毕回执（无载荷）
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024; // STREE_GRAPHIC 上限 4MB，留余量
 
@@ -138,9 +141,11 @@ fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
     buf
 }
 
-/// 【P4】鼠标上行编码：[UP_TYPE_MOUSE][kind u8][btn u8][col u16 LE][row u16 LE]（7 字节定长）。
-/// 只转发拖拽/滚轮相关事件（Down/Drag/Up/ScrollUp/ScrollDown）；纯悬停 Moved 不上行 ——
-/// daemon 无 hover 态，转发只会灌爆 socket（每像素一条）。ScrollLeft/Right 等其余丢弃。
+/// 【P4→P11】鼠标上行编码：[UP_TYPE_MOUSE][kind u8][btn u8][col u16 LE][row u16 LE]（7 字节定长）。
+/// 转发 Down/Drag/Up/ScrollUp/ScrollDown + Moved 悬停（kind=5）。【P11】悬停夺焦依赖 Moved，
+/// 之前 Moved 被过滤导致 attach 端悬停换格不夺焦 / TopBar 悬停数据不更新；客户端侧按
+/// "跨格才发" 节流（见 attach_main_loop 的 last_hover_cell），逐像素事件不会灌爆 socket。
+/// ScrollLeft/Right 等其余丢弃。
 fn encode_mouse(m: &MouseEvent) -> Option<Vec<u8>> {
     let (kind_code, btn) = match m.kind {
         MouseEventKind::Down(b) => (0u8, b),
@@ -148,6 +153,7 @@ fn encode_mouse(m: &MouseEvent) -> Option<Vec<u8>> {
         MouseEventKind::Up(b) => (2, b),
         MouseEventKind::ScrollUp => (3, MouseButton::Left),
         MouseEventKind::ScrollDown => (4, MouseButton::Left),
+        MouseEventKind::Moved => (5, MouseButton::Left),
         _ => return None,
     };
     let mut buf = Vec::with_capacity(7);
@@ -180,6 +186,7 @@ fn decode_mouse(payload: &[u8]) -> Option<MouseEvent> {
         2 => MouseEventKind::Up(btn),
         3 => MouseEventKind::ScrollUp,
         4 => MouseEventKind::ScrollDown,
+        5 => MouseEventKind::Moved, // 【P11】悬停上行（客户端跨格节流，见 encode_mouse 注）
         _ => return None,
     };
     let column = u16::from_le_bytes([payload[2], payload[3]]);
@@ -209,6 +216,7 @@ pub enum UpMsg {
     Resize(u16, u16),
     Sync,
     Mouse(MouseEvent), // 【P4】拖拽/滚轮上行（daemon 侧重建为 crossterm 事件，走前台同款分发）
+    ExecDone,          // 【P10/E】客户端本地交互命令（RUN 帧）退出回执 → daemon 统一刷新
 }
 
 /// 上行事件：消息或断开（调用方据 Disconnected 删除对应 sink）
@@ -365,6 +373,11 @@ impl AttachServer {
                         }
                         consumed += 7;
                     }
+                    UP_TYPE_EXECDONE => {
+                        // 【P10/E】客户端本地交互命令执行完毕 → daemon 侧统一刷新
+                        events.push(UpEvent::Upstream(id, UpMsg::ExecDone));
+                        consumed += 1;
+                    }
                     _ => {
                         consumed += 1; // 未知类型：丢一个字节自愈
                     }
@@ -390,6 +403,23 @@ impl AttachServer {
     /// 该端当前上报尺寸（首帧 Resize 上报前为默认 80x24）。
     pub fn session_size(&self, sink_id: u64) -> Option<(u16, u16)> {
         self.clients.get(&sink_id).map(|s| (s.cols, s.rows))
+    }
+
+    /// 【P10/E】RUN 帧下发：attach 键触发的非静默绑定 → 来源端本地交互执行。
+    /// 控制帧不占 seq（客户端在序号检查前消费）；客户端退出后回执 UP_TYPE_EXECDONE。
+    pub fn send_run_frame(&mut self, sink_id: u64, cmd: &str) -> bool {
+        let Some(sess) = self.clients.get_mut(&sink_id) else { return false };
+        let payload = cmd.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(FRAME_VERSION);
+        frame.push(FRAME_TYPE_RUN);
+        frame.extend_from_slice(&sess.epoch.to_be_bytes());
+        frame.extend_from_slice(&sess.seq.to_be_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+        let _ = sess.stream.write_all(&frame);
+        let _ = sess.stream.flush();
+        true
     }
 
     /// 当前存活会话的 sink_id（升序，BTreeMap 序）。
@@ -562,6 +592,9 @@ fn attach_main_loop(
     let mut cur_epoch: u32 = 0;
     let mut last_seq: u32 = 0;
     let mut sync_requested = false;
+    // 【P11】悬停节流游标：Moved 只在跨格时上行（悬停夺焦/悬停数据只关心落在哪格，
+    // 同格内的逐像素事件无意义 —— 旧行为是整体丢弃，P11 起改为节流转发）
+    let mut last_hover_cell: Option<(u16, u16)> = None;
     loop {
         // 1. 键盘 / resize 上行
         if event::poll(Duration::from_millis(20))? {
@@ -583,11 +616,26 @@ fn attach_main_loop(
                     s.flush()?;
                 }
                 Event::Mouse(m) => {
-                    // 【P4】拖拽/滚轮相关事件编码转发；Moved 纯悬停不上行（encode_mouse 内过滤）
-                    if let Some(msg) = encode_mouse(&m) {
-                        let mut s = sock;
-                        s.write_all(&msg)?;
-                        s.flush()?;
+                    // 【P11】Moved 悬停跨格节流后转发（encode_mouse kind=5）；其余事件照旧。
+                    // Down/Drag/Up 重置游标：拖拽/点击后同格的首次 Moved 也要上报，
+                    // 避免悬停焦点停在拖拽前记录的旧格判定上。
+                    let deliver = if matches!(m.kind, MouseEventKind::Moved) {
+                        let cell = (m.column, m.row);
+                        let fresh = last_hover_cell != Some(cell);
+                        if fresh { last_hover_cell = Some(cell); }
+                        fresh
+                    } else {
+                        if !matches!(m.kind, MouseEventKind::Drag(_)) {
+                            last_hover_cell = None;
+                        }
+                        true
+                    };
+                    if deliver {
+                        if let Some(msg) = encode_mouse(&m) {
+                            let mut s = sock;
+                            s.write_all(&msg)?;
+                            s.flush()?;
+                        }
                     }
                 }
                 _ => {}
@@ -598,6 +646,26 @@ fn attach_main_loop(
         while let Ok((ftype, fepoch, fseq, msg)) = rx.try_recv() {
             match msg {
                 Some(bytes) => {
+                    if ftype == FRAME_TYPE_RUN {
+                        // 【P10/E】daemon 下发的交互式命令：本地挂起 TUI 执行（fm/vim 等），
+                        // 退出后恢复 TUI、请求全量重同步（下一帧 Full 重铺整屏）并回执 ExecDone
+                        let cmd = String::from_utf8_lossy(&bytes).to_string();
+                        let _ = terminal::disable_raw_mode();
+                        let _ = out.execute(terminal::LeaveAlternateScreen);
+                        let _ = out.execute(cursor::Show);
+                        let _ = out.flush();
+                        let _ = std::process::Command::new("sh").arg("-c").arg(&cmd).status();
+                        let _ = terminal::enable_raw_mode();
+                        let _ = out.execute(terminal::EnterAlternateScreen);
+                        let _ = out.execute(EnableMouseCapture);
+                        let _ = out.execute(cursor::Hide);
+                        let _ = out.flush();
+                        send_sync(sock)?;
+                        let mut s = sock;
+                        s.write_all(&[UP_TYPE_EXECDONE])?;
+                        s.flush()?;
+                        continue;
+                    }
                     if ftype == FRAME_TYPE_REJECT {
                         reason = String::from_utf8_lossy(&bytes).trim().to_string();
                         return Ok(reason);
