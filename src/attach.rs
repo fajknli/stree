@@ -457,9 +457,13 @@ impl AttachServer {
         frame.extend_from_slice(&sess.seq.to_be_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        let _ = sess.stream.write_all(&frame);
+        // 【fix】同 send_frame：临时阻塞写，防 WouldBlock 误判（RUN 帧通常小，
+        // 但命令串可能长；一致性 + 防未来大命令）
+        let _ = sess.stream.set_nonblocking(false);
+        let write_ok = sess.stream.write_all(&frame).is_ok();
+        let _ = sess.stream.set_nonblocking(true);
         let _ = sess.stream.flush();
-        true
+        write_ok
     }
 
     /// 当前存活会话的 sink_id（升序，BTreeMap 序）。
@@ -514,8 +518,15 @@ impl AttachServer {
         sess.seq = sess.seq.wrapping_add(1);
         sess.pending_full = false;
 
-        if sess.stream.write_all(&frame).is_err() {
-            return; // 该端已死：不回插
+        // 【fix】临时切回阻塞写：socket 是 nonblocking（drain_upstream 的 read 需要），
+        // 但 write_all 在 nonblocking 上写大帧（sixel 几 MB）会 WouldBlock → 返回 Err →
+        // 下面误判"对端已死"移除连接 → 客户端报 "daemon closed the connection"。
+        // 阻塞写会等客户端读走（流控），真对端关闭时 write_all 仍返回 EPIPE/ECONNRESET。
+        let _ = sess.stream.set_nonblocking(false);
+        let write_ok = sess.stream.write_all(&frame).is_ok();
+        let _ = sess.stream.set_nonblocking(true); // 恢复非阻塞（drain_upstream 依赖）
+        if !write_ok {
+            return; // 真的写失败（对端关闭），不回插
         }
         let _ = sess.stream.flush();
         self.clients.insert(sink_id, sess);

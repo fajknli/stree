@@ -30,10 +30,35 @@ pub fn execute_binding(
     // 误落到 daemon 门控分支（stdin=null 不可见执行）——RUN 帧永远轮不到 0 号端。
     if !is_silent && engine.attach_run_tx.is_some() {
         if let Some(tx) = &engine.attach_run_tx {
-            let _ = tx.send((engine.active_key_source, full_cmd_args.join(" ")));
+            // 【深度修复】Shell 转义辅助函数：处理单引号内的单引号
+            fn shell_quote(s: &str) -> String {
+                format!("'{}'", s.replace('\'', "'\\''"))
+            }
+
+            // 1. 处理环境变量前缀
+            let env_vars = ["STATE_DIR", "STREE_COMMON_LIB", "VIEW_BIN"];
+            let mut env_prefix = String::new();
+            for var in &env_vars {
+                if let Ok(val) = std::env::var(var) {
+                    env_prefix.push_str(&format!("{}={} ", var, shell_quote(&val)));
+                }
+            }
+
+            // 2. 处理命令主体：确保每个参数都被正确引用，防止空格导致参数错位
+            let cmd_body = full_cmd_args.iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+
+            let final_cmd = if env_prefix.is_empty() {
+                cmd_body
+            } else {
+                format!("{}{}", env_prefix, cmd_body)
+            };
+
+            let _ = tx.send((engine.active_key_source, final_cmd));
             return;
         }
-        // 无 RUN 通道（理论不达：attach 键必然伴随 AttachServer）→ 落回旧行为
     }
 
     let is_daemon = engine.is_daemon;
