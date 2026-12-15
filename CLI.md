@@ -1,6 +1,6 @@
 # stree 引擎契约与 CLI 参考手册
 
-本文档定义了 `stree` 引擎与外部业务层的严格边界。引擎采用 **混合保留模式**：内部通过 Rust 严格管理高频 UI 交互状态（焦点、滚动、展开、标记），外部通过 Unix 管道、IPC 与声明式配置驱动一切业务逻辑。
+本文档定义了 `stree` 引擎与外部业务层的严格边界。引擎采用 **混合保留模式**：内部通过 Rust 严格管理高频 UI 交互状态（焦点、选中、滚动、展开——多端运行时按投影分桶，各 attach 端互不串扰），外部通过 Unix 管道、IPC 与声明式配置驱动一切业务逻辑。
 
 **核心哲学**：引擎持有 UI 交互状态，绝不持有业务状态。业务逻辑 100% 由外部脚本处理。
 
@@ -164,7 +164,8 @@ area(size)[border,drag]:Name
 - **防被动碰撞 (布局变更隔离)**：当终端发生 Resize 或用户拖拽边框导致 Flexbox 物理边界移动时，如果鼠标光标恰好悬停在某处，UI 窗口会"撞"到光标下方。引擎严格隔离了这种物理位移：布局自身的位移绝不允许改变焦点，只有用户的主动鼠标输入才能改变。通过状态周期标志位，在尺寸变更帧强制丢弃鼠标悬停事件，彻底杜绝焦点乱跳。
 
 ### 4.4 信号模型与内部指令直连
-- **信号池（共 8 个）**：`select` (防抖200ms)、`click`、`confirm`、`right_click`、`focus`、`blur`、`load`、`quit_request`。
+- **信号池（共 8 个）**：`select`（载荷级去重 + 200ms 节流尾沿兜底）、`click`、`confirm`、`right_click`、`focus`、`blur`、`load`、`quit_request`。
+- **绑定匹配真相源（V5.0）**：按键与信号绑定匹配时，"哪个组件的 Keymap 链被激活"由**本端生效焦点**（投影覆盖层 || 全局焦点）决定，与 `{window}` 占位符同源。多端运行时各端各匹配各的链，TAB/点击/悬停互不串扰。
 - **内部指令直连**：若信号绑定的命令解析为内部 UI 指令（如 `__SHOW_LAYER__`），引擎在内存中同步执行，零进程开销。
 - **外部降级**：非内部指令则降级为外部 Shell 执行（按 `@` 前缀决定静默或阻塞，见 §5.2）。
 - **`quit_request` 钩子**：`Esc` 键在引擎内部遵循"级联回退"哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道"退出"意味着什么。外部脚本通过 `--on "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
@@ -229,6 +230,7 @@ area(size)[border,drag]:Name
 3. **链式回退查找**：按键事件发生时，引擎按栈顺序依次在这些 Keymap 中查找绑定。如果都没找到，最后才穿透回退到全局（`None`）默认绑定。这保证了 DRY 原则：基础导航键绑在 `default`，特定业务键绑在专属 Keymap。
 4. **严格防穿透 (模态隔离)**：当 `Input` 组件激活或焦点处于浮动层（Z-index > 0）时，引擎切换为严格查找模式。此时按键事件**只允许在当前组件声明的 Keymap 链中查找，绝对阻断向全局 (`None`) 的回退穿透**。这天然消灭了"在搜索框里按 `h` 却触发了底层文件树 `cd-up`"的灾难性 Bug。无需为每个按键写 `__NOOP__`，未声明的按键在模态下自动失效。
 5. **NOOP 防火墙**：在任意 Keymap 层级，都可通过 `--on "Bookmarks:h=__NOOP__"` 建立精准拦截，吞噬按键事件，防止特定上下文引起业务 Bug。
+6. **生效焦点决定激活的链（V5.0 多端）**：多端运行时（daemon + attach），"哪个组件的链被激活"读本端**生效焦点**（本端投影覆盖层 || 全局焦点），而非全局焦点。否则 TAB 从 A 切到 B 后，带窗口前缀的信号绑定（如 `LeftTree:focus=`）仍会匹配到 A——用户刚离开的窗口，而非用户所在的窗口。Input 覆盖激活时，覆盖源组件的链优先（模态语义不变）。
 
 #### 内部指令全集 (零延迟同步执行)
 绑定以下指令时，引擎在 Rust 内存中直接完成状态变更，不产生任何进程开销。
@@ -262,7 +264,7 @@ area(size)[border,drag]:Name
 | `{id}` / `{path}` / `{display}` / `{tags}` | 当前光标高亮选中节点的对应字段。无选中则空。 |
 | `{ids}` / `{paths}` | **等同于 `{id}` / `{path}`**（含空格时自动引号包裹）。引擎不再维护多选状态，标记池完全由外部脚本管理，因此**不存在"回退到标记项"的行为——它永远跟随当前高亮项**。 |
 | `{input}` | Input 提交时用户输入的原始字符串。 |
-| `{window}` | 当前焦点窗口名称。 |
+| `{window}` | 当前**生效焦点**窗口名称（本端投影覆盖层 || 全局焦点；多端运行时各端各取各的）。 |
 | `{width}` / `{height}` | `--view` 中：View 内部尺寸。`--on` 中：终端总尺寸。 |
 | `{event}` | 触发绑定的信号名称。 |
 
@@ -293,7 +295,8 @@ area(size)[border,drag]:Name
 
 ### 5.2 双轨制执行模式
 - **默认模式**：挂起 TUI → 释放 TTY → 子进程继承终端 → 恢复 TUI → 触发 `refresh_engine_state`（清空 View 缓存并重载）。
-- **静默模式 (`@`)**：保留 TUI。引擎将命令派发至后台线程（`std::thread::spawn`）异步执行，stdin/stdout/stderr 重定向至 `/dev/null`。此举彻底切断了主线程与外部脚本的生命周期绑定，防止脚本内部回调 `stree update` 时导致 IPC 管道死锁。成功退出后通过通道通知主线程触发全局刷新；失败不报错，交由脚本 IPC 推送。
+- **静默模式 (`@`)**：保留 TUI。引擎将命令派发至后台线程（`std::thread::spawn`）异步执行，stdin/stdout/stderr 重定向至 `/dev/null`。此举彻底切断了主线程与外部脚本的生命周期绑定，防止脚本内部回调 `stree update` 时导致 IPC 管道死锁。成功退出后通过通道通知主线程触发刷新——刷新落到**发起端生效焦点树**（多端运行时各端互不串刷）。失败不报错，交由脚本 IPC 推送。
+- **端身份传递（V5.0）**：静默执行的子进程环境自动携带发起端身份 `$STREE_CLIENT_KEY`。脚本将其回填给 `stree update --sink "$STREE_CLIENT_KEY"` 即可实现"哪个端发起，数据就写到哪个端"的定向反馈；省略 `--sink` 则写全局分区（与旧版逐位一致）。
 
 ---
 
@@ -311,7 +314,14 @@ Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序）：
 ./generate-data.sh | stree update MainTree   # 重建 Tree 内存结构 + 广播选中 + 触发 load
 echo "Loading..." | stree update Preview    # 直接替换 View 缓冲区 (纯文本)
 echo "[ERR] ..." | stree update Status       # StatusBar 临时消息推送（3秒后过期）
+
+# 多端模式：跨 shell 操作指定 daemon 实例（从注册表解析 sock）
+./generate-data.sh | stree update --key mysession MainTree
+# 定向数据面：写入指定端身份的持久分区（缺省 = 全局分区，与旧版逐位一致）
+./generate-data.sh | stree update --key mysession --sink "$STREE_CLIENT_KEY" MainTree
 ```
+
+**数据面分区（V5.0）**：attach 客户端连接时以端身份（`client_key`）登记；引擎为每个端身份维护 Tree 数据的**持久分区**——`--sink` 定向写入后，该端的渲染、导航、状态栏指标与 emit 载荷全部按分区取数，其余端不受影响。无分区的端读全局分区。典型用法：静默脚本用 `$STREE_CLIENT_KEY` 回填 `--sink`，让批量操作的反馈只出现在发起端的屏幕上（重连换 sid 不失忆，分区以 client_key 为键持久存在）。
 
 #### View 图形透传协议 (STREE_GRAPHIC)
 若需向 `View` 组件（如预览面板）推送二进制图形数据（如 Sixel、Kitty 图形协议字节流），数据流必须以特定头部声明：
@@ -362,6 +372,20 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 
 ## 8. CLI 参数与环境变量
 
+### 8.0 子命令（多端模式，V5.0）
+
+除单机模式外，引擎支持"一个无头 daemon + 多终端投影"的运行形态：
+
+| 子命令 | 格式 | 行为 |
+| :--- | :--- | :--- |
+| `--daemon` | `stree --daemon <key> [正常声明...]` | 无头守护模式：拉起 setsid 子进程并以 key 注册；父进程等就绪后退出（退出码透传）。daemon 跳过 stdin（无 TTY 可读），数据集必须由 `--tree "Name:cmd"` 提供。 |
+| `attach` | `stree attach <key>` | 投影：连上 daemon，把当前终端变成它的屏幕（上行键盘/鼠标/resize，下行渲染帧）。 |
+| `ls` | `stree ls` | 列出注册表中的 stree 实例（ping 探活）。 |
+| `kill` | `stree kill <key>` | 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）。 |
+| `update` | `stree update <target> [--key <key>] [--sink <client_key>]` | 见 §6.1。`--key` 从注册表解析 sock（缺省用 `$STREE_SOCK`）；`--sink` 定向写该端身份的持久分区。 |
+
+**多端焦点语义**：TAB/悬停/点击只影响本端（投影覆盖层）；`@focus`、图层显隐自动聚焦、浮层焦点恢复等 operator 操作写全局账本。各端合成读数 = 本端覆盖层 || 全局账本。daemon 下 `q` = 断开当前投影（会话继续，其他端不受影响）。
+
 ### 8.1 全局选项
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -379,11 +403,14 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `--no-mouse` | Flag | false | 禁用鼠标 |
 | `--scroll-step` | u8 | `1` | 滚轮每次移动行数 |
 | `--max-lines` | usize | `1000` | View 输出最大行数（超出截断并 kill） |
+| `--daemon <key>` | String | 无 | 无头守护模式（见 §8.0） |
 
 ### 8.2 环境变量与信号
 | 变量 / 信号 | 作用域 | 描述 |
 | :--- | :--- | :--- |
-| `$STREE_SOCK` | 引擎 → 子进程 | Unix Domain Socket 路径 |
+| `$STREE_SOCK` | 引擎 → 子进程 | Unix Domain Socket 路径（daemon 模式下由注册表解析替代） |
+| `$STREE_CLIENT_KEY` | 静默脚本/子进程 | 发起端身份（V5.0）：脚本回填给 `stree update --sink` 实现定向写；空串等价缺省（全局分区） |
+| `$STREE_DUMP_FRAMES` | 引擎（调试） | 设为文件路径时，把 sink 0 每帧渲染后的文本层落盘，供重构回归逐帧 diff |
 | `$FORCE_COLOR` | 子进程 | 设为 `1`，强制子进程输出颜色 |
 | `$CLICOLOR_FORCE` | 子进程 | 设为 `1`，兼容更多工具 |
 | `$TERM` | 子进程 | 设为 `xterm-256color` |
@@ -430,3 +457,4 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 ### 10.3 状态分层管理 (内部 vs 外部)
 * **引擎内部状态**：焦点位置、选中项 ID、滚动偏移、图层显隐。这些状态必须通过引擎的系统指令（如 `@select`、`@layout-show`）或内部指令（`__DOWN__`）来修改，绝不能由外部脚本直接重写引擎内存。
 * **业务外部状态**：文件标记池、剪贴板、书签列表、笔记拓扑关系。这些状态必须由外部脚本通过文件系统（如 `~/.config/stree-fm/mark_pool`）管理。在 `SourceCmd` 生成 TSV 流时，读取这些外部状态文件并附加为 `Tags`（如 `__marked__`），从而实现 UI 渲染与业务逻辑的解耦。引擎对此过程完全无感。
+

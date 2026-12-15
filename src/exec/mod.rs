@@ -163,17 +163,22 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub fn execute_command_silent(cmd_args: &[String]) -> std::io::Result<i32> {
+/// 【P12a】extra_env：调用方按按键来源端注入的附加环境变量（如 STREE_CLIENT_KEY）。
+/// 空切片 = 与旧版逐位一致（不引入任何新环境变量）。
+pub fn execute_command_silent(cmd_args: &[String], extra_env: &[(&str, String)]) -> std::io::Result<i32> {
     if cmd_args.is_empty() {
         return Ok(0);
     }
 
-    let status = Command::new(&cmd_args[0])
-        .args(&cmd_args[1..])
+    let mut command = Command::new(&cmd_args[0]);
+    command.args(&cmd_args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    let status = command.status()?;
 
     Ok(status.code().unwrap_or(-1))
 }

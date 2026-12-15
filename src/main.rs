@@ -102,6 +102,10 @@ enum Commands {
         /// 指定 daemon key（从注册表解析 sock）；不指定则用 $STREE_SOCK
         #[arg(long)]
         key: Option<String>,
+        /// 【P12b】定向数据面：写入该 client_key 的分区（缺省 = 全局，与旧版逐位一致）。
+        /// 脚本从 $STREE_CLIENT_KEY 取值回填；空串等价缺省（全局）。
+        #[arg(long)]
+        sink: Option<String>,
     },
     /// 列出注册表中的 stree 实例（ping 探活）
     Ls,
@@ -118,8 +122,8 @@ enum Commands {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Update { target, key }) = cli.command {
-        return ipc::run_ctrl_command(&target, key.as_deref());
+    if let Some(Commands::Update { target, key, sink }) = cli.command {
+        return ipc::run_ctrl_command(&target, key.as_deref(), sink.as_deref());
     }
     if let Some(Commands::Ls) = cli.command {
         return cmd_ls();
@@ -284,8 +288,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.trigger_reload();
         }
 
-        ipc_server.try_accept_and_process(|target, data| {
-            engine.handle_ipc_update(target, data, columns, rows);
+        ipc_server.try_accept_and_process(|target, data, sink| {
+            engine.handle_ipc_update(target, data, sink, columns, rows);
         });
 
         // 【重构】统一收口异步通道消费逻辑
@@ -623,8 +627,8 @@ fn run_daemon_loop(
         }
 
         // ---- 共享段：IPC + 异步（引擎逻辑态每 tick 只走一份；尺寸跟随最小 id 会话）----
-        ipc_server.try_accept_and_process(|target, data| {
-            engine.handle_ipc_update(target, data, columns, rows);
+        ipc_server.try_accept_and_process(|target, data, sink| {
+            engine.handle_ipc_update(target, data, sink, columns, rows);
         });
 
         engine.drain_async_channels(columns, rows);
@@ -659,6 +663,8 @@ fn run_daemon_loop(
                 // 【P7a】断连回收：该投影的演示态（滚动/焦点/h_scroll）一并清除，
                 // 防止长会话多端进出导致 sink_view_states 无界增长（P6a' 审计项）
                 engine.sink_view_states.remove(id);
+                // 【P12a】端身份映射随会话移除（重连 = 新 sid 重新 HELLO 登记）
+                engine.sink_client_keys.remove(id);
             }
         }
         // 共享维度同步（v1 = 唯一客户端上报值；无会话时维持上次值，与 v1 断开后尺寸保留一致）
@@ -701,6 +707,7 @@ fn run_daemon_loop(
             sinks.remove(&id);
             sink_layouts.remove(&id);
             engine.sink_view_states.remove(&id); // 【P7a】投影主动退出（q）同款回收
+            engine.sink_client_keys.remove(&id); // 【P12a】端身份同款回收（重连 = 新 sid 重新 HELLO）
         }
 
         std::thread::sleep(Duration::from_millis(16));
@@ -745,6 +752,11 @@ fn daemon_sink_pass(
                 attach::UpMsg::Sync => {}
                 attach::UpMsg::Mouse(m) => pending_mice.push(*m),
                 attach::UpMsg::ExecDone => exec_done = true,
+                attach::UpMsg::Hello(key) => {
+                    // 【P12a】端身份登记：cwd 等 per-sink 持久分区以 client_key 为键
+                    // （重连换 sid 不失忆；HELLO 到达于该端首个 sink pass = 键处理前，时序天然正确）
+                    engine.sink_client_keys.insert(sid, key.clone());
+                }
             }
             false
         }
@@ -781,6 +793,11 @@ fn daemon_sink_pass(
 
     // 【S6】帧起点声明活动投影（per-sink 演示态随 sid 落位）
     engine.active_sink = sid;
+    // 【P12b】pass 级分区水合：该端 HELLO 登记了 client_key 且某树存在其分区 →
+    // 分区数据换入 TreeState（渲染/导航/状态栏/emit 载荷全部按分区取数），pass 尾换回。
+    // 无 HELLO / 无分区 → 无操作，整条管线逐位等价旧版。HELLO 在上方 up_events
+    // 归集时已登记，时序天然正确。
+    engine.hydrate_tree_partitions();
 
     // ==========================================
     // 布局系统（【P2】per-sink 缓存）：旗标净 + 指纹/尺寸不变时复用上次矩形集，
@@ -828,6 +845,8 @@ fn daemon_sink_pass(
     engine.active_key_source = sid;
     for k in pending_keys.drain(..) {
         if engine.handle_key_event(&k, &all_rects, cols_x, rows_x) {
+            // 【P12b】提前退出路径也要换回分区（配对纪律；下次 pass 的防御 stash 同样兜底）
+            engine.stash_tree_partitions();
             return Ok(true);
         }
     }
@@ -889,6 +908,8 @@ fn daemon_sink_pass(
 
     // 帧下发（该端无会话/空转帧时内部直接返回）
     attach.send_frame(sid, &frame_out, sink);
+    // 【P12b】pass 尾换回：分区演化结果入库，全局内容归位（下一 pass / 共享段读全局）
+    engine.stash_tree_partitions();
     Ok(false)
 }
 

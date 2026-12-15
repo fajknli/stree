@@ -5,8 +5,16 @@ use std::time::Duration;
 use std::io::{Read, Write, IsTerminal};
 
 const MAX_DATA_SIZE: usize = 512 * 1024; // 512KB 硬上限
+const SINK_MAX_SIZE: usize = 128; // 【P12b】client_key 上限（与 target 同级）
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+// 【P12b】帧格式 v2（向后兼容）：
+//   v1: [target_len u32 BE][data_len u64 BE] + target + data            （12 字节头）
+//   v2: header[0] 最高位置 1（v1 target_len ≤ 128，byte0 恒 0x00，互斥无歧义）
+//       [target_len|0x80000000 u32][data_len u64][sink_len u32] + target + data + sink
+//   sink = client_key（"" 恒不发 v2）。旧引擎收到 v2 → target_len 越界报 ERROR，
+//   新引擎收到 v1 → sink 为空串 = 全局。混合版本窗口内失败模式显式（CLI 报 Error）。
 
 pub struct IpcServer {
     pub socket_path: String,
@@ -34,7 +42,7 @@ impl IpcServer {
 
     pub fn try_accept_and_process<F>(&self, mut handler: F)
     where
-        F: FnMut(&str, &str),
+        F: FnMut(&str, &str, &str),
     {
         loop {
             match self.listener.accept() {
@@ -61,17 +69,34 @@ impl IpcServer {
 
 fn handle_connection<F>(stream: &mut UnixStream, handler: &mut F) -> std::io::Result<()>
 where
-    F: FnMut(&str, &str),
+    F: FnMut(&str, &str, &str),
 {
     let mut header = [0u8; 12];
     stream.read_exact(&mut header)?;
 
-    let target_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let raw_target_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let data_len = u64::from_be_bytes([
         header[4], header[5], header[6], header[7],
         header[8], header[9], header[10], header[11],
     ]) as usize;
 
+    // 【P12b】v2 判定 = 最高位；v1 target_len ≤ 128，最高位恒 0
+    let is_v2 = raw_target_len & 0x8000_0000 != 0;
+    let mut sink = String::new();
+    if is_v2 {
+        let mut sink_len_buf = [0u8; 4];
+        stream.read_exact(&mut sink_len_buf)?;
+        let sink_len = u32::from_be_bytes(sink_len_buf) as usize;
+        if sink_len > SINK_MAX_SIZE {
+            stream.write_all(b"ERROR: Invalid sink length")?;
+            return Ok(());
+        }
+        let mut sink_buf = vec![0u8; sink_len];
+        stream.read_exact(&mut sink_buf)?;
+        sink = String::from_utf8_lossy(&sink_buf).to_string();
+    }
+
+    let target_len = (raw_target_len & 0x7FFF_FFFF) as usize;
     if target_len == 0 || target_len > 128 || data_len > MAX_DATA_SIZE {
         stream.write_all(b"ERROR: Invalid header or data too large")?;
         return Ok(());
@@ -85,17 +110,19 @@ where
     stream.read_exact(&mut data_buf)?;
     let data = String::from_utf8_lossy(&data_buf);
 
-    handler(&target, &data);
+    handler(&target, &data, &sink);
 
     stream.write_all(b"OK")?;
     Ok(())
 }
 
-pub fn run_ctrl_command(target: &str, key: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_ctrl_command(target: &str, key: Option<&str>, sink: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if target.is_empty() {
-        eprintln!("[stree-ctl] Usage: stree update <target_window>");
+        eprintln!("[stree-ctl] Usage: stree update <target_window> [--sink <client_key>]");
         std::process::exit(1);
     }
+    // 【P12b】空串 sink 等价缺省（全局），恒不发 v2 帧
+    let sink_eff = sink.filter(|s| !s.is_empty());
 
     // 解析 sock：--key 走注册表；否则维持 $STREE_SOCK 原行为
     let socket_path = match key {
@@ -134,14 +161,26 @@ pub fn run_ctrl_command(target: &str, key: Option<&str>) -> Result<(), Box<dyn s
     }
 
     let target_bytes = target.as_bytes();
-    let target_len = target_bytes.len() as u32;
     let data_len = data.len() as u64;
 
-    let mut header = [0u8; 12];
-    header[0..4].copy_from_slice(&target_len.to_be_bytes());
-    header[4..12].copy_from_slice(&data_len.to_be_bytes());
-
-    stream.write_all(&header)?;
+    // 【P12b】按 sink 有无选帧版本：无 sink → v1 12 字节头（旧引擎可解析）；带 sink → v2
+    match sink_eff {
+        None => {
+            let mut header = [0u8; 12];
+            header[0..4].copy_from_slice(&(target_bytes.len() as u32).to_be_bytes());
+            header[4..12].copy_from_slice(&data_len.to_be_bytes());
+            stream.write_all(&header)?;
+        }
+        Some(sk) => {
+            let sink_bytes = sk.as_bytes();
+            let mut header = [0u8; 16];
+            header[0..4].copy_from_slice(&((target_bytes.len() as u32) | 0x8000_0000).to_be_bytes());
+            header[4..12].copy_from_slice(&data_len.to_be_bytes());
+            header[12..16].copy_from_slice(&(sink_bytes.len() as u32).to_be_bytes());
+            stream.write_all(&header)?;
+            stream.write_all(sink_bytes)?;
+        }
+    }
     stream.write_all(target_bytes)?;
     stream.write_all(data.as_bytes())?;
 
@@ -156,7 +195,8 @@ pub fn run_ctrl_command(target: &str, key: Option<&str>) -> Result<(), Box<dyn s
 }
 
 /// 通用客户端：连 sock、发一帧、读回应答（服务端回 "OK" 或 "ERROR: ..."）。
-pub fn send_frame(socket_path: &str, target: &str, data: &str, timeout: Duration) -> std::io::Result<String> {
+/// 【P12b】sink = Some(client_key) 时发 v2 帧（16 字节头 + sink 字段）；None = v1 原样。
+pub fn send_frame(socket_path: &str, target: &str, data: &str, sink: Option<&str>, timeout: Duration) -> std::io::Result<String> {
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -169,12 +209,32 @@ pub fn send_frame(socket_path: &str, target: &str, data: &str, timeout: Duration
             "target/data 超限",
         ));
     }
+    let sink_bytes = sink.filter(|s| !s.is_empty()).map(|s| s.as_bytes());
+    if let Some(sk) = sink_bytes {
+        if sk.len() > SINK_MAX_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "sink 超限",
+            ));
+        }
+    }
 
-    let mut header = [0u8; 12];
-    header[0..4].copy_from_slice(&(target_bytes.len() as u32).to_be_bytes());
-    header[4..12].copy_from_slice(&(data_bytes.len() as u64).to_be_bytes());
-
-    stream.write_all(&header)?;
+    match sink_bytes {
+        None => {
+            let mut header = [0u8; 12];
+            header[0..4].copy_from_slice(&(target_bytes.len() as u32).to_be_bytes());
+            header[4..12].copy_from_slice(&(data_bytes.len() as u64).to_be_bytes());
+            stream.write_all(&header)?;
+        }
+        Some(sk) => {
+            let mut header = [0u8; 16];
+            header[0..4].copy_from_slice(&((target_bytes.len() as u32) | 0x8000_0000).to_be_bytes());
+            header[4..12].copy_from_slice(&(data_bytes.len() as u64).to_be_bytes());
+            header[12..16].copy_from_slice(&(sk.len() as u32).to_be_bytes());
+            stream.write_all(&header)?;
+            stream.write_all(sk)?;
+        }
+    }
     stream.write_all(target_bytes)?;
     stream.write_all(data_bytes)?;
     stream.flush()?;

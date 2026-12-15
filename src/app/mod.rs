@@ -251,10 +251,21 @@ pub struct Engine {
     pub async_exec_rx: Receiver<()>,     // 【新增】异步脚本执行完成接收
     pub active_key_source: u64, // 【P10/E】当前按键来源端（0 = 本地键盘/void；attach 键 = 其 sink_id）：非静默绑定据此路由 RUN 帧
     pub attach_run_tx: Option<Sender<(u64, String)>>, // 【P10/E】RUN 帧请求通道（daemon 循环装配；None = 无 attach 场景）
+    /// 【P12a】sid → client_key（attach HELLO 登记）。client_key = 客户端首次 attach 生成、
+    /// 落盘复用的稳定身份：cwd 等 per-sink 持久分区以它为键，重连换 sid 不失忆。
+    /// 无 HELLO 的旧客户端 / 前台 / void → 无条目 → 脚本环境与旧版逐位一致。
+    pub sink_client_keys: HashMap<u64, String>,
+    /// 【P12b】pass 级分区水合暂存：Some((client_key, 树名 → 该树的全局内容))。
+    /// hydrate 把分区数据换入 TreeState（分区条目移出 map），全局内容停在这里；
+    /// stash 换回（分区演化结果连同 key 入库，全局内容归位 TreeState）。
+    /// None = 当前无水合。读取规则唯一收口：有分区读分区，无分区读全局 ——
+    /// 渲染/导航/状态栏照旧读 TreeState 字段，零改动（§3.3 结构不动）。
+    pub tree_partition_scratch: Option<(String, HashMap<String, crate::app::tree::TreePartition>)>,
     pub pending_view_reload: std::collections::HashSet<(u64, String)>, // 【P10】挂起重载按 (端, 视图) 记账
     pub prev_term_size: (u16, u16),
     pub ui_theme: crate::style::UiTheme,
     pub focus_history: Vec<String>,
+    pub overlay_return_focus: HashMap<u64, String>, // 【focus-fix】各端开浮层前的生效焦点, 关层恢复用
     pub layout_blueprint: Vec<String>,
     pub overlay_stack: Vec<OverlayLayer>, // 【新增】统一覆盖栈
     pub custom_vars: HashMap<String, String>,
@@ -407,6 +418,7 @@ impl Engine {
                 root_tree,
                 selected_id: None,
                 expanded_ids: HashSet::new(),
+                sink_partitions: HashMap::new(),
                 visible_ids: Vec::new(),
                 visible_depths: Vec::new(),
                 selected_idx: 0,
@@ -565,10 +577,13 @@ impl Engine {
             async_exec_rx: erx,   // 【新增】
             active_key_source: 0,
             attach_run_tx: None,
+            sink_client_keys: HashMap::new(),
+            tree_partition_scratch: None,
             pending_view_reload: std::collections::HashSet::new(),
             prev_term_size: (0, 0),
             ui_theme: crate::style::UiTheme::parse(&ui_colors),
             focus_history: Vec::new(),
+            overlay_return_focus: HashMap::new(),
             layout_blueprint: layout_strings,
             overlay_stack: Vec::new(), // 【新增】初始化
             custom_vars: HashMap::new(),
@@ -782,11 +797,19 @@ impl Engine {
 
     // 【新增】提取的统一图层应用逻辑
     fn apply_layer_visibility(&mut self, layer_idx: usize, visible: bool) {
+        // 【focus-fix】先取本端生效焦点再借 layout_layers: 方法调用借的是整个 self,
+        // 压在 &mut layer 借用期间会撞 E0502, 故提前到借用前计算
+        let prev_focus = self.effective_focused_view();
         let layer = &mut self.layout_layers[layer_idx];
         if layer.visible == visible { return; }
         layer.visible = visible;
 
         if visible {
+            // 【focus-fix】开层前记下本端生效焦点, 关层时回到它 —— 否则走全局历史,
+            // 恢复到 TAB 之前的陈旧窗口 ("书签弹窗关掉后焦点自动跳回 A 窗格"的根因)
+            if let Some(f) = prev_focus {
+                self.overlay_return_focus.insert(self.active_sink, f);
+            }
             if let Some(win_name) = Self::get_first_window_name(&layer.root) {
                 self.set_focus(&win_name);
             }
@@ -795,19 +818,32 @@ impl Engine {
                 let layer_contains_curr = Self::layout_contains_window(&self.layout_layers[layer_idx], curr_name);
                 if layer_contains_curr {
                     let mut restored = false;
-                    while let Some(prev_name) = self.focus_history.pop() {
-                        let is_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev_name));
-                        if is_visible {
-                            // 【P9】走 set_focus（与 783/801 同款）：恢复属 operator 级结构变更，
-                            // 直写全局字段会留下各端覆盖层（恢复后本端还盯着旧窗）
-                            self.set_focus(&prev_name);
+                    // 【focus-fix】优先恢复本端开层前的生效焦点 (仍可见才恢复);
+                    // 全局 focus_history 是 operator 层的, TAB 只写本端覆盖层,
+                    // 从它弹出来的是 TAB 之前的旧窗口。
+                    if let Some(prev) = self.overlay_return_focus.remove(&self.active_sink) {
+                        let still_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev));
+                        if still_visible {
+                            // 与下方同款走 set_focus: operator 级恢复, 清本端覆盖层
+                            self.set_focus(&prev);
                             restored = true;
-                            break;
                         }
                     }
                     if !restored {
-                        if let Some(main_tree) = self.focus.main_tree_name.clone() {
-                            self.set_focus(&main_tree);
+                        while let Some(prev_name) = self.focus_history.pop() {
+                            let is_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev_name));
+                            if is_visible {
+                                // 【P9】走 set_focus（与 783/801 同款）：恢复属 operator 级结构变更，
+                                // 直写全局字段会留下各端覆盖层（恢复后本端还盯着旧窗）
+                                self.set_focus(&prev_name);
+                                restored = true;
+                                break;
+                            }
+                        }
+                        if !restored {
+                            if let Some(main_tree) = self.focus.main_tree_name.clone() {
+                                self.set_focus(&main_tree);
+                            }
                         }
                     }
                 }
@@ -927,6 +963,74 @@ impl Engine {
 
     fn pvs_mut(&mut self) -> &mut ProjectionViewState {
         self.sink_view_states.entry(self.active_sink).or_default()
+    }
+
+    /// 【P12a】当前按键来源端的 client_key（attach HELLO 登记；前台/void/旧客户端 → None）。
+    /// 静默绑定脚本与信号绑定据此决定持久状态与 IPC 推送落在哪个 per-sink 分区。
+    /// 【修正】不能以 active_key_source==0 短路返回 None：daemon 的首个 attach 客户端
+    /// 恰好继承 void 的 sink_id=0（P1 设计，演示态无缝续用）——前台/void 判据是
+    /// sink_client_keys 无该端条目（前台引擎恒空表），而非端号是否为 0。
+    pub fn active_client_key(&self) -> Option<&str> {
+        self.sink_client_keys.get(&self.active_key_source).map(|s| s.as_str())
+    }
+
+    /// 【P12a】active_client_key 的环境变量形态：[("STREE_CLIENT_KEY", key)] 或空。
+    /// 空 = 不注入任何新变量，Command 环境（含子进程继承面）与 P11 及之前逐位一致。
+    pub fn active_client_key_env(&self) -> Vec<(&'static str, String)> {
+        self.active_client_key()
+            .map(|k| vec![("STREE_CLIENT_KEY", k.to_string())])
+            .unwrap_or_default()
+    }
+
+    // ================= 【P12b】per-client_key 数据分区水合 =================
+    // 分区读取规则唯一收口（§3.3：有分区读分区，无分区读全局）。实现 = P10 视图槽同款
+    // swap 水合：pass 起点把活动端 client_key 的分区五字段换入 TreeState（全局内容移入
+    // scratch），pass 尾换回。渲染/导航/状态栏/emit 载荷照旧读 TreeState 字段 —— 全部
+    // 自动按分区取数，代码零改动；无分区端 swap 不发生，逐位走全局旧管线。
+    // swap 集合 = 内容可见状态五字段（dataset/root_tree/expanded/visible_ids/depths）；
+    // 选中不进 swap（选中是 per-sid overlay + 全局层，P8 结构，与分区正交）。
+
+    /// pass 起点水合：活动端登记了 client_key 且某树存在其分区 → 分区换入 TreeState。
+    /// 幂等（入口先 stash 清理论上不可能的残留）；无分区端 = 无操作，逐位等价旧管线。
+    /// 前台进程 sink_client_keys 恒空 → 本方法在恒为无操作，前台零调用亦安全。
+    pub fn hydrate_tree_partitions(&mut self) {
+        self.stash_tree_partitions(); // 防御：任何逃逸路径留下的暂存先归位（配对性自愈）
+        let Some(key) = self.sink_client_keys.get(&self.active_sink).cloned() else { return };
+        let mut scratch: HashMap<String, crate::app::tree::TreePartition> = HashMap::new();
+        for (name, comp) in self.components.iter_mut() {
+            if let Component::Tree(t) = comp {
+                if let Some(mut part) = t.sink_partitions.remove(&key) {
+                    // 五字段对换：TreeState 拿到分区，part 容器暂存全局内容
+                    std::mem::swap(&mut t.dataset, &mut part.dataset);
+                    std::mem::swap(&mut t.root_tree, &mut part.root_tree);
+                    std::mem::swap(&mut t.expanded_ids, &mut part.expanded_ids);
+                    std::mem::swap(&mut t.visible_ids, &mut part.visible_ids);
+                    std::mem::swap(&mut t.visible_depths, &mut part.visible_depths);
+                    scratch.insert(name.clone(), part);
+                }
+            }
+        }
+        if !scratch.is_empty() {
+            self.tree_partition_scratch = Some((key, scratch));
+        }
+    }
+
+    /// pass 尾换回：分区演化结果（pass 内 toggle/rebuild/revalidate 的写回都在分区副本上）
+    /// 连同 key 入库，全局内容归位 TreeState。无条件幂等；hydrate 入口亦调用（先清残留）。
+    /// render_all Err 提前逃逸时由下一次 hydrate 的防御 stash 兜底（配对性不破）。
+    pub fn stash_tree_partitions(&mut self) {
+        let Some((key, mut scratch)) = self.tree_partition_scratch.take() else { return };
+        for (name, mut part) in scratch.drain() {
+            if let Some(Component::Tree(t)) = self.components.get_mut(&name) {
+                std::mem::swap(&mut t.dataset, &mut part.dataset);
+                std::mem::swap(&mut t.root_tree, &mut part.root_tree);
+                std::mem::swap(&mut t.expanded_ids, &mut part.expanded_ids);
+                std::mem::swap(&mut t.visible_ids, &mut part.visible_ids);
+                std::mem::swap(&mut t.visible_depths, &mut part.visible_depths);
+                t.sink_partitions.insert(key.clone(), part);
+            }
+            // 树组件消失（理论不达：components 启动后固定）→ 分区数据丢弃，无害
+        }
     }
 
     /// 指定 Tree 在当前活动投影下的 v_scroll（无记录 = 0，等价旧字段初值）
@@ -1351,8 +1455,11 @@ impl Engine {
                 (None, String::new(), String::new())
             };
 
-            let current_window = match &self.focus.current { Focus::Component(n) => Some(n.as_str()), Focus::None => None };
-            let window_name = current_window.unwrap_or("").to_string();
+            // 【P11】{window} 读本端生效焦点（原读全局 focus.current）：P7/P9 之后 TAB/悬停/
+            // 点击把焦点写进投影覆盖层，全局层还停在旧窗 —— attach 端的信号绑定
+            // （focus / click / right_click / confirm）会拿错 {window}。
+            // 无覆盖端回退全局 = 前台语义逐位不变。
+            let window_name = self.effective_focused_view().unwrap_or_default();
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
@@ -1372,10 +1479,12 @@ impl Engine {
                 return true;
             }
 
-            let tx = self.async_exec_tx.clone();
+            // 【P11】静默脚本完成不再发完成通知（原 tx.send(()) → 主循环 trigger_reload）。
+            // 【P12a】按按键来源端注入 STREE_CLIENT_KEY（信号绑定同键绑定路由）；
+            // 无身份 → 空 Vec，与旧版逐位一致。
+            let sink_env = self.active_client_key_env();
             std::thread::spawn(move || {
-                let _ = exec::execute_command_silent(&full_cmd_args);
-                let _ = tx.send(());
+                let _ = exec::execute_command_silent(&full_cmd_args, &sink_env);
             });
         }
         true
@@ -1472,7 +1581,11 @@ impl Engine {
         let active_comp_name = if let Some(layer) = self.overlay_stack.last() {
             Some(layer.source.clone())
         } else {
-            if let Focus::Component(n) = &self.focus.current { Some(n.clone()) } else { None }
+            // 【focus-fix】原读全局 focus.current —— TAB/点击/悬停只写本端覆盖层(P7/P9),
+            // 全局滞留在旧窗口: 窗口前缀绑定 ("LeftTree:focus=" / "RightTree:-=") 会匹配到
+            // 你【离开】的窗口而不是你【所在】的窗口 (书签跳转永远进 A 窗格的根因)。
+            // 改读本端生效焦点, 与按键路径的 {window} 占位符 (event_handler P9) 同源。
+            self.effective_focused_view()
         };
 
         if let Some(comp_name) = active_comp_name {
@@ -1510,7 +1623,9 @@ impl Engine {
             // 复用内部指令直连魔法！零延迟同步执行 UI 状态变更
             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
                 self.apply_internal_command(internal_cmd);
-                let _ = crate::exec::execute_command_silent(&full_cmd_args);
+                // 【P12a】blur 信号的静默执行同样带按键来源端身份（无身份 → 空切片 = 旧版环境）
+                let sink_env = self.active_client_key_env();
+                let _ = crate::exec::execute_command_silent(&full_cmd_args, &sink_env);
             }
         }
     }
@@ -1521,7 +1636,9 @@ impl Engine {
         while let Ok((tree_name, result)) = self.async_reload_rx.try_recv() {
             match result {
                 Ok(stdout) => {
-                    self.handle_ipc_update(&tree_name, &stdout, columns, rows);
+                    // 【P12b】reload 结果只落全局数据面（分层原则：reload 不碰分区，
+                    // 分区由脚本推送自愈）—— sink 传空串走全局路径
+                    self.handle_ipc_update(&tree_name, &stdout, "", columns, rows);
                 }
                 Err(e) => {
                     self.last_error = Some(format!("Reload failed for {}: {}", tree_name, e));

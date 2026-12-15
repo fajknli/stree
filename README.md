@@ -31,15 +31,16 @@ stree 的一切设计都源于一条职责边界：
 | 焦点、选中、展开、滚动、输入缓冲 | 点了之后干什么（`--on` 绑定的命令） |
 | 布局计算、拖拽重组 | 数据什么时候变（脚本算完 IPC 推回来） |
 | 事件路由、异步执行框架 | 状态持久化、标记池、一切业务语义 |
+| 多端投影（V5.0）：daemon + attach，各端焦点/选中/滚动/预览互不串扰 | 多端业务分区（`update --sink`，按端写数据） |
 
 数据流是一个闭环：
 
 ```text
                     TSV 数据流（4 列）
    你的脚本 ────────────────────────▶  stree 引擎
-      ▲                                  │
-      │  用户交互意图（key/鼠标）          │  渲染 TUI
-      │                                  ▼
+      ▲                                   │
+      │  用户交互意图（key/鼠标）         │  渲染 TUI
+      │                                   ▼
       └────── stree 执行你绑定的命令 ◀── 用户按键/点击
               （或脚本主动 IPC 推数据）
 ```
@@ -109,7 +110,7 @@ stree \
 
 按 `q` 退出，最终选中的 ID 会输出到 stdout——所以你可以写 `selected=$(stree ...)` 直接接住它，这就是 stree 与 shell 之间的最后一截管道。
 
-**新手第一个坑**：组件声明里的挂载名（`MainTree`、`Preview`、`Status`）必须与 `--layout` 里的窗口名**完全一致**。写错了不报错——组件对象存在，但找不到渲染位置，静默不显示。这是声明式的代价：错误不会崩，只会"没效果"。排查顺序永远是：先对名字，再查冒号切分（§5 的语法总览表）。
+**新手第一个坑**：组件声明里的挂载名（`MainTree`、`Preview`、`Status`）必须与 `--layout` 里的窗口名**完全一致**。写错了不报错——组件对象存在，但找不到渲染位置，静默不显示。
 
 ---
 
@@ -321,7 +322,7 @@ vertical(
 | `Tab` / `Ctrl-T` | 组件间切换焦点 / 跨图层切换 |
 | `Ctrl-H/J/K/L` | 方向焦点切换（空间距离最近） |
 | `Esc` | 智能级联回退，最干净状态时广播 `quit_request` |
-| `q` | 退出（最终选中 ID 输出到 stdout） |
+| `q` | 退出（最终选中 ID 输出到 stdout）；daemon 投影下 = 断开本端屏幕，会话继续 |
 
 注意两点历史变更：**多选标记已外置**（V4.0 起引擎不持有标记状态，`Space` 不再内置——用 `--on` 绑定你自己的标记脚本管理标记池）；**搜索不是内置键**（声明一个 `search:` Input，再把某个键绑到 `__ACTIVATE_INPUT__` 才有 `/` 体验）。
 
@@ -390,6 +391,25 @@ stree update "@exit"                         # 请求优雅退出
 这是"双向异步闭环"：引擎通过**信号**向外广播状态，脚本通过 **IPC** 向内操控 UI，二者在代码层完全解耦——相当于终端里的无头浏览器。
 
 **View 图形透传**：`printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel img.jpg) | stree update Preview` 可向 View 推送 Sixel/Kitty 图形字节流。有严格的体积契约（≤200KB，防止 PTY 背压卡死主线程），详见 [CLI.md](./CLI.md) §6.1。
+
+### 多终端：daemon 与投影（V5.0）
+
+一个引擎实例可以变成**无头 daemon**，让多个终端同时投它的屏——各端的焦点、选中、滚动、预览内容互不串扰：
+
+```bash
+stree --daemon fm --layout ... --tree "MainTree:cat t.tsv" --on ...   # 起无头 daemon（注册为 fm）
+stree attach fm        # 另开终端：把当前终端变成 daemon 的屏幕
+stree ls               # 列出运行中的实例
+stree kill fm          # 优雅关闭（清 socket + 注册表）
+stree update --key fm "@select MainTree file_001"   # 从任意 shell 操控指定实例
+```
+
+- 各端各看各的：TAB/悬停/点击只影响本端；`@focus`、图层显隐等 operator 操作是全局的。
+- 绑定匹配与 `{window}` 读**本端生效焦点**——`--on "LeftTree:focus=..."` 永远匹配"你所在的窗格"，不是你刚离开的。
+- 定向反馈：静默脚本环境自带发起端身份 `$STREE_CLIENT_KEY`，`stree update --key fm --sink "$STREE_CLIENT_KEY" MainTree` 可把数据只写到发起端。
+- 投影里按 `q` 只是断开本端屏幕，会话与其他投影继续跑。
+
+完整契约见 [CLI.md](./CLI.md) §8.0，设计推演见 [ARCHITECTURE.md](./ARCHITECTURE.md) §8。
 
 ### 常用状态占位符
 
@@ -476,3 +496,4 @@ cargo build --release
 ## License
 
 MIT
+

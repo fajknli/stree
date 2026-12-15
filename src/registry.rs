@@ -214,7 +214,7 @@ pub fn prune_and_read() -> std::io::Result<Vec<Entry>> {
 
 /// 探活：真发一帧 @ping，回 "OK" 才算活。
 pub fn ping(sock_path: &str, timeout: Duration) -> bool {
-    crate::ipc::send_frame(sock_path, "@ping", "", timeout)
+    crate::ipc::send_frame(sock_path, "@ping", "", None, timeout)
         .map(|r| r == "OK")
         .unwrap_or(false)
 }

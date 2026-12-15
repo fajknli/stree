@@ -2,7 +2,47 @@
 
 use crate::protocol::Dataset;
 use crate::tree::TreeNode;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// 【P12b】per-client_key 数据分区（脚本私有缓存，设计评审 §3.3）：
+/// 首次 `stree update --sink <key>` 写入某树时，以该树当前全局内容播种（数据 + 展开态克隆），
+/// 此后与全局独立演化 —— reload/全局 IPC 不碰分区（引擎 owns 全局，分区由脚本推送自愈）。
+/// 读取规则唯一收口在 Engine 的 pass 级水合（hydrate/stash_tree_partitions）：
+/// 活动端登记了 client_key 且该树存在其分区 → 分区换入 TreeState，pass 尾换回；
+/// 无分区端逐位走全局，渲染/导航/状态栏代码零改动。
+#[derive(Debug)]
+pub struct TreePartition {
+    pub dataset: Dataset,
+    pub root_tree: Vec<TreeNode>,
+    pub expanded_ids: HashSet<String>,
+    pub visible_ids: Vec<String>,
+    pub visible_depths: Vec<usize>,
+}
+
+impl TreePartition {
+    /// 分区可见集重建（分区无搜索态：只做展开裁剪；与 TreeState::rebuild_visible_ids
+    /// 的无搜索分支同构，collect_visible 共用同一实现）。
+    pub fn rebuild_visible_ids(&mut self) {
+        self.visible_ids.clear();
+        self.visible_depths.clear();
+        for root in &self.root_tree {
+            TreeState::collect_visible(root, &self.expanded_ids, &mut self.visible_ids, &mut self.visible_depths);
+        }
+    }
+
+    /// 【P8】resolve_selection 的分区形态：对分区数据集按同一契约解析（Bug #12 契约不变）：
+    /// id 在分区数据集 → 选中该 id（可见跟行 / 不可见 idx 原地）；不在 → 回退可见项。
+    pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
+        if self.dataset.entity_map.contains_key(id) {
+            let idx = self.visible_ids.iter().position(|v| v == id).unwrap_or(cur_idx);
+            (Some(id.to_string()), idx)
+        } else {
+            let new_len = self.visible_ids.len();
+            let idx = if cur_idx >= new_len && new_len > 0 { new_len - 1 } else { cur_idx };
+            (self.visible_ids.get(idx).cloned(), idx)
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct TreeState {
@@ -10,6 +50,10 @@ pub struct TreeState {
     pub root_tree: Vec<TreeNode>,
     pub selected_id: Option<String>,
     pub expanded_ids: HashSet<String>,
+    /// 【P12b】client_key → 数据分区。写入面：handle_tree_partition_update（IPC --sink）；
+    /// 读取面：Engine::hydrate_tree_partitions 按 active_sink 的 client_key 换入。
+    /// 分区生命周期 = daemon 进程内（重连同 key 直接着上；daemon 退出即清，§7.2）。
+    pub sink_partitions: HashMap<String, TreePartition>,
     pub markable: bool,
     pub visible_ids: Vec<String>,
     pub visible_depths: Vec<usize>,
@@ -30,6 +74,22 @@ pub struct TreeState {
 }
 
 impl TreeState {
+    /// 【P12b】以当前全局内容播种新分区（首次 `--sink <key>` 写入该树时调用）：
+    /// 数据集深拷贝 + 树重建（不克隆 TreeNode，build_tree 同款重建）+ 展开态克隆。
+    /// 播种后分区展开独立演化（§3.3：A 折叠的节点 B 未必该折叠）。
+    pub fn seed_partition(&self) -> TreePartition {
+        let mut part = TreePartition {
+            dataset: self.dataset.clone(),
+            root_tree: Vec::new(),
+            expanded_ids: self.expanded_ids.clone(),
+            visible_ids: Vec::new(),
+            visible_depths: Vec::new(),
+        };
+        part.root_tree = crate::tree::build_tree(&part.dataset);
+        part.rebuild_visible_ids();
+        part
+    }
+
     pub fn rebuild_visible_ids(&mut self) {
         self.visible_ids.clear();
         self.visible_depths.clear();
@@ -148,6 +208,7 @@ mod tests {
             root_tree,
             selected_id: None,
             expanded_ids: HashSet::new(),
+            sink_partitions: HashMap::new(),
             visible_ids: vec!["U-01".into()],
             visible_depths: vec![0],
             selected_idx: 0,

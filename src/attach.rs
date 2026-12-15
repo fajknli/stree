@@ -44,6 +44,12 @@ const UP_TYPE_RESIZE: u8 = 2;
 const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
 const UP_TYPE_MOUSE: u8 = 4; // 【P4→P11】鼠标上行：Down/Drag/Up/垂直滚轮 + Moved 悬停（跨格节流）
 const UP_TYPE_EXECDONE: u8 = 5; // 【P10/E】客户端本地交互命令执行完毕回执（无载荷）
+// 【P12a】客户端身份上行：[6][len u16 LE][client_key UTF-8]。客户端连接后首条消息发送；
+// daemon 登记sid ↔ client_key 映射 —— per-sink 持久分区（cwd 等）以 client_key 为键，
+// 重连换 sid 不失忆。旧客户端不发此消息（daemon 按 None 兜底）；旧 daemon 未知类型
+// 逐字节自愈丢弃，紧随其后的真实 Resize 会校正任何误解析。
+const UP_TYPE_HELLO: u8 = 6;
+const MAX_CLIENT_KEY_LEN: usize = 64;
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024; // STREE_GRAPHIC 上限 4MB，留余量
 
@@ -208,6 +214,7 @@ pub struct ClientSession {
     pending_full: bool,  // 新投影 / @sync → 下一帧标 Full
     pub cols: u16,       // 该端上报尺寸（首帧 Resize 上报前默认 80x24）
     pub rows: u16,
+    pub client_key: Option<String>, // 【P12a】该端稳定身份（HELLO 上行登记；旧客户端 = None）
 }
 
 /// 上行消息（P1：带来源 sink_id 归集，调用方按端分发）
@@ -217,6 +224,7 @@ pub enum UpMsg {
     Sync,
     Mouse(MouseEvent), // 【P4】拖拽/滚轮上行（daemon 侧重建为 crossterm 事件，走前台同款分发）
     ExecDone,          // 【P10/E】客户端本地交互命令（RUN 帧）退出回执 → daemon 统一刷新
+    Hello(String),     // 【P12a】客户端身份：client_key（engine.sink_client_keys 据此登记）
 }
 
 /// 上行事件：消息或断开（调用方据 Disconnected 删除对应 sink）
@@ -231,6 +239,7 @@ pub struct AttachServer {
     clients: std::collections::BTreeMap<u64, ClientSession>, // 按 sink_id 稳定序
     next_sink_id: u64, // 单调递增，断开不回收（陈旧 per-sink 演示态不串会话）
     next_epoch: u32,   // 沿用 v1 计数语义：首个接入 = 1，其后递增
+    client_keys: std::collections::HashMap<u64, String>, // 【P12a】sid → client_key（HELLO 登记 / 断开移除）
 }
 
 impl AttachServer {
@@ -249,6 +258,7 @@ impl AttachServer {
             clients: std::collections::BTreeMap::new(),
             next_sink_id: 0,
             next_epoch: 1,
+            client_keys: std::collections::HashMap::new(),
         })
     }
 
@@ -290,6 +300,7 @@ impl AttachServer {
                         pending_full: true, // 新投影首帧必 Full（v1 语义）
                         cols: 80,
                         rows: 24,
+                        client_key: None, // 【P12a】HELLO 到达前未知（旧客户端恒 None）
                     });
                     // 【4b】新终端光标状态未知，随 sink 复位 —— BasicSink::default() 的
                     // last_sent_show 本就是 false（调用方建 sink 时天然满足）
@@ -378,6 +389,34 @@ impl AttachServer {
                         events.push(UpEvent::Upstream(id, UpMsg::ExecDone));
                         consumed += 1;
                     }
+                    UP_TYPE_HELLO => {
+                        // 【P12a】[6][len u16 LE][client_key]：登记 sid ↔ client_key。
+                        // 畸形（长度 0 / 超上限 / 截断）丢类型字节自愈，不影响后续消息切分。
+                        if sess.read_acc.len() - consumed < 3 {
+                            break;
+                        }
+                        let klen = u16::from_le_bytes([
+                            sess.read_acc[consumed + 1],
+                            sess.read_acc[consumed + 2],
+                        ]) as usize;
+                        if klen == 0 || klen > MAX_CLIENT_KEY_LEN {
+                            consumed += 1;
+                            continue;
+                        }
+                        if sess.read_acc.len() - consumed < 3 + klen {
+                            break;
+                        }
+                        let key_bytes = &sess.read_acc[consumed + 3..consumed + 3 + klen];
+                        if let Ok(key) = std::str::from_utf8(key_bytes) {
+                            let key = key.trim().to_string();
+                            if !key.is_empty() {
+                                sess.client_key = Some(key.clone());
+                                self.client_keys.insert(id, key.clone());
+                                events.push(UpEvent::Upstream(id, UpMsg::Hello(key)));
+                            }
+                        }
+                        consumed += 3 + klen;
+                    }
                     _ => {
                         consumed += 1; // 未知类型：丢一个字节自愈
                     }
@@ -387,6 +426,7 @@ impl AttachServer {
         }
         for id in dead {
             self.clients.remove(&id);
+            self.client_keys.remove(&id); // 【P12a】端身份映射随会话一并移除
             events.push(UpEvent::Disconnected(id));
         }
         events
@@ -425,6 +465,13 @@ impl AttachServer {
     /// 当前存活会话的 sink_id（升序，BTreeMap 序）。
     pub fn sink_ids(&self) -> Vec<u64> {
         self.clients.keys().copied().collect()
+    }
+
+    /// 【P12a】该端登记的 client_key（未发 HELLO 的旧客户端 = None）。
+    /// daemon 主循环不直接使用 —— 身份经 UpMsg::Hello 流入 engine.sink_client_keys；
+    /// 本查询器留给调试/后续按 key 找端的场景。
+    pub fn client_key_of(&self, sink_id: u64) -> Option<&str> {
+        self.client_keys.get(&sink_id).map(|s| s.as_str())
     }
 
     /// 把渲染字节装帧下发（per 会话）。空转帧（只有复位+隐藏光标）不下发，
@@ -497,6 +544,49 @@ impl AttachServer {
 // 投影客户端（stree attach <key>）
 // ============================================================
 
+/// 【P12a】client_key 载入/生成：首次 attach 生成并落盘（${XDG_CACHE_HOME:-~/.cache}/stree/
+/// attach_client.id），之后每次 attach 复用 —— per-sink 持久状态（cwd 等分区）以它为键，
+/// 重连/断开换 sink_id 不失忆（screen -x 的 detach/attach 语义）。
+/// 同一终端缓存被多处 attach = 共享同一分区（tmux 同会话双视图语义，文档明示）。
+fn load_or_create_client_key() -> String {
+    let dir = std::env::var("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            std::path::PathBuf::from(home).join(".cache")
+        })
+        .join("stree");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("attach_client.id");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let t = s.trim();
+        // 只接受形态合法的旧值（字母数字/-/_，≤64 字节）；损坏即重生成
+        if !t.is_empty() && t.len() <= MAX_CLIENT_KEY_LEN
+            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return t.to_string();
+        }
+    }
+    let key = format!(
+        "c-{:016x}-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+    );
+    let _ = std::fs::write(&path, &key);
+    key
+}
+
+/// 【P12a】HELLO 上行编码：[6][len u16 LE][client_key UTF-8]。
+fn encode_hello(key: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(3 + key.len());
+    buf.push(UP_TYPE_HELLO);
+    buf.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    buf.extend_from_slice(key.as_bytes());
+    buf
+}
+
 pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     let entry = crate::registry::lookup_alive(key)?.ok_or_else(|| {
         format!("[stree-attach] no alive daemon with key '{}'. Run 'stree ls'.", key)
@@ -506,6 +596,15 @@ pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let stream = UnixStream::connect(&entry.attach_sock)?;
+
+    // 【P12a】身份先行：HELLO 是连接后首条消息（在尺寸上报前）。
+    // 旧 daemon 收到未知类型逐字节自愈丢弃；紧随其后的真实 Resize 校正任何误解析。
+    let client_key = load_or_create_client_key();
+    {
+        let mut s = &stream;
+        s.write_all(&encode_hello(&client_key))?;
+        s.flush()?;
+    }
 
     // 初始尺寸先行上报（daemon 在第一次渲染前应用，首个全量帧就是投影的真实尺寸）
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
@@ -523,7 +622,7 @@ pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     stdout.execute(EnableMouseCapture)?; // 【P4】鼠标上行：拖拽/滚轮转发 daemon（选区让位，同 tmux 语义）
     stdout.flush()?;
 
-    let result = attach_main_loop(&stream, &mut stdout);
+    let result = attach_main_loop(&stream, &mut stdout, &client_key);
 
     // 无条件恢复终端
     let _ = terminal::disable_raw_mode();
@@ -544,6 +643,7 @@ pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 fn attach_main_loop(
     sock: &UnixStream,
     out: &mut std::io::BufWriter<std::io::Stdout>,
+    client_key: &str, // 【P12a】RUN 帧本地执行时注入 STREE_CLIENT_KEY（客户端侧脚本同获身份）
 ) -> Result<String, Box<dyn std::error::Error>> {
     // 下行：独立线程做阻塞式定长读帧，经通道交给主循环
     let reader = sock.try_clone()?;
@@ -654,7 +754,9 @@ fn attach_main_loop(
                         let _ = out.execute(terminal::LeaveAlternateScreen);
                         let _ = out.execute(cursor::Show);
                         let _ = out.flush();
-                        let _ = std::process::Command::new("sh").arg("-c").arg(&cmd).status();
+                        let _ = std::process::Command::new("sh").arg("-c").arg(&cmd)
+                            .env("STREE_CLIENT_KEY", client_key) // 【P12a】本地交互执行同样带端身份
+                            .status();
                         let _ = terminal::enable_raw_mode();
                         let _ = out.execute(terminal::EnterAlternateScreen);
                         let _ = out.execute(EnableMouseCapture);

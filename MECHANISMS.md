@@ -246,7 +246,7 @@ Note: if `What` contains spaces or does not match these patterns, the binding is
 
 Internal events emitted by the engine, so scripts can react to UI state changes without polling. The signal pool (8 signals):
 
-- **select** — fired when the highlighted cursor moves in a Tree. Debounced to 200ms: scrolling through 10 items quickly fires it once after you stop, so your preview script is not executed 10 times.
+- **select** — fired when the highlighted cursor moves in a Tree. Payload-level dedup plus a 200ms throttle with tail-edge resend: scrolling through 10 items quickly fires it once after you stop, and the final selection is guaranteed to arrive within 200ms (older engines dropped the in-window tail silently, so the last selection could be lost forever). Multi-terminal note: dedup keys are bucketed per projection, so two attached terminals never swallow each other's selections.
 - **click** — single mouse left-click on a node (requires the Tree to have the `click:` prefix).
 - **confirm** — double mouse click, OR the `__ENTER__` internal command (usually the Enter key).
 - **right_click** — single mouse right-click on a node. Bind it via `--on` for box-select marking and similar business.
@@ -370,6 +370,39 @@ It triggers a full reload: every Tree's source command is re-executed (and relat
 
 ---
 
+## Daemon & projections (multi-terminal, V5.0)
+
+One engine does not have to own just one terminal anymore. The same binary can run **headless** and let several terminals project onto it:
+
+```bash
+# 1. start a headless daemon (registered under a key; the launcher exits once it is ready)
+stree --daemon fm --layout ... --tree "MainTree:cat t.tsv" --on ...
+
+# 2. from any other terminal: turn it into a screen of the daemon
+stree attach fm
+
+# 3. housekeeping
+stree ls                 # list registered instances (ping-checked)
+stree kill fm            # SIGTERM, unified shutdown (socket + registry cleaned)
+
+# 4. drive the daemon from any shell / script
+./generate.sh | stree update --key fm MainTree
+```
+
+What each terminal sees is **its own slice of the state**: TAB, hover and clicks write to the per-projection focus overlay; selection, scroll offsets, preview buffers and even the preview child processes are per-projection. Operator-level actions (`@focus`, showing/hiding layers, popup focus restore) write the global ledger and are shared.
+
+Binding matching reads the **effective focus of the acting terminal** (its overlay, or the global ledger when it has none) — so window-scoped bindings like `--on "LeftTree:focus=..."` fire for the window the user is actually on, not the one they left. Same for `{window}`.
+
+Per-terminal data partitions: a silent script can write feedback to **only the terminal that triggered it** — the engine exposes the caller's identity as `$STREE_CLIENT_KEY`, and the script passes it back:
+
+```bash
+./batch.sh | stree update --key fm --sink "$STREE_CLIENT_KEY" MainTree
+```
+
+Sinks without a partition read the global one (byte-identical to the old behavior). `q` in a projection just detaches that terminal; the session and the other screens keep running.
+
+---
+
 ## --status-col
 
 Works on Tree; consumes the 4th column (Tags), split by comma.
@@ -421,3 +454,4 @@ Exactly 11 keys, no overlaying or partial themes:
 - `--scroll-step <N>` — wheel scrolls N lines at a time, default 1.
 - `--max-lines <N>` — how many lines from an external source a View may capture, default 1000. Beyond that, output is cut off and the external process is killed (guards against stalls).
 - `--border-chars "WindowName:┌┐└┘│─"` — custom border characters for windows that declare a border. Exactly **6 chars** in the order: top-left `┌`, top-right `┐`, bottom-left `└`, bottom-right `┘`, vertical `│`, horizontal `─`. No spaces or separators between them. Repeatable, scoped per window name.
+

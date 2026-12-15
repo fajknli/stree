@@ -25,7 +25,10 @@ pub fn execute_binding(
     // 原路径在 daemon 门控下 stdin=null 执行（attach 用户完全看不到），在前台同进程场景
     // 也会误开在操作员终端。经 RUN 帧下发到该端客户端本地交互执行，客户端退出后
     // ExecDone 回执 → daemon 侧 post_interactive_refresh 统一刷新。
-    if !is_silent && engine.active_key_source != 0 {
+    // 【P12a 修正】判据从 active_key_source != 0 改为 attach_run_tx 是否存在（= daemon 形态）：
+    // daemon 的首个 attach 客户端继承 void 的 sink_id=0，旧判据会把它的非静默绑定
+    // 误落到 daemon 门控分支（stdin=null 不可见执行）——RUN 帧永远轮不到 0 号端。
+    if !is_silent && engine.attach_run_tx.is_some() {
         if let Some(tx) = &engine.attach_run_tx {
             let _ = tx.send((engine.active_key_source, full_cmd_args.join(" ")));
             return;
@@ -42,10 +45,17 @@ pub fn execute_binding(
         // 同步阻塞照旧（status() 等命令跑完），命令照样执行、效果照样发生。
         // stdin 显式断粮：真正交互式的命令（vim/less）读到 EOF 立刻退出，不会挂死；
         // stdout/stderr 继承 daemon 的日志流（spawn_daemon_and_wait 已重定向）。
-        let status = Command::new(&full_cmd_args[0])
-            .args(&full_cmd_args[1..])
-            .stdin(Stdio::null())
-            .status();
+        // 【P12a】daemon 门控分支同样注入按键来源端身份（attach 端按 l 的静默脚本
+        // 也能拿到 STREE_CLIENT_KEY）；无身份（前台/void）→ 空切片，环境与旧版逐位一致。
+        let status = {
+            let mut cmd = Command::new(&full_cmd_args[0]);
+            cmd.args(&full_cmd_args[1..])
+                .stdin(Stdio::null());
+            for (k, v) in engine.active_client_key_env() {
+                cmd.env(k, v);
+            }
+            cmd.status()
+        };
 
         match status {
             Ok(s) => {
@@ -78,14 +88,21 @@ pub fn execute_binding(
         // handle_ipc_update 自带 选中重解析/View 广播/脏标记 完整链路）；
         // 显式整树重载仍保留 signal reload 路径（trigger_reload 不受影响）。
         let args: Vec<String> = full_cmd_args.to_vec();
+        // 【P12a】按键来源端身份注入：attach 端按的键 → 脚本拿到 STREE_CLIENT_KEY，
+        // 由此决定自己的持久状态与 IPC 推送落在哪个 per-sink 分区。
+        // 前台/void（active_key_source = 0）→ 空 Vec，Command 环境与旧版逐位一致。
+        let sink_env = engine.active_client_key_env();
 
         std::thread::spawn(move || {
-            let _ = Command::new(&args[0])
-                .args(&args[1..])
+            let mut cmd = Command::new(&args[0]);
+            cmd.args(&args[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::null());
+            for (k, v) in &sink_env {
+                cmd.env(k, v);
+            }
+            let _ = cmd.status();
         });
 
         drain_terminal_events();
