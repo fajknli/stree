@@ -112,6 +112,10 @@ enum Commands {
     /// 投影：连上 daemon，把当前终端变成它的屏幕
     Attach {
         key: String,
+        /// 【P12 可控改造】显式指定会话名。不指定则每次生成全新随机 key（完全独立）。
+        /// 指定后，多个 attach 共享同一 client_key，实现 tmux 式的会话恢复/共享。
+        #[arg(long)]
+        session: Option<String>,
     },
     /// 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）
     Kill {
@@ -128,8 +132,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Commands::Ls) = cli.command {
         return cmd_ls();
     }
-    if let Some(Commands::Attach { key }) = cli.command {
-        return attach::run_attach_client(&key);
+    if let Some(Commands::Attach { key, session }) = cli.command {
+        return attach::run_attach_client(&key, session.as_deref());
     }
     if let Some(Commands::Kill { key }) = cli.command {
         return cmd_kill(&key);
@@ -813,7 +817,7 @@ fn daemon_sink_pass(
         && layout_cache.fingerprint == fp;
     if !cache_ok {
         engine.precalculate_auto_sizes(cols_x, rows_x);
-        let mut rects = engine.calc_all_rects(cols_x, rows_x);
+        let rects = engine.calc_all_rects(cols_x, rows_x);
         engine.rebuild_draggable_edges(cols_x, rows_x);
 
         let mut view_rects_info = std::collections::HashMap::new();

@@ -319,6 +319,9 @@ echo "[ERR] ..." | stree update Status       # StatusBar 临时消息推送（3�
 ./generate-data.sh | stree update --key mysession MainTree
 # 定向数据面：写入指定端身份的持久分区（缺省 = 全局分区，与旧版逐位一致）
 ./generate-data.sh | stree update --key mysession --sink "$STREE_CLIENT_KEY" MainTree
+多端模式下的定向更新：
+当多个终端连接到同一个 Daemon 时，使用 --sink 参数可以确保数据只推送到特定的终端分区，避免干扰其他用户的视图。
+./scan.sh | stree update --key fm --sink "$STREE_CLIENT_KEY" MainTree
 ```
 
 **数据面分区（V5.0）**：attach 客户端连接时以端身份（`client_key`）登记；引擎为每个端身份维护 Tree 数据的**持久分区**——`--sink` 定向写入后，该端的渲染、导航、状态栏指标与 emit 载荷全部按分区取数，其余端不受影响。无分区的端读全局分区。典型用法：静默脚本用 `$STREE_CLIENT_KEY` 回填 `--sink`，让批量操作的反馈只出现在发起端的屏幕上（重连换 sid 不失忆，分区以 client_key 为键持久存在）。

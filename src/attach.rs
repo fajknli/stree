@@ -30,6 +30,8 @@ use crossterm::{cursor, terminal, ExecutableCommand};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
+use std::sync::mpsc;
+
 
 use crate::ui::RenderSink; // 【2a 步骤 4b】发送侧光标状态随 sink（last_sent_show）
 
@@ -215,6 +217,10 @@ pub struct ClientSession {
     pub cols: u16,       // 该端上报尺寸（首帧 Resize 上报前默认 80x24）
     pub rows: u16,
     pub client_key: Option<String>, // 【P12a】该端稳定身份（HELLO 上行登记；旧客户端 = None）
+
+    // 【Phase 2 Complete】 Async write fields
+    tx: mpsc::SyncSender<Vec<u8>>, // 显式声明为 Vec<u8>
+    write_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// 上行消息（P1：带来源 sink_id 归集，调用方按端分发）
@@ -240,6 +246,25 @@ pub struct AttachServer {
     next_sink_id: u64, // 单调递增，断开不回收（陈旧 per-sink 演示态不串会话）
     next_epoch: u32,   // 沿用 v1 计数语义：首个接入 = 1，其后递增
     client_keys: std::collections::HashMap<u64, String>, // 【P12a】sid → client_key（HELLO 登记 / 断开移除）
+}
+
+/// 【Phase 2 Complete】安全的非阻塞全量写入。
+/// 遇到 WouldBlock 时短暂休眠重试，绝不修改 Socket 的阻塞状态，
+/// 从而 100% 保证主线程的 drain_upstream(read) 永远不会被意外阻塞。
+fn write_all_nonblocking(stream: &mut UnixStream, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // 内核缓冲区满，让出 CPU，1ms 后重试。
+                // 因为在独立线程，这绝不会影响 Daemon 主循环！
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl AttachServer {
@@ -291,16 +316,38 @@ impl AttachServer {
                     self.next_sink_id += 1;
                     let epoch = self.next_epoch;
                     self.next_epoch = self.next_epoch.wrapping_add(1);
+
+                    // In AttachServer::accept_pending
+
+                    // In src/attach.rs, inside accept_pending
+
+                    let (tx, rx): (mpsc::SyncSender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) = mpsc::sync_channel(10);
+                    let stream_clone = stream.try_clone().expect("Failed to clone stream for writer");
+
+                    // Spawn dedicated write thread
+                    let handle = std::thread::spawn(move || {
+                        let mut stream = stream_clone; // 在线程内获取可变所有权
+                        for frame in rx.iter() {
+                            if write_all_nonblocking(&mut stream, &frame).is_err() {
+                                // 写入失败（如客户端已断开 EPIPE），安全退出线程，释放资源
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                    });
+
                     self.clients.insert(id, ClientSession {
                         sink_id: id,
                         stream,
                         read_acc: Vec::new(),
                         epoch,
                         seq: 0,
-                        pending_full: true, // 新投影首帧必 Full（v1 语义）
+                        pending_full: true,
                         cols: 80,
                         rows: 24,
-                        client_key: None, // 【P12a】HELLO 到达前未知（旧客户端恒 None）
+                        client_key: None,
+                        tx, // 这里现在会匹配 SyncSender<Vec<u8>>
+                        write_thread: Some(handle),
                     });
                     // 【4b】新终端光标状态未知，随 sink 复位 —— BasicSink::default() 的
                     // last_sent_show 本就是 false（调用方建 sink 时天然满足）
@@ -481,31 +528,21 @@ impl AttachServer {
     /// 把渲染字节装帧下发（per 会话）。空转帧（只有复位+隐藏光标）不下发，
     /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
     /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
+    // In AttachServer::send_frame
+
+    /// 把渲染字节装帧下发（per 会话）。空转帧（只有复位+隐藏光标）不下发，
+    /// 但如果上一帧带光标 Show，则空转帧也要发（投影需要收到 Hide）；
+    /// 如果有挂起的 @sync/新投影全量请求，空转帧也放行 —— 客户端在等对齐帧。
     pub fn send_frame(&mut self, sink_id: u64, payload: &[u8], sink: &mut dyn RenderSink) {
-        // take/回插模式：写失败就地移除该会话（调用方 sinks 表的孤儿项由 Disconnected 路径兜底，
-        // 上限 MAX_SINKS 不泄漏）
-        let mut sess = match self.clients.remove(&sink_id) {
+        let sess = match self.clients.get_mut(&sink_id) {
             Some(s) => s,
             None => return,
         };
+
         let is_idle = payload == IDLE_PAYLOAD;
         if is_idle && !sink.last_sent_show() && !sess.pending_full {
-            self.clients.insert(sink_id, sess);
             return; // 空转帧过滤
         }
-
-        // just for test, don't open it in real tool
-        // 【临时验收：@sync 断号】只丢 DIFF 帧，制造 seq 空洞；Full 永远放行，
-        // 且不碰 pending_full —— 否则首帧 Full 被丢后客户端永久黑屏。
-        //if !sess.pending_full {
-        //    use std::sync::atomic::{AtomicU32, Ordering};
-        //    static DROP_COUNTER: AtomicU32 = AtomicU32::new(0);
-        //    let n = DROP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        //    if n % 5 == 4 {
-        //        sess.seq = sess.seq.wrapping_add(1);
-        //        return;
-        //    }
-        //}
 
         let frame_type = if sess.pending_full { FRAME_TYPE_FULL } else { FRAME_TYPE_DIFF };
         let mut frame = Vec::with_capacity(payload.len() + 14);
@@ -515,21 +552,27 @@ impl AttachServer {
         frame.extend_from_slice(&sess.seq.to_be_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
+
         sess.seq = sess.seq.wrapping_add(1);
         sess.pending_full = false;
 
-        // 【fix】临时切回阻塞写：socket 是 nonblocking（drain_upstream 的 read 需要），
-        // 但 write_all 在 nonblocking 上写大帧（sixel 几 MB）会 WouldBlock → 返回 Err →
-        // 下面误判"对端已死"移除连接 → 客户端报 "daemon closed the connection"。
-        // 阻塞写会等客户端读走（流控），真对端关闭时 write_all 仍返回 EPIPE/ECONNRESET。
-        let _ = sess.stream.set_nonblocking(false);
-        let write_ok = sess.stream.write_all(&frame).is_ok();
-        let _ = sess.stream.set_nonblocking(true); // 恢复非阻塞（drain_upstream 依赖）
-        if !write_ok {
-            return; // 真的写失败（对端关闭），不回插
+        // 【Phase 2 Complete】非阻塞推入队列。
+        match sess.tx.try_send(frame) {
+            Ok(_) => {
+                // 成功推入队列，主线程瞬间返回，零阻塞！
+            }
+            Err(mpsc::TrySendError::Full(_)) => {
+                // 【背压机制】队列满了（客户端太慢）。
+                // 策略：丢弃当前 Diff 帧，并标记下一次发送 Full 帧。
+                // 这防止了 Daemon 内存溢出，且主循环绝不阻塞。
+                sess.pending_full = true;
+                eprintln!("[WARN] Sink {} 队列已满，触发背压丢弃 Diff 帧。", sink_id);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                // 客户端已断开，写线程已退出，主循环稍后会通过 drain_upstream 清理
+            }
         }
-        let _ = sess.stream.flush();
-        self.clients.insert(sink_id, sess);
+
         sink.set_last_sent_show(payload.len() >= CURSOR_SHOW_SEQ.len()
             && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ));
     }
@@ -537,15 +580,19 @@ impl AttachServer {
     /// 【语义修正 v2.1】指定投影请求退出（__EXIT__）：只断开该端，其余会话与监听不受扰；
     /// daemon 继续运行，该端重连（新 sink_id）时走 Full 帧重新对齐。
     pub fn kick(&mut self, sink_id: u64) {
-        if let Some(mut s) = self.clients.remove(&sink_id) {
+        if let Some(s) = self.clients.remove(&sink_id) { // 去掉 mut
             let _ = s.stream.shutdown(std::net::Shutdown::Both);
         }
     }
 
     pub fn cleanup(&mut self) {
-        // BTreeMap 无 stable drain()，用 take 整体接管后逐个关闭
-        for (_, mut s) in std::mem::take(&mut self.clients) {
+        for (_, s) in std::mem::take(&mut self.clients) { // 移除了 mut
             let _ = s.stream.shutdown(std::net::Shutdown::Both);
+            // Drop the sender to close the channel, then join the thread
+            drop(s.tx);
+            if let Some(handle) = s.write_thread {
+                let _ = handle.join();
+            }
         }
         let _ = std::fs::remove_file(&self.socket_path);
     }
@@ -555,39 +602,6 @@ impl AttachServer {
 // 投影客户端（stree attach <key>）
 // ============================================================
 
-/// 【P12a】client_key 载入/生成：首次 attach 生成并落盘（${XDG_CACHE_HOME:-~/.cache}/stree/
-/// attach_client.id），之后每次 attach 复用 —— per-sink 持久状态（cwd 等分区）以它为键，
-/// 重连/断开换 sink_id 不失忆（screen -x 的 detach/attach 语义）。
-/// 同一终端缓存被多处 attach = 共享同一分区（tmux 同会话双视图语义，文档明示）。
-fn load_or_create_client_key() -> String {
-    let dir = std::env::var("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            std::path::PathBuf::from(home).join(".cache")
-        })
-        .join("stree");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("attach_client.id");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        let t = s.trim();
-        // 只接受形态合法的旧值（字母数字/-/_，≤64 字节）；损坏即重生成
-        if !t.is_empty() && t.len() <= MAX_CLIENT_KEY_LEN
-            && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return t.to_string();
-        }
-    }
-    let key = format!(
-        "c-{:016x}-{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        std::process::id(),
-    );
-    let _ = std::fs::write(&path, &key);
-    key
-}
 
 /// 【P12a】HELLO 上行编码：[6][len u16 LE][client_key UTF-8]。
 fn encode_hello(key: &str) -> Vec<u8> {
@@ -598,7 +612,7 @@ fn encode_hello(key: &str) -> Vec<u8> {
     buf
 }
 
-pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_attach_client(key: &str, session_name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let entry = crate::registry::lookup_alive(key)?.ok_or_else(|| {
         format!("[stree-attach] no alive daemon with key '{}'. Run 'stree ls'.", key)
     })?;
@@ -608,9 +622,36 @@ pub fn run_attach_client(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     let stream = UnixStream::connect(&entry.attach_sock)?;
 
+    // 【P12 终极可控改造】三层优先级决定 client_key：
+    // 1. CLI --session <name> (显式会话恢复/共享)
+    // 2. 环境变量 STREE_CLIENT_KEY (wrapper 脚本控制)
+    // 3. 默认：每次生成全新随机 key (完全独立，杜绝状态污染)
+    let client_key = session_name
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("STREE_CLIENT_KEY").ok().filter(|k| !k.trim().is_empty()))
+        .unwrap_or_else(|| {
+            format!(
+                "c-{:016x}-{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                std::process::id(),
+            )
+        });
+
+    // 【P12 可控改造·消毒】身份三层解析后统一校验：
+    // 1. 防止路径遍历：client_key 可能会被套件脚本用于拼接文件名 (如 cwd_${key})
+    // 2. 防止协议失步：encode_hello 以 u16 存长度，超长会导致截断
+    // (注：随机生成的 key 仅含 a-z, 0-9, '-'，天然通过此校验)
+    if client_key.len() > 64
+        || !client_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("[stree-attach] --session/STREE_CLIENT_KEY 仅允许 a-zA-Z0-9_-，长度 1-64".into());
+    }
+
     // 【P12a】身份先行：HELLO 是连接后首条消息（在尺寸上报前）。
     // 旧 daemon 收到未知类型逐字节自愈丢弃；紧随其后的真实 Resize 校正任何误解析。
-    let client_key = load_or_create_client_key();
     {
         let mut s = &stream;
         s.write_all(&encode_hello(&client_key))?;

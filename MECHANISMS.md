@@ -401,6 +401,12 @@ Per-terminal data partitions: a silent script can write feedback to **only the t
 
 Sinks without a partition read the global one (byte-identical to the old behavior). `q` in a projection just detaches that terminal; the session and the other screens keep running.
 
+
+Suite Developer Checklist for Daemon Mode:
+Does every stree update that changes navigation state use --sink "$STREE_CLIENT_KEY"?
+Are state files (like cwd) named with the client key to prevent collision?
+Do interactive scripts avoid calling stree update?
+
 ---
 
 ## --status-col
