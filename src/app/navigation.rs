@@ -340,10 +340,8 @@ impl Engine {
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            // 【S6】钳制 = 内容总行数（组件逻辑态）- per-sink rect_height，与旧 max_offset_for 同值
-            let total = match self.components.get(&focused_name) {
-                Some(Component::View(v)) => v.total_lines(), _ => 0
-            };
+            // 【S6】钳制 = 本端槽真实行数 - per-sink rect_height（草稿区帧外是 Empty，不可读）
+            let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
             let cur = self.view_scroll_of(&focused_name);
             self.set_view_scroll(&focused_name, (cur + 1).min(total.saturating_sub(rect_h as usize)));
@@ -390,10 +388,7 @@ impl Engine {
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            // 【S6】per-sink rect_height + 内容总行数现算钳制
-            let total = match self.components.get(&focused_name) {
-                Some(Component::View(v)) => v.total_lines(), _ => 0
-            };
+            let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
             self.set_view_scroll(&focused_name, total.saturating_sub(rect_h as usize));
             self.mark_dirty(&focused_name);
@@ -459,10 +454,7 @@ impl Engine {
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            // 【S6】per-sink rect_height + 内容总行数现算钳制
-            let total = match self.components.get(&focused_name) {
-                Some(Component::View(v)) => v.total_lines(), _ => 0
-            };
+            let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
             let cur = self.view_scroll_of(&focused_name);
             self.set_view_scroll(&focused_name, (cur + n).min(total.saturating_sub(rect_h as usize)));
@@ -539,10 +531,7 @@ impl Engine {
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
-            // 【S6】per-sink rect_height + 内容总行数现算钳制
-            let total = match self.components.get(name) {
-                Some(Component::View(v)) => v.total_lines(), _ => 0
-            };
+            let total = self.view_content_lines(name);
             let (_, rect_h) = self.view_rect_of(name);
             let cur = self.view_scroll_of(name);
             self.set_view_scroll(name, (cur + n).min(total.saturating_sub(rect_h as usize)));
@@ -580,9 +569,7 @@ impl Engine {
         // 【S6】先取 per-sink 基准与内容总行数（在 components 借用之前，避免借用交叉）
         let old_tree_v = self.tree_v_scroll_of(&focused_name);
         let old_view_v = self.view_scroll_of(&focused_name);
-        let view_total = match self.components.get(&focused_name) {
-            Some(Component::View(v)) => v.total_lines(), _ => 0
-        };
+        let view_total = self.view_content_lines(&focused_name);
 
         // 【P8】基准行取本端生效选中（components 借用前取，避免借用交叉）；选中随投影写覆盖层
         let (_, eff_sel_idx) = self.tree_selection_of(&focused_name);

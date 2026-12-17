@@ -1055,6 +1055,26 @@ impl Engine {
             .and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0)
     }
 
+    /// 【修复】导航期读 View 的"真实内容行数"：优先本端槽（ViewSlot，渲染期才换入草稿区的
+    /// 那份真内容），无槽才回退 ViewState.content（草稿区，通常是 Empty）。
+    /// 为什么需要：view_scroll 是 per-sink 演示态，但 total_lines() 读的是渲染后已被换回
+    /// Empty 的草稿字段 → total 恒=1 → clamp(total-rect_h)≤0 → 滚轮/j-k 全滚不动。
+    /// 与 precalculate_auto_sizes 的 view_slot_of 读法同口径。
+    pub fn view_content_lines(&self, name: &str) -> usize {
+        if let Some(slot) = self.view_slot_of(self.active_sink, name) {
+            match &slot.content {
+                crate::app::view::ViewContent::Text(t) => return t.lines().count(),
+                crate::app::view::ViewContent::Graphic(_) => return 1,
+                crate::app::view::ViewContent::Empty => { /* 落到下方回退 */ }
+            }
+        }
+        // 回退：渲染帧内（草稿区正持真内容）或极端无槽情形
+        match self.components.get(name) {
+            Some(Component::View(v)) => v.total_lines(),
+            _ => 0,
+        }
+    }
+
     /// 指定 View 在当前活动投影下的最近布局矩形 (width, height)（无记录 = (0,0)）
     pub fn view_rect_of(&self, name: &str) -> (u16, u16) {
         self.sink_view_states.get(&self.active_sink)
@@ -1285,19 +1305,20 @@ impl Engine {
     }
 
     pub fn update_view_rects(&mut self, view_rects: HashMap<String, (usize, u16, u16)>) {
-        // 【S6】矩形尺寸与滚动钳制都是 per-sink 演示态（原 ViewState.rect_width/rect_height
-        // 与 scroll_offset 持久钳制）。单投影下 context 里的值与旧字段逐位一致；
-        // 多投影下各投影用自己的矩形各自钳制，尺寸污染互不可见（S1/S3 残留在此收口）。
-        let pvs = self.sink_view_states.entry(self.active_sink).or_default();
+        // 【S6】矩形尺寸与滚动钳制都是 per-sink 演示态。
+        // 【修复】钳制上限改用本端槽真实行数：原 v.max_offset_for 读草稿区，帧外恒 Empty
+        // → max_off=0 → 每帧把导航刚设的滚动清零（与导航 clamp 同源的第 6 处病灶）。
+        // 借用注意：view_content_lines 是 &self 全引擎方法，须在 pvs 可变借用前调用；
+        // 顺手去掉无谓的 get_mut（本函数只读组件变体，不写组件）。
         for (name, (max_rows, width, height)) in view_rects {
-            if let Some(Component::View(v)) = self.components.get_mut(&name) {
-                let max_off = v.max_offset_for(max_rows);
-                let cur = pvs.view_scroll.get(&name).copied().unwrap_or(0);
-                if cur > max_off {
-                    pvs.view_scroll.insert(name.clone(), max_off);
-                }
-                pvs.view_rect.insert(name.clone(), (width, height));
+            if !matches!(self.components.get(&name), Some(Component::View(_))) { continue; }
+            let max_off = self.view_content_lines(&name).saturating_sub(max_rows);
+            let pvs = self.sink_view_states.entry(self.active_sink).or_default();
+            let cur = pvs.view_scroll.get(&name).copied().unwrap_or(0);
+            if cur > max_off {
+                pvs.view_scroll.insert(name.clone(), max_off);
             }
+            pvs.view_rect.insert(name, (width, height));
         }
     }
 
