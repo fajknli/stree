@@ -27,6 +27,11 @@ pub fn draw_tree_window(
     let _highlight_start = "\x1b[38;2;201;59;59m";
     let _highlight_end = "\x1b[39m";
 
+    // 【平铺优化】全局判定：这棵树是否真的有层级（有 relations 且至少一处非空子节点）。
+    // 无层级 → 整树按"可选列表"渲染，压掉缩进与箭头槽，只留 1 格左边距；
+    // 有层级 → 完全走原逻辑。用全局判定而非逐行 depth==0，避免展开/折叠时根行左右跳动。
+    let is_flat = !tree.dataset.child_index.iter().any(|(_, kids)| !kids.is_empty());
+
     for i in start..end {
         let id = &tree.visible_ids[i];
         let depth = tree.visible_depths[i];
@@ -36,13 +41,14 @@ pub fn draw_tree_window(
         let is_selected = selected_id == Some(id.as_str());
 
         let mut display = String::with_capacity(depth * 2 + entity.display.len() + 5);
-        display.push(' ');
-        for _ in 0..depth * 2 { display.push(' '); }
-
-        let has_children = tree.dataset.child_index.contains_key(id);
-        let is_expanded = tree.expanded_ids.contains(id);
-        if has_children { display.push(if is_expanded { 'v' } else { '>' }); } else { display.push(' '); }
-        display.push(' ');
+        display.push(' '); // 1 格左边距（列表/树都保留）
+        if !is_flat {
+            for _ in 0..depth * 2 { display.push(' '); }
+            let has_children = tree.dataset.child_index.contains_key(id);
+            let is_expanded = tree.expanded_ids.contains(id);
+            if has_children { display.push(if is_expanded { 'v' } else { '>' }); } else { display.push(' '); }
+            display.push(' ');
+        }
 
         // 【新增】高亮匹配的子串
         if let Some(query) = query_opt {
