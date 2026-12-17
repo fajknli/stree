@@ -199,7 +199,7 @@ vertical(
 
 **通用约束**：组件名 / 窗口名 / keymap 名不能含 `:`；`keymap:` 与 `search-scope:` 的值也不能含 `:`；末段（命令、模板）冒号安全。违反不报错，直接解析错乱——这是声明语法目前最大的坑，命名守规矩就能完全避开。
 
-### 5.1 前缀池（9 个，各组件只认自己的）
+### 5.1 前缀池（10 个，各组件只认自己的）
 
 | 前缀 | 适用 | 作用 |
 | :--- | :--- | :--- |
@@ -209,6 +209,7 @@ vertical(
 | `focus:` | Tree | 获得键盘焦点时触发 `focus` 信号 |
 | `nomark:` | Tree | 关闭引擎内置的 `__marked__` 标签渲染（标记完全交给你自己的脚本时用） |
 | `keymap:` | Tree, View | 声明 Keymap 继承链，如 `keymap:default+bookmarks`（见 §6.4） |
+| `tabwidth:` | View | Tab 展开的制表位宽度（默认 8）。预览 Tab 缩进的源码时对齐编辑器，如 `tabwidth:4`。Tree 写了会被忽略 |
 | `instant:` | Input | 瞬时模式：任意字符键立即提交，专为 y/n 确认设计。**必须写在 `search:` 之前** |
 | `search:` | Input | 实时搜索模式：输入时引擎原生模糊过滤目标 Tree，不执行提交模板 |
 | `search-scope:` | Tree | 搜索范围：`all`（默认）/ `id` / `display` / `path`，可逗号组合。Tags 永不参与 |
@@ -226,13 +227,14 @@ vertical(
 ### 5.3 `--view`：预览组件
 
 ```bash
---view "[nohover:][nofocus:][keymap:chain] Name:CmdTemplate"
+--view "[nohover:][nofocus:][keymap:chain][tabwidth:N] Name:CmdTemplate"
 ```
 
 - Tree 选中变化时**异步**执行命令（后台线程 + mpsc 通道），大文件预览不卡 UI。
 - **防抖**：选中 ID 未变直接复用内存缓冲，万级节点滚动零 fork。
 - **竞态保护**：慢命令返回时校验目标 ID，过期结果丢弃。
 - `{width}` / `{height}` 展开为内容区实际尺寸（已扣边框），可用来生成自适应宽度的输出。
+- **Tab 缩进**：`\t` 展开到下一个制表位，宽度由 `tabwidth:N` 控制（默认 8）。预览 C/Go 等 Tab 缩进源码时，用 `tabwidth:4` 对齐你的编辑器。
 
 ### 5.4 `--statusbar`：状态栏
 

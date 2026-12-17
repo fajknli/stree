@@ -23,19 +23,20 @@ Each flag is its own mini-grammar, and **the engine uses a different colon-split
 **Universal constraints** (violations do not error out — they silently garble the declaration):
 
 1. Component names / window names / keymap names **must not contain `:`**. Stick to `a-zA-Z0-9_-` and you will never think about this again.
-2. The value of `keymap:` and `search-scope:` must not contain `:` either (the engine eats up to the next colon).
+2. The value of `keymap:`, `search-scope:` and `tabwidth:` must not contain `:` either (the engine eats up to the next colon).
 3. The **last** segment (command, template, format string) is colon-safe — splitting is done with a fixed number of cuts.
 
 ### Worked example: `--view`
 
 ```bash
---view "nohover:nofocus:keymap:none:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
+--view "nohover:nofocus:keymap:none:tabwidth:4:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
 ```
 
 ```text
 nohover:            → prefix (hover does not steal focus)
 nofocus:            → prefix (completely unfocusable)
 keymap:none         → prefix (keymap chain named "none", eaten up to next colon)
+tabwidth:4          → prefix (Tab expands to next tab stop every 4 cols; View-only)
 Preview             → component name (mounted onto the "Preview" window from --layout)
 $VIEW_BIN/fm-...    → data source command (colons here are safe)
 ```
@@ -100,7 +101,7 @@ You must define `--layout` **and** at least one `--tree` for a usable UI — the
 
 ### Prefix pool
 
-There are 9 prefixes, and each component type only accepts its own:
+There are 10 prefixes, and each component type only accepts its own:
 
 | Prefix | Applies To | Purpose |
 | :--- | :--- | :--- |
@@ -110,6 +111,7 @@ There are 9 prefixes, and each component type only accepts its own:
 | `focus:` | Tree | Emit `focus` signal when gaining keyboard focus. |
 | `nomark:` | Tree | Disable the engine's built-in `__marked__` tag rendering. |
 | `keymap:` | Tree, View | Assign a keymap inheritance chain (e.g. `keymap:default+bookmarks`). Input has a keymap field internally but the declaration prefix is not wired yet. |
+| `tabwidth:` | View | Tab-stop width when expanding `\t` to spaces (default `8`, POSIX terminal standard). Set to `4` to align previewed source with common editor indent. Tree accepts it via the shared parser but ignores it (its indent is space-padded, never a `\t`). |
 | `instant:` | Input | Instant mode: submits immediately on any keypress, no Enter needed. Must precede `search:`. |
 | `search:` | Input | Marks as a real-time search input box. |
 | `search-scope:` | Tree | Defines which TSV columns the engine searches (`all` default, `id`, `display`, `path`, comma-combinable). Tags are strictly excluded to prevent ghost matches. (The shared prefix parser accepts it on View too, but ignores it.) |
@@ -122,6 +124,7 @@ Details:
 - **focus:** only on Tree — fires when the tree gains keyboard focus.
 - **nomark:** items are markable by default; this prefix turns the engine-side mark rendering off.
 - **keymap:** gives bindings a named scope so the same key can mean different things in different components without colliding. Bindings are assigned to a keymap via `--on "KeymapName:key=Do"`. See `--on` below.
+- **tabwidth:** View renders `\t` by expanding to the next tab stop (width from this prefix, default 8). `\t` has `unicode_width == None`, so older builds treated it as zero-width and indentation vanished; now fixed. Only View consumes it — Tree indent is built from spaces, so a `tabwidth:` on a Tree is parsed and dropped.
 - **instant:** for input boxes that need an immediate y/n style answer.
 - **search:** turns an input box into a live search bar using the engine's native input injection.
 
@@ -146,14 +149,22 @@ The source command runs at startup and again on SIGUSR1 reload.
 View is for content display (preview panes, help pages, compiled output...).
 
 ```bash
---view "[nohover:][nofocus:][keymap:chain] Name:CmdTemplate"
+--view "[nohover:][nofocus:][keymap:chain][tabwidth:N] Name:CmdTemplate"
 ```
 
-Prefixes: `nohover`, `nofocus`, `keymap`.
+Prefixes: `nohover`, `nofocus`, `keymap`, `tabwidth`.
 
 Placeholders: `{id}`, `{path}`, `{display}`, `{tags}`, `{ids}`, `{paths}`, `{window}`, `{width}`, `{height}`, `{stree_var_X}`.
 
+`\t` in the rendered text expands to the next tab stop; width is `tabwidth:N` (default 8). Use `tabwidth:4` when previewing Tab-indented sources (C/Go) to match your editor.
+
 The command runs **asynchronously** when the Tree selection changes (debounced by cache; race-protected; oversized output truncated by `--max-lines`).
+
+### Why `tabwidth:` lives in the shared prefix loop
+
+`tabwidth:` looks View-only, so the first implementation parsed it in a **second pass** after the shared `nohover/nofocus/keymap/search-scope` loop — a dedicated `parse_view_tabwidth` that stripped it once. That made prefix **order significant**: `tabwidth:` had to sit immediately before the component name, after every other prefix, or the shared loop's "first unrecognized token → break" would stop early and the name would swallow `nohover:` etc., mounting the View under a bogus name (symptom: the pane silently disappears).
+
+Folding `tabwidth:` into the shared loop makes it order-independent like every other prefix. The cost: Tree's parser now also *accepts* `tabwidth:` and drops it (`TreeState` has no such field, and Tree indent is space-padded, never a `\t`). That "accepted-but-ignored" behavior is consistent with the existing rule that each component only honors its own prefixes (e.g. `search-scope:` on a View is likewise parsed and ignored), so it is documented, not a latent bug.
 
 ### --input
 

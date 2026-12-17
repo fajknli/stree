@@ -49,7 +49,7 @@ ID \t Display \t Path \t Tags
 
 **通用约束**（违反不报错，直接解析错乱）：
 1. **组件名 / 窗口名 / Keymap 名不能含 `:`** —— 它们永远处于"第一个冒号之前"的位置。推荐 `a-zA-Z0-9_-`。
-2. **`keymap:` 与 `search-scope:` 的值也不能含 `:`** —— 引擎吞掉"从前缀标记到下一个冒号"之间的一段作为值。
+2. **`keymap:` 、`tabwidth:` 与 `search-scope:` 的值也不能含 `:`** —— 引擎吞掉"从前缀标记到下一个冒号"之间的一段作为值。
 3. **末段冒号安全** —— 命令、模板、格式串处于切分的最后一段，里面的冒号不会再被切。
 4. **`--tree` / `--view` 前缀顺序无关**（循环剥离）；`--input` 的 `instant:` 必须写在 `search:` **之前**（引擎按固定顺序剥离，写反会把前缀吞进组件名）。
 
@@ -85,15 +85,17 @@ cat .../HELP.md → 数据源命令（这一段的冒号不会被切，安全）
 
 ### 2.2 View 组件 (`--view`)
 ```bash
---view "[nohover:][nofocus:][keymap:chain]Name:RenderCmdTemplate"
+--view "[nohover:][nofocus:][keymap:chain][tabwidth:N]Name:RenderCmdTemplate"
 ```
 - **`nohover:`**：同 Tree，免疫鼠标悬停夺焦，实现"左手键盘控制左侧，右手滚轮预览右侧"的高级交互。
 - **`nofocus:`**：同 Tree，完全不可聚焦。适用于纯粹的只读预览面板。
 - **`keymap:chain`**：同 Tree。View 的前缀解析器与 Tree 共用，写 `search-scope:` 不会报错但会被忽略。
+- **`tabwidth:N`**：View 专属（Tree 不消费）。Tab 字符 `\t` 展开为空格时的制表位宽度，默认 `8`（POSIX 终端标准）。预览含 Tab 缩进的源码时，设为 `4` 可对齐常见编辑器缩进。值域 ≥ 1，非法值回落 8。Tree 也接受此前缀但忽略（缩进走空格拼接，不经过 Tab 展开）。
 - **异步执行与防抖**：Tree 选中项改变时，引擎在后台线程异步执行命令。快速滚动时，若选中 ID 与缓存一致且缓冲区非空，直接跳过 I/O。
 - **竞态保护**：异步结果返回时，校验 `cached_entity_id == target_id`，过期结果丢弃。
 - **加载挂起**：若 View 正在加载，新的选中变化挂起到 `pending_view_reload`，待加载完成后重触。
 - **尺寸占位符**：`{width}` 和 `{height}` 展开为 View 内部内容区尺寸（减去边框开销）。
+- **Tab 展开**：View 渲染文本时，`\t` 展开到下一个制表位（宽度由 `tabwidth:` 决定，默认 8），继承当前 ANSI 颜色。渲染前 `\t` 的 `unicode_width` 为 `None`，早期版本会当 0 宽丢弃导致缩进消失，现已修复。
 
 ### 2.3 StatusBar 组件 (`--statusbar`)
 ```bash
