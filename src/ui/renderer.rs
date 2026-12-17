@@ -15,10 +15,18 @@ pub struct WindowRenderer<'a> {
     content_h: u16,
     clear_bg: bool, // 【新增】强制清空背景标志
     cursor_pos: &'a mut Option<(u16, u16)>, // 【2a 步骤 4a】写调用方 sink，替代 CURSOR_POS 单例
+    tab_width: usize,
 }
 
 impl<'a> WindowRenderer<'a> {
-    pub fn new(buffer: &'a mut Buffer, rect: WindowRect, border: BorderStyle, clear_bg: bool, cursor_pos: &'a mut Option<(u16, u16)>) -> Self {
+    pub fn new(
+        buffer: &'a mut Buffer,
+        rect: WindowRect,
+        border: BorderStyle,
+        clear_bg: bool,
+        cursor_pos: &'a mut Option<(u16, u16)>,
+        tab_width: usize,
+    ) -> Self {
         let (offset_x, offset_y, oh_x, oh_y) = match border {
             BorderStyle::Box => (1, 1, 2, 2),
             BorderStyle::Line => (0, 1, 0, 1),
@@ -33,11 +41,16 @@ impl<'a> WindowRenderer<'a> {
             content_h: rect.height.saturating_sub(oh_y),
             clear_bg,
             cursor_pos,
+            tab_width: tab_width.max(1),
         }
     }
 
     pub fn content_width(&self) -> u16 { self.content_w }
     pub fn content_height(&self) -> u16 { self.content_h }
+    /// 【tabwidth】View 分支渲染前按需覆盖 Tab 展开宽度（默认 8）
+    pub fn set_tab_width(&mut self, w: usize) {
+        self.tab_width = w.max(1);
+    }
 
     pub fn print(&mut self, x: u16, y: u16, text: &str, style: TextStyle, h_offset: usize) -> std::io::Result<()> {
         if y >= self.content_h { return Ok(()); }
@@ -109,6 +122,17 @@ impl<'a> WindowRenderer<'a> {
                         current_bg = bg;
                         current_bold = bold;
                     }
+                }
+            } else if c == '\t' {
+                let tw = self.tab_width;
+                let pad = tw - (current_w % tw);
+                for _ in 0..pad {
+                    if current_w + 1 > limit {
+                        self.buffer.set_cell((start_col + limit as u16) as usize, row as usize, '~', current_fg, current_bg, current_bold);
+                        break;
+                    }
+                    self.buffer.set_cell((start_col + current_w as u16) as usize, row as usize, ' ', current_fg, current_bg, current_bold);
+                    current_w += 1;
                 }
             } else {
                 let cw = c.width().unwrap_or(0);

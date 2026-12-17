@@ -245,7 +245,7 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
 
         primitives::draw_border(&mut curr_buffer, &safe_rect, title, *border, border_color, border_chars)?;
         let is_floating = *_z_index > 0;
-        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot());
+        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
 
         if let Some(comp) = comp_opt {
             match comp {
@@ -253,6 +253,7 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
                     render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, sink_tree_sel.as_deref(), is_focused, &ctx.engine.ui_theme)?;
                 }
                 Component::View(v) => {
+                    renderer.set_tab_width(v.tab_width);   // 用该 View 声明的 tabwidth
                     render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
                 }
                 Component::StatusBar(s) => {
@@ -269,7 +270,7 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         let status_rect_opt = all_rects.iter().find(|(_, n, _, _)| matches!(ctx.engine.components.get(n), Some(Component::StatusBar(_)))).map(|(r, _, _, _)| *r);
         if let Some(rect) = status_rect_opt {
             let safe_rect = clip_rect_to_term(&rect, term_width as u16, term_height as u16).unwrap_or(rect);
-            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, sink.cursor_slot());
+            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, sink.cursor_slot(), 8);
             err_renderer.clear_row(0)?;
             let err_text = format!(" ERR: {} ", err);
             let style = TextStyle { fg: ctx.engine.ui_theme.error_fg, bg: Some(ctx.engine.ui_theme.error_bg), ..Default::default() };

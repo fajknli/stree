@@ -277,11 +277,12 @@ pub struct Engine {
     pub client_detach_requested: bool,
 }
 
-fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, &str) {
+fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, &str) {
     let mut no_hover = false;
     let mut no_focus = false;
     let mut search_scope = "all".to_string();
-    let mut keymap = "default".to_string(); // 默认是 default
+    let mut keymap = "default".to_string();
+    let mut tab_width = 8usize;
     let mut rest = cfg_str.trim();
 
     loop {
@@ -295,16 +296,24 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, &str)
                 rest = stripped[end_idx + 1..].trim();
             } else { break; }
         } else if let Some(stripped) = rest.strip_prefix("keymap:") {
-            // 解析语法: keymap:default+bookmarks
             if let Some(end_idx) = stripped.find(':') {
                 keymap = stripped[..end_idx].to_string();
                 rest = stripped[end_idx + 1..].trim();
             } else { break; }
+        } else if let Some(stripped) = rest.strip_prefix("tabwidth:") {
+            // 【新增】Tree 也会剥掉它但不用（TreeState 无此字段）；View 才消费
+            if let Some(end_idx) = stripped.find(':') {
+                tab_width = stripped[..end_idx].trim().parse().unwrap_or(8);
+                rest = stripped[end_idx + 1..].trim();
+            } else {
+                tab_width = stripped.trim().parse().unwrap_or(8);
+                rest = "";
+            }
         } else {
             break;
         }
     }
-    (no_hover, no_focus, search_scope, keymap, rest)
+    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), rest)
 }
 
 fn parse_component_prefixes(cfg: &str) -> (bool, bool, bool, &str) {
@@ -369,7 +378,7 @@ impl Engine {
 
         for t_cfg in trees {
             // 【修复】解构出 5 个返回值
-            let (no_hover, no_focus, search_scope, keymap, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
+            let (no_hover, no_focus, search_scope, keymap, _tab_width, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
             let (click_to_fire, focus_to_fire, nomark, rest) = parse_component_prefixes(rest_cfg);
             let markable = !nomark;
             let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -433,7 +442,7 @@ impl Engine {
                 no_hover,
                 no_focus,
                 search_scope,
-                keymap, // 【修复】注入 keymap
+                keymap,
             };
             tree_state.rebuild_visible_ids();
             if let Some(first_id) = tree_state.visible_ids.first().cloned() {
@@ -443,8 +452,8 @@ impl Engine {
         }
 
         for v_cfg in views {
-            // 【修复】解构出 5 个返回值
-            let (no_hover, no_focus, _search_scope, keymap, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+            let (no_hover, no_focus, _search_scope, keymap, tab_width, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+            // 【tabwidth】View 专属前缀：剥离 tabwidth:N（Tree 不认，故不塞进共用解析函数）
             let parts: Vec<&str> = rest_cfg.splitn(2, ':').collect();
             let name = parts[0].to_string();
             let cmd = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
@@ -458,7 +467,8 @@ impl Engine {
                 no_focus,
                 graphic_dirty: false,
                 needs_graphic_clear: false,
-                keymap, // 【修复】注入 keymap
+                keymap,
+                tab_width,
             }));
         }
 
