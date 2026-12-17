@@ -102,10 +102,16 @@ enum Commands {
         /// 指定 daemon key（从注册表解析 sock）；不指定则用 $STREE_SOCK
         #[arg(long)]
         key: Option<String>,
-        /// 【P12b】定向数据面：写入该 client_key 的分区（缺省 = 全局，与旧版逐位一致）。
-        /// 脚本从 $STREE_CLIENT_KEY 取值回填；空串等价缺省（全局）。
+        /// 【P12b】定向数据面：写入该 client_key 的分区（缺省 = 全局）。
+        /// 脚本从 $STREE_CLIENT_KEY 取值回填。
         #[arg(long)]
         sink: Option<String>,
+        /// 【P13 Clean Slate】同帧原子提交的选中 id：数据落地后立即应用，零中间帧
+        #[arg(long)]
+        after_select: Option<String>,
+        /// 【P13 Clean Slate】同帧原子提交的树标题
+        #[arg(long)]
+        after_title: Option<String>,
     },
     /// 列出注册表中的 stree 实例（ping 探活）
     Ls,
@@ -126,8 +132,14 @@ enum Commands {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Update { target, key, sink }) = cli.command {
-        return ipc::run_ctrl_command(&target, key.as_deref(), sink.as_deref());
+    if let Some(Commands::Update { target, key, sink, after_select, after_title }) = cli.command {
+        return ipc::run_ctrl_command(
+            &target,
+            key.as_deref(),
+            sink.as_deref(),
+            after_select.as_deref(),
+            after_title.as_deref(),
+        );
     }
     if let Some(Commands::Ls) = cli.command {
         return cmd_ls();
@@ -292,8 +304,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.trigger_reload();
         }
 
-        ipc_server.try_accept_and_process(|target, data, sink| {
-            engine.handle_ipc_update(target, data, sink, columns, rows);
+        ipc_server.try_accept_and_process(|frame| {
+            // 【P13 Clean Slate】闭包收 IpcFrame（target/data/meta 三合一）：
+            // data + select + title 在 handle_ipc_update 同一函数栈内原子落地，
+            // 渲染管线只见收敛态 —— h 键三帧三渲染的中间帧闪烁在此根治。
+            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
         });
 
         // 【重构】统一收口异步通道消费逻辑
@@ -631,8 +646,9 @@ fn run_daemon_loop(
         }
 
         // ---- 共享段：IPC + 异步（引擎逻辑态每 tick 只走一份；尺寸跟随最小 id 会话）----
-        ipc_server.try_accept_and_process(|target, data, sink| {
-            engine.handle_ipc_update(target, data, sink, columns, rows);
+        ipc_server.try_accept_and_process(|frame| {
+            // 【P13 Clean Slate】同前台：meta 在 handle_ipc_update 内与 data 同事务落地
+            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
         });
 
         engine.drain_async_channels(columns, rows);
@@ -971,3 +987,4 @@ fn cmd_kill(key: &str) -> Result<(), Box<dyn std::error::Error>> {
         key, entry.pid
     ).into())
 }
+

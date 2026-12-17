@@ -1638,7 +1638,7 @@ impl Engine {
                 Ok(stdout) => {
                     // 【P12b】reload 结果只落全局数据面（分层原则：reload 不碰分区，
                     // 分区由脚本推送自愈）—— sink 传空串走全局路径
-                    self.handle_ipc_update(&tree_name, &stdout, "", columns, rows);
+                    self.handle_ipc_update(&tree_name, &stdout, &crate::ipc::FrameMeta::default(), columns, rows);
                 }
                 Err(e) => {
                     self.last_error = Some(format!("Reload failed for {}: {}", tree_name, e));
