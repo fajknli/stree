@@ -187,7 +187,7 @@ V4.x 的引擎建立在"一个进程拥有一个终端"的假设上：所有状�
 同样的"每端一份"逻辑延伸到全部高频状态：
 
 *   **select 去重与节流**：去重键（活动树 + 选中 id + 载荷聚合串）按 sink 分桶——双端各自选中互不吞并（共享单键会逐帧翻转导致 select 洪泛）。select 采用**载荷级去重 + 200ms 节流**：窗口内不发也不记键，flush 每帧重试，最终选中最迟 200ms 必达（尾沿兜底）；旧实现窗口内直接丢弃且键不同步，快速导航的最后一次选中可能永远丢失。
-*   **选中与滚动**：树选中、纵向/横向滚动偏移随投影各自独立，渲染高亮读本端生效选中。
+*   **选中与滚动**：树选中、纵向/横向滚动偏移随投影各自独立，渲染高亮读本端生效选中（两层账本合成与 meta.select 的权威语义见 §8.8）。
 *   **View 内容槽**：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立存储（`ViewSlot`），渲染期与本端槽零拷贝 swap 水合。新端懒种子克隆前台槽，`child_pid` 换新 Arc——**子进程归属绝不跨端共享，杀进程互不波及**。
 *   **挂起的选中广播**（`pending_view_reload`）按 (端, 视图) 记账。
 
@@ -214,6 +214,23 @@ V5.1 的收口：client_key 改由**客户端在 attach 时按三层优先级显
 | 3 | 默认 | 每次 attach 生成全新随机 key（`c-<nanos:016x>-<pid:x>`），完全独立 |
 
 默认随机层彻底根治了隐式缓存的跨端污染；代价是“重连恢复”从默认行为降级为显式行为（`--session`）——这是有意取舍：隐式恢复本来就是污染之源。共享会话的并发语义由 per-pass 分区水合（§8.6）自然得出：两端同挂一个 session 时，每帧各自换入换出同一分区，字段级末写者胜，等效 tmux 共享窗格的“活共享游标”。隐式缓存文件整体移除；分区仍为 daemon 内存态（惰性创建，仅 `--sink` 写入触发），随机 key 的分区滞留列为已知限制（§10）。RUN 帧本地交互执行同样注入端身份（P10/E），attach 端按键触发的脚本与静默脚本拿到一致的身份。
+
+### 8.8 单帧原子 IPC 与选中账本的两层合成（P13 / P13b）
+
+**单帧原子提交（P13 Clean Slate）**。套件的一次逻辑变更（如 cd-up）往往要同时做三件事：换数据、重定位选中、改标题。分帧提交时每一帧各自触发重算与重绘——`h` 键连发时主循环会渲染出中间帧（先跳安全位、再跳目标），产生可见闪烁；daemon 多端下，帧间隙还是其他端交错写入的竞争窗口。P13 把线格式收拢为单一形态：16 字节定长头（`target_len u32` / `data_len u64` / `meta_len u32`，大端）+ `target + data + meta` 载荷，meta 为极简键值对串 `k=v|k=v`——`sink`（分区路由）、`select`（同帧选中）、`title`（同帧标题）。CLI 以 `stree update --after-select <id> --after-title <text>` 注入；`meta_len = 0` 的纯数据帧行为与旧版逐位一致。无版本位、无兼容读——CLI 与引擎同仓同编译，不存在混版本窗口。全局路径在一个 handler 栈内按固定时序落地：data 重建（旧选中保持）→ meta.select 覆盖全局选中 → meta.title 落 title_override → revalidate → broadcast / emit 各一次，渲染管线只见收敛态；分区路径（`--sink`）时序同构：分区写入/播种 → meta.title → 分区选中重校验 → meta.select 契约覆盖（播种之后、广播之前）→ 逐端只广播最终态。data 载荷解析失败则同帧 meta 整体不应用（事务性，不存在半应用帧）。线格式与旗标的严格契约见 CLI.md §6。
+
+**选中账本与焦点账本（§8.2）同构**，同样分两层：
+
+| 层 | 载体 | 写入者 | 语义 |
+| :--- | :--- | :--- | :--- |
+| 全局层 | Dataset 全局选中（`select_id` / `selected_idx`） | 无 sink 限定的 meta.select | operator 级"官方"选中，跨端共享 |
+| 投影覆盖层 | `sink_view_states[sink].tree_selected` / `tree_selected_idx` | j/k 导航、`@select`、`@select --sink`、分区 meta.select | 本端用户正在看哪 |
+
+渲染高亮（`tree_selection_of`）读本端**覆盖层 ‖ 全局层**：覆盖层非空则覆盖层，否则回退全局层。P13b 之前，四条选中写入路径（`@select`、`@select --sink`、分区 meta.select、全局 meta.select）中唯独全局 meta.select 只写全局层、不落覆盖层——cd-up 单帧刷新后，用户此前 j/k 导航留下的旧覆盖层把新 sel 遮住，高亮停在旧行。"从未按键导航的端本来就好、导航过就坏"正是覆盖层遮蔽的指纹。
+
+**P13b 修复：meta.select 的权威语义**。`handle_ipc_update` 全局路径在 `revalidate_tree_selection_all` **之后**追加一段收口——revalidate 只按覆盖层**旧值**重解析，先写覆盖层会被它冲掉，时序必须排在它后面：meta.select 存在且在新数据集中有效时，遍历 `sink_view_states` 全部端，逐端 `resolve_selection(sel, cur_idx)` 后强制写覆盖层（`tree_selected` + `tree_selected_idx`），与分区路径"播种后覆盖、只广播最终态"的口径一致。语义即：**有效的 meta.select 是 operator 级脚本意图，压过所有活动端的本地演示态**——cd-up 能把光标落在刚离开的目录上，即使用户事先在子目录里移动过光标。失效分支不追加动作：全局层已按 P13 契约完成"debug 日志 + 安全 idx 回退"，覆盖层交给 revalidate 的钳制语义（两者视觉一致，都停旧行）。
+
+**光标回退契约（cursor fallback）**。选中 id 失效时的兜底由 `resolve_selection` 单一事实源给出：**idx 钳制原行**（`idx = min(cur_idx, len-1)`，取 `visible_ids[idx]`），绝不跳回顶部。revalidate（覆盖层旧值重解析）、全局 meta.select 的安全回退、分区 meta.select 的契约回退全部经由同一解析器——套件"选中跟着内容走、视口不跳"的体验依赖这条确定性契约。
 
 ---
 
@@ -262,7 +279,7 @@ V5.1 的收口：client_key 改由**客户端在 attach 时按三层优先级显
 | V4.0 | 架构纯粹化：多选标记状态全外部化、声明式覆盖栈、Keymap 继承链与严格模态隔离、IPC `@set-var` 动态变量注入、防被动碰撞焦点隔离。 |
 | V4.1 | 架构探索：引入点线面物理遮罩模型概念，探讨突破 Flexbox 树状拓扑限制的可行性。 |
 | V5.0 | 多端状态隔离：`--daemon`/`attach` 投影模型与实例注册表、三层焦点账本（全局/投影覆盖层/生效焦点合成）、绑定匹配真相源统一读本端生效焦点、select 载荷级去重按端分桶 + 200ms 节流尾沿兜底、View 内容槽与子进程 PID 按端独立、`RenderSink` 投影化渲染、IPC 数据面分区（`update --sink`）与端身份传递（`$STREE_CLIENT_KEY`）、图层显隐焦点恢复。 |
-| V5.1 | 端身份可控化：attach 身份三层优先级（`--session` / `$STREE_CLIENT_KEY` / 默认随机）、移除隐式持久 key 缓存（根治多端状态污染）、身份与会话解耦立为架构红线（§9.7）、RUN 帧本地交互执行注入端身份。 |
+| V5.1 | 端身份可控化：attach 身份三层优先级（`--session` / `$STREE_CLIENT_KEY` / 默认随机）、移除隐式持久 key 缓存（根治多端状态污染）、身份与会话解耦立为架构红线（§9.7）、RUN 帧本地交互执行注入端身份；单帧原子 IPC 与选中权威语义（P13/P13b，§8.8）。 |
 
 ---
 

@@ -18,7 +18,7 @@
 | **CLI.md** | 每个参数的严格契约：完整文法、全量占位符表、内部指令全集、异步防死锁规则 | 写真实应用、查字段时 |
 | **MECHANISMS.md** | 声明语法为什么长这样、每个前缀的动机、容易踩的坑 | 声明写了没生效、想理解取舍时 |
 | **ARCHITECTURE.md** | 内核的每个技术决策背后的工程推演 | 读源码、做贡献时 |
-| **SUITE_DEV.md** | 在 daemon/多端模式下写脚本的正确姿势：端身份三层优先级、`--sink` 分区契约、状态文件键控、排障 | 给 stree 写应用（Suite）、脚本在多端下行为怪异时 |
+| **SUITE_DEV.md** | 在 daemon/多端模式下写脚本的正确姿势：端身份三层优先级、`--sink` 分区契约、两层选中模型（覆盖层 ‖ 全局）、状态文件键控、**单帧原子更新 (`--after-select` / `--after-title`) 的时序契约**、排障 | 给 stree 写应用（Suite）、脚本在多端下行为怪异时 |
 
 ---
 
@@ -165,7 +165,7 @@ area(size)[border,drag]:Name      叶子窗口
 
 ```text
 vertical(
-  horizontal(area(30%)[box,drag]:MainTree, area(70%)[box]:Preview),
+  horizontal(area(30%):MainTree, area(70%):Preview),
   area(1)[none]:Status
 )
 ```
@@ -389,6 +389,24 @@ stree update "@layout-show HelpMenu"         # 显示浮动层
 stree update "@exit"                         # 请求优雅退出
 ```
 
+### 原子更新：data + select + title 同帧（P13）
+
+`stree update` 支持在数据帧上直接附带选中与标题，一次 IPC 完成数据落地、选中切换、标题更新——渲染管线只见收敛态，**彻底消除中间帧闪烁**：
+
+
+
+```bash
+./generate-data.sh | stree update MainTree --after-select file_001 --after-title "~/projects"
+```
+
+- `--after-select <id>`：数据落地后立即应用的选中项（同帧原子，优先级高于旧选中保持）。P13b 起，有效 id 会重锚**所有活动端**的本地选中——与 `@select` 语义对齐；id 失效则光标钳制原行，不跳第 0 行。
+- `--after-title <str>`：同帧应用的树标题（等价 `@title`，但零中间帧）。
+- `--sink <client_key>`：仍可叠加使用，走分区路径。
+
+引擎在一个 handler 栈内严格按 `data → select → title` 顺序落地，随后广播。`@select` / `@title` 等单独命令仍可用（向后兼容），但**强烈建议脚本侧使用单帧形式**以避免多帧竞态。
+
+**两层选中模型（P13b）**：daemon 模式下选中分两层——每端一份的**本地覆盖层**（j/k 导航、鼠标点击、`@select --sink`、分区 `--after-select` 写入）与**全局选中**（无 `--sink` 的 `@select` / `--after-select` 写入），渲染时覆盖层优先、全局兜底。P13b 之前，无 `--sink` 的 `--after-select` 只写全局层，会被各端 j/k 残留的覆盖层旧 id 遮住——典型症状：cd-up 推了 `--after-select`，某端高亮却停在旧行。修复后与 `@select` 语义对齐：有效 id 会写入每个受影响端的本地选中态（后续普通刷新保持的是新位置而非旧位置），本地移动选中不再"挡住"全局帧；想让某端保有自己的光标，帧必须走 `--sink` 分区路径。
+
 这是"双向异步闭环"：引擎通过**信号**向外广播状态，脚本通过 **IPC** 向内操控 UI，二者在代码层完全解耦——相当于终端里的无头浏览器。
 
 **View 图形透传**：`printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel img.jpg) | stree update Preview` 可向 View 推送 Sixel/Kitty 图形字节流。有严格的体积契约（≤200KB，防止 PTY 背压卡死主线程），详见 [CLI.md](./CLI.md) §6.1。
@@ -403,10 +421,14 @@ stree attach fm        # 另开终端：把当前终端变成 daemon 的屏幕
 stree attach fm --session work   # tmux 式：同 session 的多端共享持久分区，重连恢复
 stree ls               # 列出运行中的实例
 stree kill fm          # 优雅关闭（清 socket + 注册表）
-stree update --key fm "@select MainTree file_001"   # 从任意 shell 操控指定实例
+
+# 从任意 shell 操控指定实例：
+stree update --key fm "@select MainTree file_001"                  # 旧形式（仍可用）
+./gen.sh | stree update --key fm MainTree --after-select file_001  # 推荐：单帧原子，无闪烁
 ```
 
 - 各端各看各的：TAB/悬停/点击只影响本端；`@focus`、图层显隐等 operator 操作是全局的。
+- 选中是两层模型：本端覆盖层（j/k、点击、分区写入）优先渲染，全局选中兜底；全局 `@select` / `--after-select` 的有效 id 会重锚所有活动端的覆盖层（P13b），失效则钳制在原行。
 - 绑定匹配与 `{window}` 读**本端生效焦点**——`--on "LeftTree:focus=..."` 永远匹配"你所在的窗格"，不是你刚离开的。
 - 定向反馈：静默脚本环境自带发起端身份 `$STREE_CLIENT_KEY`，`stree update --key fm --sink "$STREE_CLIENT_KEY" MainTree` 可把数据只写到发起端。
 - 身份默认随机（V5.1）：每次 `attach` 都是全新独立会话，多开互不污染；要恢复/共享状态（tmux 式），加 `--session work` 或在 wrapper 里 `export STREE_CLIENT_KEY=...`。
@@ -499,4 +521,3 @@ cargo build --release
 ## License
 
 MIT
-

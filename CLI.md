@@ -302,8 +302,19 @@ area(size)[border,drag]:Name
 
 ## 6. IPC 协议与系统指令
 
-Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序）：
-`[4B target_len][8B data_len][target (UTF-8)][data (UTF-8)]` (硬限制：`target_len ≤ 128`，`data_len ≤ 512KB`)。
+Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序，P13 起为单一格式；无版本位、无兼容读——CLI 与引擎同仓同编译，不存在混版本窗口）：
+`[4B target_len u32][8B data_len u64][4B meta_len u32][target (UTF-8)][data (UTF-8)][meta (UTF-8)]`
+（硬限制：`target_len ∈ 1..=128`，`data_len ≤ 512KB`，`meta_len ≤ 1024`；引擎处理完回写 `OK`，头校验失败回 `ERROR: Invalid header`）。
+
+**meta 段（P13 单帧原子提交）**：极简键值对串 `"k=v|k=v"`，随数据帧携带元指令，与数据在同一 handler 栈内原子落地（`meta_len = 0` 即无 meta，纯数据帧行为与旧版逐位一致）：
+
+| 键 | CLI 注入方式 | 语义 |
+| :--- | :--- | :--- |
+| `sink` | `--sink <client_key>` | 分区路由（P12b 语义不变）；缺省 = 全局 |
+| `select` | `--after-select <id>` | 数据落地后立即应用的选中 id（契约见 §6.1） |
+| `title` | `--after-title <text>` | 同帧应用的树标题（全局 title 平面，见 §6.2） |
+
+meta 解析规则：未知键忽略；重复键后者生效；值可含 `=`（按第一个 `=` 切分）；**值不得含 `|`**——唯一生产者 `encode_meta` 出口拒绝，CLI 报错退出、不发残帧；`--after-select` 空 id 拒绝，`--after-title` 允许空串。
 
 通信安全防御：为防恶意或卡死的客户端阻塞主渲染循环，引擎为 IPC 连接强制设置读写超时（2秒），并复用 512KB 硬限制防止 OOM。
 
@@ -325,6 +336,31 @@ echo "[ERR] ..." | stree update Status       # StatusBar 临时消息推送（3�
 ```
 
 **数据面分区（V5.0）**：attach 客户端连接时以端身份（`client_key`）登记；引擎为每个端身份维护 Tree 数据的**持久分区**——`--sink` 定向写入后，该端的渲染、导航、状态栏指标与 emit 载荷全部按分区取数，其余端不受影响。无分区的端读全局分区。典型用法：静默脚本用 `$STREE_CLIENT_KEY` 回填 `--sink`，让批量操作的反馈只出现在发起端的屏幕上（重连换 sid 不失忆，分区以 client_key 为键持久存在）。
+
+#### 单帧原子更新：`--after-select` / `--after-title`（P13）
+
+一次逻辑变更（如文件管理器的 cd-up）常常要同时"换数据 + 重定位选中 + 改标题"。分帧提交时每一帧各自触发重算与重绘，快速连按必然渲染出中间帧（闪烁）；daemon 多端下帧间隙还是其他端交错写入的竞争窗口。P13 把元指令收编为 meta 段，一帧表达完整意图：
+
+```bash
+# 数据 + 选中 + 标题，一帧原子提交（单次重绘，渲染只见收敛态）
+./scan.sh | stree update --sink "$STREE_CLIENT_KEY" MainTree \
+    --after-select "$new_id" \
+    --after-title "$(basename "$PWD")"
+```
+
+**应用时序**（全局路径在一个 handler 栈内顺序完成，脚本可依赖的契约）：
+
+1. data 载荷落地（数据集重建，旧选中保持）；
+2. `select` 覆盖全局选中：id 有效 → 生效；失效 → debug 日志 + 安全回退（idx 钳制到新数据集，不跳行 0）；
+3. `title` 落全局 `title_override`；
+4. 选中再验证（revalidate）后，有效的 `select` **重锚全部活动端的选中覆盖层**（P13b）——压过各端本地导航留下的演示态（设计推演见 ARCHITECTURE.md §8.8）；
+5. broadcast / emit / mark_dirty 各一次——**渲染管线只见收敛态**。
+
+分区路径（带 `--sink`）时序同构：分区写入/播种 → `title` → 分区选中重校验 → `select` 契约覆盖（排在播种之后、广播之前）→ 逐端只广播最终态。
+
+**事务性**：data 载荷解析失败 → 同帧 select/title 整体不应用（留 debug 日志），不存在半应用帧。**失效不静默**：`--after-select` 给出不存在的 id 时，数据与标题照常生效，光标按回退契约停在安全行，引擎侧留 debug 痕。
+
+与 §6.2 独立指令帧的关系：`@select` / `@title` 保留，适合"只动选中/标题、不 ship 数据"的场景；`--after-*` 适合数据变更与选中/标题属于同一意图的场景。套件侧一次刷新通常封装为单帧调用（stree-fm 的 `suite_fm_refresh_sync` 即"数据+选中+标题"三合一的参考实现）。
 
 #### View 图形透传协议 (STREE_GRAPHIC)
 若需向 `View` 组件（如预览面板）推送二进制图形数据（如 Sixel、Kitty 图形协议字节流），数据流必须以特定头部声明：
@@ -349,8 +385,8 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `@layout-reset` | `stree update @layout-reset` | 清空拖拽物理锁，从蓝图快照完全重建 AST。 |
 | `@layout-show` | `stree update "@layout-show HelpMenu"` | 显示指定图层。 |
 | `@layout-hide` | `stree update "@layout-hide HelpMenu"` | 隐藏指定图层。 |
-| **`@select`** | `stree update "@select LeftTree docs"` | **强制指定 Tree 的选中 ID（触发焦点跳转与视图滚动，恢复空间记忆）。** |
-| **`@title`** | `stree update "@title LeftTree $PWD"` | **动态修改 Tree 的边框标题（上下文感知，仅对 Tree 生效）。** |
+| **`@select`** | `stree update "@select LeftTree docs"` | **强制指定 Tree 的选中 ID（触发焦点跳转与视图滚动，恢复空间记忆）。** 经 `--sink` 路由到分区；随数据帧捎带的等价形式见 §6.1 `--after-select`。 |
+| **`@title`** | `stree update "@title LeftTree $PWD"` | **动态修改 Tree 的边框标题（上下文感知，仅对 Tree 生效）。** 标题平面全局（各端共享，末写者胜）；随帧捎带形式见 §6.1 `--after-title`。 |
 | **`@set-var`** | `stree update "@set-var KEY VALUE"` | **向引擎注入自定义变量，供 StatusBar 的 `{stree_var_KEY}` 占位符渲染。** |
 
 ---
@@ -385,7 +421,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `attach` | `stree attach <key>` | 投影：连上 daemon，把当前终端变成它的屏幕（上行键盘/鼠标/resize，下行渲染帧）。 |
 | `ls` | `stree ls` | 列出注册表中的 stree 实例（ping 探活）。 |
 | `kill` | `stree kill <key>` | 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）。 |
-| `update` | `stree update <target> [--key <key>] [--sink <client_key>]` | 见 §6.1。`--key` 从注册表解析 sock（缺省用 `$STREE_SOCK`）；`--sink` 定向写该端身份的持久分区。 |
+| `update` | `stree update <target> [--key <key>] [--sink <client_key>] [--after-select <id>] [--after-title <text>]` | 见 §6.1。`--key` 从注册表解析 sock（缺省用 `$STREE_SOCK`）；`--sink` 定向写该端身份的持久分区；`--after-select` / `--after-title` 把选中/标题作为 meta 段与数据同帧原子提交（§6.1）。 |
 
 **多端焦点语义**：TAB/悬停/点击只影响本端（投影覆盖层）；`@focus`、图层显隐自动聚焦、浮层焦点恢复等 operator 操作写全局账本。各端合成读数 = 本端覆盖层 || 全局账本。daemon 下 `q` = 断开当前投影（会话继续，其他端不受影响）。
 

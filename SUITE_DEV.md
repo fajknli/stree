@@ -2,7 +2,7 @@
 
 > A **suite** is an application built on `stree`: a set of declarative launch options (trees, views, status bars, bindings) plus the scripts those bindings invoke. This guide is for suite developers. `ARCHITECTURE.md` explains *how the engine works*, `CLI.md` defines *the strict contract*, and `MECHANISMS.md` teaches *the declaration language* — none of them tells you how to write scripts that **behave correctly when more than one terminal is attached**. That is this document's job.
 >
-> **Version note:** written against V5.1 (three-tier attach identity, §2). On older binaries §2 and §5 will not match — upgrade first.
+> **Version note:** written against V5.1 (three-tier attach identity, §2; atomic update frames, §3). On older binaries §2, §3 and §5 will not match — upgrade first.
 
 The single biggest trap in suite development is the **global vs. per-sink** fallacy: assuming that "what I see is what everyone else sees." In single-user mode that assumption is harmless. In daemon mode it silently corrupts other users' state. Every section below is a consequence of avoiding it.
 
@@ -17,6 +17,7 @@ In single-user mode there is one truth. In daemon mode there is **one global tru
 | Focus | Global ledger | Per-sink overlay ‖ global ledger (three-tier composition) |
 | Selection, scroll, view content | Global | Per-sink |
 | Tree data | Global | Global **plus per-sink data partitions** (§3) |
+| Tree title | Global | Global (last writer wins — per-sink titles do not exist) |
 | Script identity | None | `$STREE_CLIENT_KEY` (§2) |
 | Non-silent binding runs | On the engine's terminal | On the **attach client's local terminal** (§4) |
 
@@ -71,7 +72,7 @@ The partition contract (worth knowing, because it explains the engine's behavior
 - **First keyed write seeds the partition from the global state** (dataset + expansion set cloned); every later keyed write replaces the partition's data plane wholesale.
 - A sink with no partition sees the global tree — byte-identical to pre-partition behavior.
 - Partition writes **never touch the global plane** and **never trigger a reload**. The engine owns the global data plane and reloads; partitions are *suite-maintained private caches* (§7).
-- On each keyed write, every active sink sharing that key gets its selection re-validated against the new partition data.
+- On each keyed write, every active sink sharing that key gets its selection re-validated against the new partition data: an id that still exists keeps the cursor on it; a vanished id makes the cursor **hold its row** (clamped to the new data) rather than jump to the top. An explicit `--after-select` on the same frame is applied *after* this revalidation and overrides its result for every such sink (§3, atomic updates).
 
 ### 🔀 Hybrid — one script, both modes
 
@@ -83,7 +84,35 @@ KEY_ARGS=""
 [ -n "$STREE_CLIENT_KEY" ] && KEY_ARGS="--sink $STREE_CLIENT_KEY"
 ```
 
-Empty/unset `$STREE_CLIENT_KEY` (front-end mode, legacy clients) degrades to the global partition — the same script is correct in both modes.
+### ✅ Atomic updates: data + selection + title (Recommended)
+
+When changing directories or regenerating data, you often want to update the tree *and* move the cursor to a specific item. Doing this with two separate `stree update` commands causes an intermediate frame flicker (the cursor jumps to a safe fallback position, then to the target) — and in daemon mode the gap between the frames is a window where another terminal's interleaved write can win.
+
+Use the atomic flags to apply data, selection, and title in a single IPC frame:
+
+```bash
+# Example: cd up, push new data, and select the directory we just left
+SELECT_TARGET="$(basename "$PWD")_${PANE}"   # id format is whatever your scan emits as TSV column 1
+NEW_CWD="$(dirname "$PWD")"
+
+# $KEY_ARGS is "--sink $STREE_CLIENT_KEY" in daemon mode, or empty in single-user mode
+./scan.sh "$NEW_CWD" | stree update $KEY_ARGS MainTree \
+    --after-select "$SELECT_TARGET" \
+    --after-title "$(basename "$NEW_CWD")"
+```
+
+Empty/unset `$STREE_CLIENT_KEY` (front-end mode, legacy clients) degrades to the global plane — the same script is correct in both modes. Build the argument list positionally and **omit a flag entirely rather than passing an empty value**: an empty `--after-select ""` is a request to select nothing, not a no-op.
+
+**How the frame is applied** (the contract your scripts may rely on):
+
+- **One frame, one render.** Data lands, then selection, then title, then a single repaint. There is no intermediate frame in which the cursor sits at a fallback position — that is the whole point.
+- **`--after-select` is script intent, and it wins.** It is applied after the data lands and after the per-sink selection revalidation described above, and it overrides whatever cursor position any affected terminal had — including the triggering terminal's own local cursor moves. This is what makes a cd-up land the cursor on the directory just left even if the user had moved the cursor inside it beforehand.
+- **Scope follows the frame.** A keyed frame moves the cursor on every active terminal sharing that key; a global frame moves it on every terminal rendering the tree. To move only your own terminal's cursor without shipping data, use the standalone command instead: `stree update "@select MainTree <id>" $KEY_ARGS` (and `@title MainTree <text>` for a title-only change).
+- **An invalid id is never silent.** The frame still applies — data and title are unaffected — and the cursor holds its row (clamped to the new data) on every affected terminal, with a debug line logged engine-side. It never jumps to row 0.
+- **Transactional.** If the data payload fails to parse, selection and title are not applied at all. There is no half-applied frame.
+- **The title plane is global.** `--after-title` (like `@title`) sets the tree's title for every terminal; the last writer wins. Per-sink titles do not exist yet — do not build a suite on them.
+
+**When *not* to pass `--after-select`:** only pass it when the script genuinely knows where the cursor belongs (cd-up, bookmark jump, search-open). A plain refresh must omit it — without it the engine preserves each terminal's selection across the data change. Stamped onto every refresh, it pins the cursor to the script's idea of the world and fights the user's arrow keys.
 
 ### Socket resolution — the flags that actually exist
 
@@ -176,7 +205,8 @@ Verify each line:
 2. Trigger a silent script from B: its `--sink` feedback appears on B only.
 3. Detach A (`q`), re-attach with `--session work`: CWD/selection restored. Re-attach without `--session`: clean slate — this is the contract, not a bug.
 4. Run an interactive binding from an attach terminal: it appears on that terminal (client-local), and the tree refreshes after exit.
-5. `stree ls`, `stree kill fm`: clean shutdown, no leftover sockets.
+5. Trigger a cd-up style atomic frame (data + `--after-select`) after moving the cursor locally: the cursor must land on the scripted target in **one frame** — no fallback flicker — and (for a keyed frame) in the triggering terminal's partition only.
+6. `stree ls`, `stree kill fm`: clean shutdown, no leftover sockets.
 
 ## 9. Common pitfalls
 
@@ -190,6 +220,10 @@ Verify each line:
 
 **Pitfall 5 — stale partitions after `SIGUSR1`.** A reload refreshes global data; per-sink partitions keep serving old data until your suite re-pushes them (§7). Symptom: "other terminals show old rows after a data regeneration" — they are showing their partitions.
 
+**Pitfall 6 — shipping one logical change as several frames.** `stree update MainTree < data` followed by `stree update "@select MainTree <id>"` is two renders with a fallback-position frame in between — the classic flicker — and in daemon mode the gap is a window where another terminal's interleaved write wins. Data that changes what the cursor means must travel with `--after-select` in the same frame (§3).
+
+**Pitfall 7 — stamping `--after-select` on every refresh.** The flag is *intent* ("the cursor belongs here"), not decoration. A refresh that does not know the intended cursor must omit it, and the engine will preserve each terminal's selection. Stamped on every tick, it yanks the cursor back after every local arrow-key move.
+
 ## 10. Daemon-ready checklist
 
 1. [ ] Every personal-state `stree update` goes through `--sink "$STREE_CLIENT_KEY"`; only genuinely shared data writes globally.
@@ -199,7 +233,9 @@ Verify each line:
 5. [ ] The suite degrades correctly when `$STREE_CLIENT_KEY` is empty (global fallback path).
 6. [ ] Select-event consumers tolerate bursts, dedup windows, and the 200 ms tail edge.
 7. [ ] Per-sink data is re-pushed after `SIGUSR1`, or nothing depends on partition freshness across reloads.
-8. [ ] Tested with the §8 procedure: two `--session` terminals, one random terminal, detach/reattach, interactive binding, clean kill.
+8. [ ] Data + selection + title changes that belong together travel in one atomic frame (`--after-select` / `--after-title`); no `update` → `@select`/`@title` chains.
+9. [ ] `--after-select` appears only on frames where the script knows the intended cursor; plain refreshes omit it.
+10. [ ] Tested with the §8 procedure: two `--session` terminals, one random terminal, detach/reattach, interactive binding, atomic cd-up frame, clean kill.
 
 ---
 
