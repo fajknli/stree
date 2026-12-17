@@ -288,10 +288,11 @@ pub fn run_ctrl_command(
 
     stream.write_all(&encode_frame(target, &data, &meta))?;
 
-    let mut response = [0u8; 2];
-    stream.read_exact(&mut response)?;
-    if &response != b"OK" {
-        eprintln!("[stree-ctl] Error from engine: {:?}", response);
+    // 服务端写完应答即关连接，读到 EOF（OK=2 字节，ERROR 更长，不再截断诊断）
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    if response.as_slice() != b"OK" {
+        eprintln!("[stree-ctl] Error from engine: {}", String::from_utf8_lossy(&response));
         std::process::exit(4);
     }
 

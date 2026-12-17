@@ -144,7 +144,12 @@ fn with_flock<T>(
         .truncate(false)
         .open(registry_path()?)?;
     let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
-    unsafe { libc::flock(file.as_raw_fd(), op) };
+    // 【fix】EINTR 重试；其他错误上抛 —— 绝不无锁重写注册表
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 { break; }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted { return Err(e); }
+    }
     let res = f(&mut file);
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
     res

@@ -504,13 +504,18 @@ impl AttachServer {
         frame.extend_from_slice(&sess.seq.to_be_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        // 【fix】同 send_frame：临时阻塞写，防 WouldBlock 误判（RUN 帧通常小，
-        // 但命令串可能长；一致性 + 防未来大命令）
-        let _ = sess.stream.set_nonblocking(false);
-        let write_ok = sess.stream.write_all(&frame).is_ok();
-        let _ = sess.stream.set_nonblocking(true);
-        let _ = sess.stream.flush();
-        write_ok
+        // 【fix】与 send_frame 同通道：主循环永不阻塞、不碰 socket 阻塞态（消除与写线程
+        // 共享 open file description 的竞态）。RUN 是控制帧不占 seq，客户端在序号检查前
+        // 消费；FIFO 序不影响对齐（执行完客户端必发 Sync）。队列满 = 客户端严重背压，
+        // 丢 RUN 留痕，好过拖死主循环。
+        match sess.tx.try_send(frame) {
+            Ok(_) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                eprintln!("[WARN] Sink {} 队列已满，RUN 帧被丢弃（客户端背压）。", sink_id);
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
     }
 
     /// 当前存活会话的 sink_id（升序，BTreeMap 序）。
@@ -580,7 +585,8 @@ impl AttachServer {
     /// 【语义修正 v2.1】指定投影请求退出（__EXIT__）：只断开该端，其余会话与监听不受扰；
     /// daemon 继续运行，该端重连（新 sink_id）时走 Full 帧重新对齐。
     pub fn kick(&mut self, sink_id: u64) {
-        if let Some(s) = self.clients.remove(&sink_id) { // 去掉 mut
+        self.client_keys.remove(&sink_id); // 【fix】与 drain_upstream 断连路径同款清理
+        if let Some(s) = self.clients.remove(&sink_id) {
             let _ = s.stream.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -644,7 +650,8 @@ pub fn run_attach_client(key: &str, session_name: Option<&str>) -> Result<(), Bo
     // 1. 防止路径遍历：client_key 可能会被套件脚本用于拼接文件名 (如 cwd_${key})
     // 2. 防止协议失步：encode_hello 以 u16 存长度，超长会导致截断
     // (注：随机生成的 key 仅含 a-z, 0-9, '-'，天然通过此校验)
-    if client_key.len() > 64
+    if client_key.is_empty()
+        || client_key.len() > 64
         || !client_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         return Err("[stree-attach] --session/STREE_CLIENT_KEY 仅允许 a-zA-Z0-9_-，长度 1-64".into());

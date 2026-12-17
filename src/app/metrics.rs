@@ -1,6 +1,6 @@
 // src/app/metrics.rs
 
-use crate::app::{Component, Engine, Focus};
+use crate::app::{Component, Engine};
 use crate::layout::{layout_ast_to_string, BorderStyle, WindowRect};
 use std::collections::HashMap;
 
@@ -74,33 +74,38 @@ impl Engine {
         }
 
         // --- 2. 预览窗与 I/O 层 ---
-        let focused_name = match &self.focus.current { Focus::Component(n) => Some(n.as_str()), _ => None };
-        // 【S6】view_v / view_w / view_h_px / view_max_v 随投影（per-sink 演示态）
+        // 【fix】焦点读本端生效焦点（与第 1 节/P9 同口径）：全局 focus.current 在 P7 后
+        // 滞后于覆盖层 —— view_* 指标原跟着离开的窗。
+        let focused_name = self.effective_focused_view();
         let sink_pvs = self.sink_view_states.get(&self.active_sink);
         let mut loading_count = 0u32;
         for (name, comp) in &self.components {
             if let Component::View(v) = comp {
-                if v.is_loading { loading_count += 1; }
-                if focused_name == Some(name.as_str()) {
+                // 【fix】加载态/内容/cached_id 读本端槽（P10）：组件字段是渲染期草稿区，
+                // 帧外恒 Empty/false —— buffer_kb/view_max_v/cached_id/loading 原恒 0/空。
+                let slot = self.view_slot_of(self.active_sink, name);
+                if slot.map(|s| s.is_loading).unwrap_or(v.is_loading) { loading_count += 1; }
+                if focused_name.as_deref() == Some(name.as_str()) {
                     let (rw, rh) = sink_pvs.and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0));
                     let sv = sink_pvs.and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0);
                     m.insert("view_v".into(), sv.to_string());
-                    // 【P7】view_h 随投影（per-sink 演示态）
                     m.insert("view_h".into(), self.view_h_scroll_of(name).to_string());
                     m.insert("view_w".into(), rw.to_string());
                     m.insert("view_h_px".into(), rh.to_string());
 
-                    // 【修改】通过 match 获取内容长度
-                    let buffer_len = match &v.content {
-                        crate::app::view::ViewContent::Text(s) => s.len(),
-                        crate::app::view::ViewContent::Graphic(b) => b.len(),
-                        crate::app::view::ViewContent::Empty => 0,
+                    let buffer_len = match slot.map(|s| &s.content) {
+                        Some(crate::app::view::ViewContent::Text(s)) => s.len(),
+                        Some(crate::app::view::ViewContent::Graphic(b)) => b.len(),
+                        _ => 0,
                     };
                     m.insert("buffer_kb".into(), (buffer_len / 1024).to_string());
 
-                    m.insert("view_max_v".into(), v.max_offset_for(rh as usize).to_string());
+                    // 与导航钳制同口径：本端槽真实行数 - rect 高
+                    m.insert("view_max_v".into(),
+                        self.view_content_lines(name).saturating_sub(rh as usize).to_string());
                     m.insert("view_cmd".into(), v.cmd_template.clone());
-                    m.insert("cached_id".into(), v.cached_entity_id.clone().unwrap_or_default());
+                    m.insert("cached_id".into(),
+                        slot.and_then(|s| s.cached_entity_id.clone()).unwrap_or_default());
                 }
             }
         }
@@ -130,7 +135,7 @@ impl Engine {
         m.insert("ast".into(), ast_str);
 
         // --- 4. 交互与焦点层 ---
-        m.insert("focus".into(), match &self.focus.current { Focus::Component(n) => n.clone(), _ => "None".into() });
+        m.insert("focus".into(), self.effective_focused_view().unwrap_or_else(|| "None".into()));
         m.insert("history".into(), self.focus_history.len().to_string());
         m.insert("drag".into(), if self.drag.resize_target.is_some() { "RESIZE" } else { "" }.into());
         m.insert("input".into(), if self.has_active_input() { "INPUT" } else { "" }.into());

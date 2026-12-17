@@ -1787,8 +1787,13 @@ impl Engine {
                 }
             };
             if accepted {
-                // 【S6→P10】内容变更只发生在本端槽 → 只归零本端滚动（原全投影归零）
-                self.reset_view_scroll_active(&view_name);
+                // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink：本函数在各端 pass 内 drain
+                // 所有端的结果，active_sink 是当前 pass 端 —— 旧码清路过端、发起端反不清。
+                // 单端（sid == active_sink）行为逐位不变。
+                if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                    p.view_scroll.insert(view_name.clone(), 0);
+                    p.view_h_scroll.insert(view_name.clone(), 0);
+                }
                 self.mark_dirty(&view_name);
             }
         }
