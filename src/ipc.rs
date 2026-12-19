@@ -354,6 +354,7 @@ pub fn run_ctrl_command(
     after_title: Option<&str>,
     follow: bool,
     pixels: Option<&str>,
+    nul: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if target.is_empty() {
         eprintln!("[stree-ctl] Usage: stree update <target_window> [--sink <client_key>] [--after-select <id>] [--after-title <title>]");
@@ -392,7 +393,8 @@ pub fn run_ctrl_command(
 
     // 【Pixels/follow】流式分支：连一次 → 循环读 stdin → 封帧带 stream=1 → EOF 关闭。
     // --pixels WxH 隐含 follow：每帧恰好 W*H*4 字节，长度隐含，不需要任何分隔符。
-    if follow || pixels.is_some() {
+    // --nul 隐含 follow：多行文本帧以 \0 分隔（默认行分隔只适合单行帧）。
+    if follow || pixels.is_some() || nul {
         let dims = match pixels {
             Some(s) => {
                 let (a, b) = s.split_once('x')
@@ -421,8 +423,24 @@ pub fn run_ctrl_command(
                 let data = b64_encode(&buf);
                 if stream.write_all(&encode_frame(target, &data, &meta)).is_err() { break; }
             }
+        } else if nul {
+            // 【Phase2 --nul】多行文本帧：以 \0 为帧边界（对齐 find -print0 / xargs -0 惯例）。
+            // 一帧 = 一段可含换行的完整内容，引擎按整段替换视图。
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                buf.clear();
+                match stdin.read_until(b'\0', &mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                if buf.last() == Some(&b'\0') { buf.pop(); }
+                if buf.is_empty() { continue; } // 连续分隔符 = 空帧，跳过
+                let data = String::from_utf8_lossy(&buf);
+                if stream.write_all(&encode_frame(target, &data, &meta)).is_err() { break; }
+            }
         } else {
-            // 文本流：默认行分隔；--nul 由调用方在 producer 侧用 printf '\0'，此处按行读
+            // 文本流默认行分隔：一行一帧（适合单行状态/计数/进度）
             let mut line = String::new();
             loop {
                 line.clear();

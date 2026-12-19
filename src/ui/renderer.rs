@@ -148,21 +148,31 @@ impl<'a> WindowRenderer<'a> {
         let mut chars = text.char_indices().peekable();
         while let Some((_, c)) = chars.next() {
             if c == '\x1b' {
-                // 遇到 ESC，开始解析转义序列
-                if let Some(&(_, next_c)) = chars.peek() {
-                    if next_c == '[' {
+                // 【Phase2 SGR 白名单】ESC 分流：
+                // - CSI `[`：仅终止符 'm'（SGR）应用样式，其余（光标/清屏）整段吞掉
+                // - OSC `]` / APC `_` / DCS `P` / PM `^`：吞到 BEL/ST，绝不进画布
+                // - 其余两字节/字符集转义：吞掉定长部分
+                // 旧实现只认 `[`，非 CSI 转义的尾巴会泄漏成可见字符。
+                match chars.peek() {
+                    Some(&(_, '[')) => {
                         chars.next(); // consume '['
-                        // 【fix】SGR 累积：以当前样式做起点，不再每序列回 base。
-                        // 原实现让 "\033[38;2;..m\033[48;2;..m" 的第二条把第一条设的
-                        // fg 冲回 base → 半块格上像素丢色（三角形灰条纹的根因）。
-                        let (fg, bg, bold) = Self::parse_ansi_sgr(
+                        let (final_byte, fg, bg, bold) = Self::parse_csi(
                             &mut chars,
                             base_style,
                             TextStyle { fg: current_fg, bg: current_bg, bold: current_bold },
                         );
-                        current_fg = fg;
-                        current_bg = bg;
-                        current_bold = bold;
+                        if final_byte == 'm' {
+                            current_fg = fg;
+                            current_bg = bg;
+                            current_bold = bold;
+                        }
+                    }
+                    Some(&(_, ']')) | Some(&(_, '_')) | Some(&(_, 'P')) | Some(&(_, '^')) => {
+                        chars.next();
+                        Self::skip_string_sequence(&mut chars);
+                    }
+                    _ => {
+                        Self::skip_two_byte_escape(&mut chars);
                     }
                 }
             } else if c == '\t' {
@@ -207,25 +217,28 @@ impl<'a> WindowRenderer<'a> {
         Ok(())
     }
 
-    // 【Geek 优化】零分配的 ANSI SGR 解析器，直接操作迭代器，性能提升数倍
-    fn parse_ansi_sgr(
+    /// 【Phase2】CSI 序列解析：消费参数直到终止字节，返回 (终止字节, 样式)。
+    /// 终止符 'm' = SGR（调用方应用样式）；其余（'A'..'Z' 光标/清屏类）整段吞掉、
+    /// 样式原样返回 —— 旧实现会把 \x1b[1;20H 的参数误当 SGR 设样式。
+    /// 样式在 start 上累积；0/39/49 复位仍回 base。
+    fn parse_csi(
         chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
         base_style: TextStyle,
-        start: TextStyle, // 【fix】累积起点；0/39/49 复位仍回 base，其余在 start 上叠加
-    ) -> (Color, Option<Color>, bool) {
+        start: TextStyle,
+    ) -> (char, Color, Option<Color>, bool) {
         let mut current_fg = start.fg;
         let mut current_bg = start.bg;
         let mut current_bold = start.bold;
 
-        let mut params: Vec<u32> = Vec::with_capacity(8); // 绝大多数 SGR 参数不超过 8 个
+        let mut params: Vec<u32> = Vec::with_capacity(8);
         let mut current_num: u32 = 0;
         let mut has_num = false;
-        let mut sequence_complete = false;
+        let mut final_byte: Option<char> = None;
 
         while let Some(&(_, c_inner)) = chars.peek() {
             chars.next();
             if c_inner.is_ascii_alphabetic() {
-                sequence_complete = true;
+                final_byte = Some(c_inner);
                 break;
             }
             if c_inner == ';' {
@@ -238,17 +251,20 @@ impl<'a> WindowRenderer<'a> {
                 current_num = current_num * 10 + d;
                 has_num = true;
             }
+            // 中间字节（':' ' ' '!' 等）合法但无参数意义，忽略
         }
 
-        if !sequence_complete {
-            return (base_style.fg, base_style.bg, base_style.bold);
+        // 截断序列（到行尾没见到终止符）按 SGR 兜底，保持旧行为不丢样式
+        let final_byte = final_byte.unwrap_or('m');
+        if final_byte != 'm' {
+            return (final_byte, start.fg, start.bg, start.bold); // 非 SGR：吞掉，无样式副作用
         }
+
         if has_num {
             params.push(current_num);
         }
-
         if params.is_empty() {
-            return (base_style.fg, base_style.bg, false);
+            return (final_byte, base_style.fg, base_style.bg, false);
         }
 
         let mut i = 0;
@@ -284,6 +300,29 @@ impl<'a> WindowRenderer<'a> {
             }
             i += 1;
         }
-        (current_fg, current_bg, current_bold)
+        (final_byte, current_fg, current_bg, current_bold)
+    }
+
+    /// 【Phase2】吞掉 OSC/DCS/APC/PM 字符串序列（到 BEL 或 ST=ESC\ 为止），绝不进画布。
+    fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+        let mut prev_esc = false;
+        while let Some(&(_, c)) = chars.peek() {
+            chars.next();
+            if c == '\x07' { return; }
+            if prev_esc && c == '\\' { return; }
+            prev_esc = c == '\x1b';
+        }
+    }
+
+    /// 【Phase2】吞掉其余两字节转义（= > 7 8 D M E H N O …）与字符集选择（( ) * + …）。
+    /// 目的：不让 ESC 之后的控制字节泄漏成可见字符。
+    fn skip_two_byte_escape(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) {
+        if let Some(&(_, c)) = chars.peek() {
+            chars.next(); // ESC 后的第一个字节
+            // 字符集选择序列再吃一个指定字符（ESC ( B / ESC ) 0 …）
+            if matches!(c, '(' | ')' | '*' | '+' | '-' | '.' | '/') {
+                if chars.peek().is_some() { chars.next(); }
+            }
+        }
     }
 }

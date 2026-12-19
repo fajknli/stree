@@ -118,6 +118,9 @@ enum Commands {
         /// 【像素流】WxH：stdin 每 W*H*4 字节一帧 RGBA，引擎重采样填满窗格。隐含 --follow。
         #[arg(long)]
         pixels: Option<String>,
+        /// 【Phase2】多行文本帧分隔：以 \0 为帧边界（默认行分隔只适合单行帧）。隐含 --follow。
+        #[arg(long)]
+        nul: bool,
     },
     /// 列出注册表中的 stree 实例（ping 探活）
     Ls,
@@ -138,7 +141,7 @@ enum Commands {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Update { target, key, sink, after_select, after_title, follow, pixels }) = cli.command {
+    if let Some(Commands::Update { target, key, sink, after_select, after_title, follow, pixels, nul }) = cli.command {
         return ipc::run_ctrl_command(
             &target,
             key.as_deref(),
@@ -147,6 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             after_title.as_deref(),
             follow,
             pixels.as_deref(),
+            nul,
         );
     }
     if let Some(Commands::Ls) = cli.command {
