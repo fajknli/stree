@@ -396,7 +396,6 @@ stree update "@exit"                         # 请求优雅退出
 `stree update` 支持在数据帧上直接附带选中与标题，一次 IPC 完成数据落地、选中切换、标题更新——渲染管线只见收敛态，**彻底消除中间帧闪烁**：
 
 
-
 ```bash
 ./generate-data.sh | stree update MainTree --after-select file_001 --after-title "~/projects"
 ```
@@ -412,6 +411,98 @@ stree update "@exit"                         # 请求优雅退出
 这是"双向异步闭环"：引擎通过**信号**向外广播状态，脚本通过 **IPC** 向内操控 UI，二者在代码层完全解耦——相当于终端里的无头浏览器。
 
 **View 图形透传**：`printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel img.jpg) | stree update Preview` 可向 View 推送 Sixel/Kitty 图形字节流。有严格的体积契约（≤200KB，防止 PTY 背压卡死主线程），详见 [CLI.md](./CLI.md) §6.1。
+
+### 流式推送：动画、日志、实时指标（Phase 1-2）
+
+`stree update` 默认是一次性模式。流式场景（动画、日志尾随）用 `--follow` 保持连接持续推帧：
+
+```bash
+# 文本流：一行一帧（单行状态、日志尾随）
+tail -f /var/log/syslog | stree update LogView --follow
+
+# 文本流：多行帧（整块日志、ASCII 动画）
+while :; do render_wave; printf '\0'; sleep 0.033; done | stree update Wave --follow --nul
+
+# 像素流：动画、图形（引擎按窗格重采样）
+./triangle 40 40 | stree update Tri --follow --pixels 40x40
+```
+
+--pixels WxH：producer 吐裸 RGBA 字节（每帧 W×H×4 字节），引擎按本端窗格重采样成半块 cell（▀，fg=上半，bg=下半）。拖窗格改大小时画面自动跟着缩放，producer 完全不知道 resize 发生过。这是"引擎拥有光栅化"的设计——producer 只吐字节，不管终端。
+
+```c
+// cc -O2 tri_rgba.c -lm -o tri_rgba
+#define _POSIX_C_SOURCE 199309L
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <time.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* 每帧输出 W*H*4 字节裸 RGBA。引擎重采样 + 半块渲染。 */
+int main(int argc, char **argv)
+{
+    int width  = argc > 1 ? atoi(argv[1]) : 75;
+    int height = argc > 2 ? atoi(argv[2]) : 42;
+    int fps    = argc > 3 ? atoi(argv[3]) : 30;
+    if (width < 1 || height < 1) return 1;
+
+    unsigned char *frame = malloc((size_t)width * height * 4);
+    if (!frame) return 1;
+
+    float angle = 0.0f;
+    long ns = 1000000000L / (fps > 0 ? fps : 30);
+
+    for (;;) {
+        float step = 2.f * (float)M_PI / 3.f;
+        float cx = width * 0.5f, cy = height * 0.5f;
+        float R = (width < height ? width : height) * 0.45f;
+        float x1 = cx + cosf(angle) * R,            y1 = cy + sinf(angle) * R;
+        float x2 = cx + cosf(angle + step) * R,     y2 = cy + sinf(angle + step) * R;
+        float x3 = cx + cosf(angle + step * 2) * R, y3 = cy + sinf(angle + step * 2) * R;
+
+        float det = (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3);
+        if (fabsf(det) < 1e-6f) { angle += 0.02f; continue; }
+        float inv = 1.0f / det;
+        float C0 = (y2 - y3) * inv, C1 = -(x2 - x3) * inv;
+        float C2 = -(y1 - y3) * inv, C3 = (x1 - x3) * inv;
+
+        for (int py = 0; py < height; ++py) {
+            for (int px = 0; px < width; ++px) {
+                int idx = (py * width + px) * 4;
+                float dx = px - x3, dy = py - y3;
+                float u1 = C0 * dx + C1 * dy;
+                float u2 = C2 * dx + C3 * dy;
+                float u3 = 1.0f - u1 - u2;
+                unsigned char r, g, b;
+                if (u1 >= 0 && u1 <= 1 && u2 >= 0 && u2 <= 1 && u3 >= 0 && u3 <= 1) {
+                    r = (unsigned char)(u1 * 255 + 0.5f);
+                    g = (unsigned char)(u2 * 255 + 0.5f);
+                    b = (unsigned char)(u3 * 255 + 0.5f);
+                } else {
+                    r = g = b = 0;   // 三角形外 = 黑
+                }
+                frame[idx] = r; frame[idx+1] = g; frame[idx+2] = b; frame[idx+3] = 255;
+            }
+        }
+
+        fwrite(frame, 1, (size_t)width * height * 4, stdout);
+        fflush(stdout);   // 管道块缓冲，不 flush 引擎收不到
+
+        angle += 0.02f;
+        if (angle > 2.f * (float)M_PI) angle -= 2.f * (float)M_PI;
+        struct timespec ts = { ns / 1000000000L, ns % 1000000000L };
+        nanosleep(&ts, NULL);
+    }
+}
+```
+
+```
+# 启动 stree，绑定按键触发三角形,按 t 键，三角形开始旋转。拖窗格边框改大小，画面跟着缩放
+stree --layout "area:Tri" --view "Tri" --on "t=@sh -c './tri_rgba 40 40 30 | stree update Tri --follow --pixels 40x40'"
+```
+
 
 ### 多终端：daemon 与投影（V5.0/V5.1）
 

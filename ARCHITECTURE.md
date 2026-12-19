@@ -139,6 +139,55 @@ View 组件内置了 `cached_entity_id` 机制。移动光标时，若新选中 
 
 `draw_clipped_text` 用 `UnicodeWidthChar` 决定每个字符的推进宽度，但 `\t` 的 `width()` 返回 `None`。早期代码把 `None` 统一 `unwrap_or(0)`，导致 `\t` 被当零宽字符**直接丢弃**——预览含 Tab 缩进的源码时缩进全部消失。现改为：`\t` 单独分支处理，展开到下一个制表位（宽度 = `tabwidth:N`，默认 8，由 `WindowRenderer.tab_width` 持有，View 渲染前按组件声明覆盖），用空格填充并继承当前 ANSI 颜色；其余 `width() == None` 的字符（真正的零宽/控制符）仍按 0 宽跳过。这是“流式解析必须显式区分**零宽字符**与**需展开的控制字符**”的契约——二者都不能简单按字符推进，但语义相反。
 
+### 6.4 Pixels 光栅化：引擎拥有光栅化（Phase 1）
+
+早期 View 组件只支持文本（`ViewContent::Text`）和图形透传（`ViewContent::Graphic`，kitty APC 字节流）。图形透传的本质是**producer 拥有光栅化**：producer 吐 escape 序列，引擎 MoveTo 后原样写出。这绕过了 buffer，失去四样东西：cell diff（增量）、z-order（浮窗覆盖）、裁剪到窗格、按端几何自适应。
+
+Phase 1 引入 `ViewContent::Pixels { w, h, rgba }`：**producer 吐裸 RGBA 字节，引擎按本端窗格重采样成半块 cell**。光栅化从 producer 收回引擎，白拿五件事：
+
+1. **producer 零终端知识**：不写 escape，不管光标，不管尺寸。
+2. **resize 免费**：引擎重采样，producer 分辨率不用变。拖窗格改大小时画面自动跟着缩放。
+3. **终端无关**：半块 `▀` 在任何终端都行，不依赖 kitty。
+4. **增量白拿**：cell diff 已经在，动画只发变化的格子。
+5. **未来真 raster 是后端切换**：同一份 RGBA，本端支持 kitty 就走 image placement，不支持就走半块。一条管线，两个后端。
+
+**实现要点**：
+
+- `WindowRenderer::draw_pixels(sw, sh, rgba)`：最近邻重采样到 `content_w × content_h*2`（半块：每格两像素），直写 `buffer.set_cell`，**绕过 `print()`**（`print` 在 `bg.is_some()` 时对整行铺背景，逐格调 800 次就铺 800 遍）。
+- IPC 的 `data` 是 `String`（`from_utf8_lossy`），二进制必死。用 base64 编码 RGBA（33% 开销），帧格式一个字不改。
+- `meta.pixels=WxH` 标记像素帧，引擎解码后构造 `ViewContent::Pixels`。解码失败回退纯文本（不静默画黑屏）。
+
+**Pixels 视图约束**：
+
+- 必须用固定/百分比布局，别用 `auto`（内容行数报 1，auto 会塌成一行）。
+- alpha 通道被忽略（RGB only，无透明合成）。
+- 单帧上限约 256×256 像素（base64 后 ≤ 512KB）。
+
+**设计哲学**：这是"提供机制，不提供策略"红线的直接体现——引擎声明"我接受 RGBA"，producer 决定"我吐什么内容"。光栅化是合成器的本职，不该让 producer 操心。
+
+### 6.5 渲染缓存：空闲帧免重解析（Phase 3）
+
+`draw_clipped_text` 每遇到一个 `\x1b[` 就调 `parse_ansi_sgr`，分配一个 `Vec<u32>` 存参数。全屏 200×50、每格 2 条序列 = 每帧 2 万次小分配，60fps = 120 万/秒。静态文本预览（`cat` 大文件）每帧都在白烧。
+
+Phase 3 引入 per-sink 视图渲染缓存：
+
+- **只缓存 Text 内容**：静态预览是热点；流式内容（Pixels/Graphic/Empty）每帧都变，缓存永不命中还徒增回读开销。
+- **缓存归 sink**：内容/滚动/焦点都随端，天然是渲染态。`BasicSink` 加 `view_cache: HashMap<String, ViewCacheEntry>` 字段。
+- **键 = 内容哈希 + 尺寸/滚动/tab/焦点/浮层**：用 FNV-1a 哈希不用版本号——版本号要在每个内容写入点手动 bump，漏一个就串帧（这天的教训够多了）。哈希自维护，不可能漂移。
+- **存相对坐标**：窗格移动（内容/尺寸不变）不失效。
+- **命中 → blit**：把上次渲染好的 cell 块直接 memcpy 进 `curr_buffer`，零解析。
+- **未命中 → 正常渲染 + 回读存缓存**。
+
+**安全阀**：`STREE_DISABLE_VIEW_CACHE=1` 关闭缓存，用于回归排障。
+
+**性能收益**：静态文本预览空闲帧从"每帧重解析"降到"一次哈希 + 一次比较"。`cat` 大文件后静止不动，CPU 应明显下降。流式动画（Pixels）走直渲分支，不进缓存，无回读开销。
+
+**实现要点**：
+
+- `render_view_cached`：缓存包裹函数，命中时 `blit_cells`，未命中时调 `render_view_comp` 后 `read_cells` 存缓存。
+- View 不占光标，用本地占位 `dummy_cursor` 槽建 renderer，避免与缓存对 sink 的借用冲突。
+- `render_all_impl` 的 View 分支改调 `render_view_cached`，其余组件（Tree/StatusBar/Input）照旧。
+
 ---
 
 ## 7. 统一执行上下文与声明式覆盖
@@ -264,6 +313,8 @@ V5.1 的收口：client_key 改由**客户端在 attach 时按三层优先级显
 | 搜索过滤 | 内存级实时 | `match_entities` 遍历 `Vec<Entity>`，无 I/O |
 | 多端 attach 投影 | 各端独立渲染基准 | `RenderSink` per-sink diff，布局指纹命中时跳过确定性管线 |
 | 多端共享会话（`--session`） | 各端实时共用同一分区状态 | per-pass 分区水合，pass 尾换回，字段级末写者胜（tmux 式共享游标） |
+| 静态文本预览空闲帧 | CPU 近零 | Phase 3 渲染缓存：内容哈希命中时 blit cells，跳过 SGR 解析 |
+| 像素流动画（Pixels） | 60fps 流畅 | Phase 1 引擎光栅化：producer 吐 RGBA，引擎重采样 + cell diff 增量 |
 
 ### 已知限制
 *   **全量重建成本**：`trigger_reload`（SIGUSR1）会重新执行所有 Tree 的数据源命令。对于超大数据集，建议使用 IPC 定向更新替代全局重载。

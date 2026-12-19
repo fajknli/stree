@@ -343,9 +343,47 @@ In short: `--relations` is for rendering, it makes the list look like a tree. Th
 
 The engine creates a Unix socket at startup and exposes the path as `$STREE_SOCK` to every subprocess it spawns.
 
-- Frame structure (big-endian): `[4B target_len][8B data_len][target (UTF-8)][data (UTF-8)]`
-- Limits: `target_len ≤ 128`, `data_len ≤ 512KB`.
-- Defense: to prevent a malicious or stuck client from blocking the main render loop, the engine enforces a 2-second read/write timeout on IPC connections.
+- Frame structure (big-endian, P13 single format): `[4B target_len u32][8B data_len u64][4B meta_len u32][target (UTF-8)][data (UTF-8)][meta (UTF-8)]`
+- Limits: `target_len ∈ 1..=128`, `data_len ≤ 512KB`, `meta_len ≤ 1024`.
+- Response: engine writes `OK` after processing; header validation failure writes `ERROR: Invalid header`.
+- No version field, no negotiation, no downgrade — CLI and engine are compiled from the same repo, so there is no mixed-version window.
+
+**meta segment (P13 atomic commit)**: minimal key-value string `"k=v|k=v"`, carried with the data frame for atomic in-frame application:
+
+| Key | CLI injection | Semantics |
+|---|---|---|
+| `sink` | `--sink <client_key>` | Partition routing (P12b); default = global |
+| `select` | `--after-select <id>` | Selection id applied immediately after data lands (contract see CLI.md §6.1) |
+| `title` | `--after-title <text>` | Tree title applied in the same frame (global title plane, see CLI.md §6.2) |
+| `stream` | (implicit with `--follow`) | `"1"` = streaming mode: engine keeps connection open, does not reset scroll, coalesces frames latest-wins |
+| `pixels` | (implicit with `--pixels WxH`) | `"WxH"` = pixel frame: data is base64(RGBA), engine decodes and rasterizes |
+
+meta parsing rules: unknown keys ignored; duplicate keys → last wins; values may contain `=` (split on first `=`); **values must not contain `|`** — the sole producer `encode_meta` rejects at the exit, CLI errors out and does not send a malformed frame.
+
+**Streaming frames (Phase 1-2)**:
+
+- `--follow`: text stream, line-delimited (one line = one frame).
+- `--follow --nul`: text stream, NUL-delimited (one `\0`-separated block = one frame, may contain newlines).
+- `--follow --pixels WxH`: pixel stream, length-based (each frame = exactly W×H×4 bytes of raw RGBA).
+
+All streaming frames automatically carry `stream=1` in meta. The engine keeps the connection open, does not reset scroll on each push (otherwise 30fps would pin the view at the top), and coalesces multiple frames arriving within a 16ms tick per target (latest-wins, preventing delay buildup when producer is faster than render).
+
+**Pixel frames (Phase 1)**:
+
+- Producer emits raw RGBA bytes (W×H×4 per frame).
+- CLI base64-encodes the bytes (33% overhead, negligible for small frames) and sets `meta.pixels=WxH`.
+- Engine decodes base64, constructs `ViewContent::Pixels { w, h, rgba }`.
+- `WindowRenderer::draw_pixels` resamples to the pane's content area using nearest-neighbor, writes half-block cells (`▀`, fg=top pixel, bg=bottom pixel) directly to `buffer.set_cell` (bypassing `print()` to avoid redundant background fills).
+- Decode failure falls back to plain text (no silent black frame).
+
+**Rendering cache (Phase 3)**:
+
+- Per-sink view cache: `BasicSink.view_cache: HashMap<String, ViewCacheEntry>`.
+- Key = FNV-1a hash of (content, content width/height, v/h scroll, tab width, focus, floating).
+- Only caches `Text` content (static previews are the hot spot; streaming content changes every frame, cache never hits).
+- Hit → `blit_cells` (memcpy cells into `curr_buffer`, zero parsing).
+- Miss → normal render + `read_cells` to store in cache.
+- Safety valve: `STREE_DISABLE_VIEW_CACHE=1` disables the cache for regression debugging.
 
 ### How to use it
 

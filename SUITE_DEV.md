@@ -185,6 +185,54 @@ done
 
 Cheaper alternative: keep per-sink partitions for *derived* views only, and let identity-scoped *state* live in your own keyed files (§5), which no reload can touch.
 
+## 7.5 Streaming pushes: animations, logs, real-time metrics (Phase 1-2)
+
+`stree update` is one-shot by default: stdin is read to EOF as one frame, the engine replies `OK`, and the connection closes. Streaming scenarios (animations, log tailing, live metrics) need the connection to stay open and keep pushing frames.
+
+### Text streams
+
+```bash
+# Line-delimited: one line = one frame (single-line status, log tailing)
+tail -f /var/log/syslog | stree update LogView --follow
+
+# NUL-delimited: one \0-separated block = one frame (multi-line text blocks, ASCII animations)
+while :; do render_wave; printf '\0'; sleep 0.033; done | stree update Wave --follow --nul
+```
+
+### Pixel streams (animations, graphics)
+
+```bash
+# Producer emits raw RGBA bytes (W*H*4 per frame), engine resamples to the pane
+./triangle 40 40 | stree update Tri --follow --pixels 40x40
+```
+
+**`--pixels WxH` design intent**: the producer emits raw pixel bytes, the engine resamples to the local pane size as half-block cells (`▀`, fg=top pixel, bg=bottom pixel). The producer does not need to know terminal size, cursor, or escape sequences — **rasterization belongs to the compositor**. When the pane is resized, the image automatically scales; the producer is completely unaware.
+
+### Streaming contract
+
+- All streaming frames automatically carry `stream=1` in meta. The engine **does not reset scroll** on each push (otherwise 30fps would pin the view at the top).
+- Multiple frames for the same target arriving within a 16ms tick are **coalesced latest-wins** (only the last frame is applied), preventing delay buildup when the producer is faster than the render loop.
+- The connection stays open until the producer EOFs or the socket errors.
+
+### Pixel stream constraints
+
+- Single frame limit: `W*H*4 ≤ MAX_DATA_SIZE/2` (about 256KB raw → about 256×256 pixels).
+- Base64 encoding overhead is 33% (6.4KB → 8.5KB), negligible for 40×40 RGBA.
+- Pixels views **must use fixed/percent layout**, not `auto` (content lines report 1, auto collapses to one row).
+- Alpha channel is ignored (RGB only, no transparency compositing).
+
+### `--nul` vs `--pixels`
+
+These are two mutually exclusive frame-delimiting strategies. If both are passed, `--pixels` takes precedence (length-based read), and `--nul` is ignored.
+
+### Best practices
+
+1. **Guard against loops**: a `load` binding that pushes another `stree update --follow` to the same view can loop. Guard it in your script (e.g., check if the producer is already running).
+2. **EOF semantics**: when the producer EOFs, the connection closes cleanly. If you want the animation to stop, just exit the producer process.
+3. **Frame rate**: the engine coalesces frames within a 16ms tick, so you can push at 60fps without worrying about overwhelming the render loop. The engine will sample at its render rate.
+4. **Pixel producer**: keep it simple — just write RGBA bytes and `fflush`. No escape sequences, no cursor control, no terminal knowledge. The engine handles everything else.
+
+
 ## 8. Testing a daemon-ready suite
 
 A suite is not daemon-ready until this five-minute procedure passes on one machine:

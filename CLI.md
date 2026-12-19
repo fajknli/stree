@@ -166,11 +166,32 @@ area(size)[border,drag]:Name
 - **防被动碰撞 (布局变更隔离)**：当终端发生 Resize 或用户拖拽边框导致 Flexbox 物理边界移动时，如果鼠标光标恰好悬停在某处，UI 窗口会"撞"到光标下方。引擎严格隔离了这种物理位移：布局自身的位移绝不允许改变焦点，只有用户的主动鼠标输入才能改变。通过状态周期标志位，在尺寸变更帧强制丢弃鼠标悬停事件，彻底杜绝焦点乱跳。
 
 ### 4.4 信号模型与内部指令直连
-- **信号池（共 8 个）**：`select`（载荷级去重 + 200ms 节流尾沿兜底）、`click`、`confirm`、`right_click`、`focus`、`blur`、`load`、`quit_request`。
+
 - **绑定匹配真相源（V5.0）**：按键与信号绑定匹配时，"哪个组件的 Keymap 链被激活"由**本端生效焦点**（投影覆盖层 || 全局焦点）决定，与 `{window}` 占位符同源。多端运行时各端各匹配各的链，TAB/点击/悬停互不串扰。
 - **内部指令直连**：若信号绑定的命令解析为内部 UI 指令（如 `__SHOW_LAYER__`），引擎在内存中同步执行，零进程开销。
 - **外部降级**：非内部指令则降级为外部 Shell 执行（按 `@` 前缀决定静默或阻塞，见 §5.2）。
-- **`quit_request` 钩子**：`Esc` 键在引擎内部遵循"级联回退"哲学（关输入框 -> 关浮动窗 -> 清搜索）。当处于最干净的基础状态再按 `Esc` 时，引擎**绝不自作主张退出**，而是广播 `quit_request` 信号。这是一个纯上下文钩子，引擎本身不知道"退出"意味着什么。外部脚本通过 `--on "quit_request=..."` 捕获它，决定是弹退出确认框，还是保存草稿，还是直接发 `@exit` 结束生命。
+
+#### 信号池（共 8 个，触发条件严格对照源码）
+
+| 信号 | 触发源（什么操作/事件 emit 它） | 前置条件 | 多端行为 | 已知限制 / 陷阱 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`select`** | 焦点树（`effective_focused_view()` 返回的 Tree）的选中发生变化：j/k/Enter/鼠标左键单击/双击/滚轮/搜索过滤/`@select`/`--after-select`/数据重载后选中重解析 | 当前生效焦点必须是 Tree 组件；选中 id 或 `{ids}`/`{paths}` 聚合串**相对上一次 emit 有变化** | 去重键按 sink 分桶——双端各自选中互不吞并；200ms 节流 + 尾沿兜底：窗口内不发也不记键，`flush_pending_updates` 每帧重试，最终选中 ≤200ms 必达 | 快速连按 j 只发一次（设计如此，不是 bug）；焦点不在 Tree 上时**永不触发**（即便选中 id 在数据里变了） |
+| **`click`** | 鼠标左键**单击** Tree 节点（`handle_content_click` 的 Down 分支） | Tree 必须声明 `click:` 前缀；单击同时会切换焦点到该节点 | 仅本端（点击来源端）emit | 不声明 `click:` 则单击只切焦点不发信号；双击会先发 `click` 再发 `confirm`（两个信号都到） |
+| **`confirm`** | ① 鼠标左键**双击** Tree 节点（间隔 < 300ms，`last_click_time` 判定）<br>② 按 Enter（`__ENTER__` 内部指令） | ① 双击路径：Tree 节点命中<br>② Enter 路径：焦点在 Tree 上 | 仅本端 | Enter 同时会**展开/折叠**当前节点（`__EXPAND__` 语义）再发 `confirm`——脚本若只想要"确认"不想要"展开"，需自己判断 |
+| **`right_click`** | 鼠标右键**单击或拖拽** Tree 节点 | 右键命中 Tree 节点 | 仅本端；**拖拽时连续 emit**（每帧一次，适合"刷漆式"批量标记） | 单击只发一次；拖拽中每帧都发，脚本需自己做去重或节流 |
+| **`focus`** | 组件**获得**键盘焦点：TAB / 方向键 / 图层循环 / 鼠标悬停 / 左键点击 / `@focus` / 图层显隐自动聚焦 / 浮层焦点恢复 | Tree 必须声明 `focus:` 前缀；写入本端投影覆盖层（operator 级 `@focus` 写全局账本并清本端覆盖层） | 仅本端（焦点变化来源端）emit | 不声明 `focus:` 则焦点切换静默；多端下 A 端 TAB 不会让 B 端收到 `focus` |
+| **`blur`** | 组件**失去**键盘焦点（被另一个组件取代） | 旧焦点组件存在 | 仅本端（失去焦点的那端）emit | 通过 `pending_blur` 挂起，由 `flush_pending_updates` 在渲染前统一消费——脚本在 blur 里推 IPC 是安全的（不会撞借用冲突） |
+| **`load`** | ① 引擎**初始化完成**（`initialize_if_needed` 首次置 `is_initialized=true`，在 `init_views()` 之后）<br>② IPC `stree update <Tree>` 成功重建 Tree 数据后（全局路径与分区路径都发） | ① 路径：焦点为 `Focus::Component`（即布局里至少有一个 Tree）<br>② 路径：data 载荷解析成功 | ① 全局一次<br>② 分区路径逐端 emit（每个受影响端都收到一次） | **View-only 布局（无 Tree）时 `focus=None`，`load` 永不触发**——这是已知限制，用按键绑定绕过；`load` 绑定的命令若再 `stree update` 同一棵树会形成循环，脚本侧必须 guard |
+| **`quit_request`** | 用户按 `Esc`，且引擎处于**最干净状态**（无激活 Input、无浮动层、无搜索词） | Esc 先级联回退：关 Input → 关浮动层 → 清搜索；只有回到最干净状态再按 Esc 才 emit | 仅本端（按键来源端） | 引擎**绝不**自作主张退出——`quit_request` 是纯上下文钩子，脚本通过 `--on "quit_request=..."` 决定是弹确认框、保存草稿、还是 `@exit`；daemon 模式下 `q` = 断开本端投影（会话继续），`quit_request` 与进程形态无关 |
+
+**信号时序契约**（脚本可依赖）：
+
+1. 所有信号在**主循环的事件处理段或 flush 段** emit，不会在渲染中途触发——脚本在信号里推 IPC 是安全的。
+2. `select` 与 `focus` 可能**同帧先后 emit**（j/k 切到另一个 Tree 节点时，先 focus 再 select）——脚本不要假设它们的顺序。
+3. `confirm` 之前**必有** `click`（双击路径）或**无** `click`（Enter 路径）——脚本若只想响应"鼠标确认"，应同时监听 `click` + `confirm` 并做时间关联。
+4. `load` 之后**必有**一次 `select`（初始化时选中首项触发）——脚本不要在 `load` 里重复推数据，会形成循环。
+
+**`quit_request` 钩子哲学**：`Esc` 键在引擎内部遵循"级联回退"——关输入框 → 关浮动窗 → 清搜索。当处于最干净的基础状态再按 `Esc` 时，引擎广播 `quit_request`。引擎本身不知道"退出"意味着什么，外部脚本通过 `--on "quit_request=..."` 捕获它决定行为。这是"提供机制，不提供策略"红线的直接体现。
 
 ### 4.5 默认鼠标与快捷键
 | 操作 | 行为 |
@@ -339,6 +360,48 @@ echo "[ERR] ..." | stree update Status       # StatusBar 临时消息推送（3�
 
 **数据面分区（V5.0）**：attach 客户端连接时以端身份（`client_key`）登记；引擎为每个端身份维护 Tree 数据的**持久分区**——`--sink` 定向写入后，该端的渲染、导航、状态栏指标与 emit 载荷全部按分区取数，其余端不受影响。无分区的端读全局分区。典型用法：静默脚本用 `$STREE_CLIENT_KEY` 回填 `--sink`，让批量操作的反馈只出现在发起端的屏幕上（重连换 sid 不失忆，分区以 client_key 为键持久存在）。
 
+#### 流式推送：`--follow` / `--pixels` / `--nul`（Phase 1-2）
+
+`stree update` 默认是一次性模式：stdin 读到 EOF 算一帧，回 `OK` 后断开。流式场景（动画、日志尾随、实时指标）需要保持连接持续推帧：
+
+```
+文本流：默认行分隔，一行一帧（适合单行状态/计数/进度）
+tail -f /var/log/syslog | stree update LogView --follow
+
+文本流：多行帧，以 NUL 分隔（适合整块日志、ASCII 动画）
+while :; do render_wave; printf '\0'; sleep 0.033; done | stree update Wave --follow --nul
+
+像素流：每帧 WH4 字节裸 RGBA，引擎按窗格重采样渲染（适合动画、图形）
+./triangle 40 40 | stree update Tri --follow --pixels 40x40
+```
+
+**参数语义**：
+
+| 参数 | 帧边界 | 内容类型 | 适用场景 |
+|---|---|---|---|
+| `--follow` | 行分隔（`\n`） | UTF-8 文本 | 单行状态、日志尾随 |
+| `--follow --nul` | NUL 分隔（`\0`） | UTF-8 文本（可含换行） | 多行文本块、ASCII 动画 |
+| `--follow --pixels WxH` | 定长（W×H×4 字节） | 裸 RGBA | 动画、图形（引擎重采样） |
+
+**`--pixels` 的设计意图**：producer 吐原始像素字节，引擎按本端窗格尺寸**重采样**成半块 cell（`▀`，fg=上半像素，bg=下半像素）。producer 不需要知道终端尺寸、光标、escape 序列——**光栅化归合成器**。拖窗格改大小时画面自动跟着缩放，producer 完全无感。
+
+**流式契约**：
+
+- 所有流式帧自动带 `stream=1` meta 标记，引擎**不清零滚动**（否则 30fps 推送会让视图永远锁在顶部）。
+- 同 target 的多帧在 16ms tick 内到达时，引擎按 **latest-wins** 合并（只保留最后一帧），防延迟堆积。
+- 连接保持直到 producer EOF 或 socket 错误。
+
+**像素流约束**：
+
+- 单帧上限：`W*H*4 ≤ MAX_DATA_SIZE/2`（约 256KB 原始 → 约 256×256 像素）。
+- base64 编码开销 33%（6.4KB → 8.5KB），对 40×40 RGBA 完全无感。
+- Pixels 视图**必须用固定/百分比布局**，别用 `auto`（内容行数报 1，auto 会塌成一行）。
+- alpha 通道被忽略（RGB only，无透明合成）。
+
+**`--nul` 与 `--pixels` 互斥**：两者是两种帧定界策略，同时传时 `--pixels` 优先（定长读），`--nul` 被忽略。
+
+
+
 #### 单帧原子更新：`--after-select` / `--after-title`（P13）
 
 一次逻辑变更（如文件管理器的 cd-up）常常要同时"换数据 + 重定位选中 + 改标题"。分帧提交时每一帧各自触发重算与重绘，快速连按必然渲染出中间帧（闪烁）；daemon 多端下帧间隙还是其他端交错写入的竞争窗口。P13 把元指令收编为 meta 段，一帧表达完整意图：
@@ -423,7 +486,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `attach` | `stree attach <key>` | 投影：连上 daemon，把当前终端变成它的屏幕（上行键盘/鼠标/resize，下行渲染帧）。 |
 | `ls` | `stree ls` | 列出注册表中的 stree 实例（ping 探活）。 |
 | `kill` | `stree kill <key>` | 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）。 |
-| `update` | `stree update <target> [--key <key>] [--sink <client_key>] [--after-select <id>] [--after-title <text>]` | 见 §6.1。`--key` 从注册表解析 sock（缺省用 `$STREE_SOCK`）；`--sink` 定向写该端身份的持久分区；`--after-select` / `--after-title` 把选中/标题作为 meta 段与数据同帧原子提交（§6.1）。 |
+| `update` | `stree update <target> [--key <key>] [--sink <client_key>] [--after-select <id>] [--after-title <text>] [--follow] [--pixels WxH] [--nul]` | 见 §6.1。`--key` 从注册表解析 sock（缺省用 `$STREE_SOCK`）；`--sink` 定向写该端身份的持久分区；`--after-select` / `--after-title` 把选中/标题作为 meta 段与数据同帧原子提交；`--follow` / `--pixels` / `--nul` 启用流式推送（§6.1 流式推送段）。 |
 
 **多端焦点语义**：TAB/悬停/点击只影响本端（投影覆盖层）；`@focus`、图层显隐自动聚焦、浮层焦点恢复等 operator 操作写全局账本。各端合成读数 = 本端覆盖层 || 全局账本。daemon 下 `q` = 断开当前投影（会话继续，其他端不受影响）。
 
@@ -452,6 +515,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `$STREE_SOCK` | 引擎 → 子进程 | Unix Domain Socket 路径（daemon 模式下由注册表解析替代） |
 | `$STREE_CLIENT_KEY` | 静默脚本/子进程 | 发起端身份（V5.0）：脚本回填给 `stree update --sink` 实现定向写；空串等价缺省（全局分区） |
 | `$STREE_DUMP_FRAMES` | 引擎（调试） | 设为文件路径时，把 sink 0 每帧渲染后的文本层落盘，供重构回归逐帧 diff |
+| `$STREE_DISABLE_VIEW_CACHE` | 引擎（调试） | 设为 `1` 或 `true` 时关闭视图渲染缓存（Phase 3），用于回归排障。默认开启缓存 |
 | `$FORCE_COLOR` | 子进程 | 设为 `1`，强制子进程输出颜色 |
 | `$CLICOLOR_FORCE` | 子进程 | 设为 `1`，兼容更多工具 |
 | `$TERM` | 子进程 | 设为 `xterm-256color` |
