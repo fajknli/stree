@@ -164,10 +164,13 @@ Marks deserve their own note: since V4.0 the engine has no mark state at all. Th
 
 ## 6. Signals: what arrives, what is deduplicated
 
-The engine broadcasts eight signals to your bindings: `select`, `click`, `confirm`, `right_click`, `focus`, `blur`, `load`, `quit_request`.
+The engine broadcasts eight signals to your bindings: `select`, `click`, `confirm`, `right_click`, `focus`, `blur`, `init`, 'reload' `quit_request`.
 
 - **`select` is payload-level deduplicated with a 200 ms throttle and a tail-edge guarantee.** During fast navigation intermediate selections are *not* delivered individually, but the final selection is guaranteed to arrive within ~200 ms. Design consumers to tolerate bursts and to treat the last event as authoritative. The dedup key is bucketed **per sink**, so two attached terminals selecting different rows never swallow each other's events.
 - **`quit_request` means "the user pressed Esc at the cleanest base state."** The engine cascades first (close input box → close floating layer → clear search) and *never* exits on its own. Your `--on "quit_request=..."` hook decides: confirm dialog, save drafts, or `@exit`. In daemon mode, remember the semantics shift one level down: `q` detaches the projection and leaves the session running; `quit_request` is about *your* suite's exit logic.
+
+- **init** — fired once after engine initialization. **Carries no selection payload** (`selected_entity` is `None`), purely notifying the script that the engine is ready. Ideal for restoring CWD or loading initial state. Scripts needing selection info should bind to `select`.
+- **reload** — fired after an IPC `stree update` successfully refreshes a Tree's data or partition. Carries the full selection payload so scripts can refresh dependent previews or states.
 
 ## 7. Reload (`SIGUSR1`) and partition freshness
 

@@ -181,7 +181,8 @@ area(size)[border,drag]:Name
 | **`right_click`** | 鼠标右键**单击或拖拽** Tree 节点 | 右键命中 Tree 节点 | 仅本端；**拖拽时连续 emit**（每帧一次，适合"刷漆式"批量标记） | 单击只发一次；拖拽中每帧都发，脚本需自己做去重或节流 |
 | **`focus`** | 组件**获得**键盘焦点：TAB / 方向键 / 图层循环 / 鼠标悬停 / 左键点击 / `@focus` / 图层显隐自动聚焦 / 浮层焦点恢复 | Tree 必须声明 `focus:` 前缀；写入本端投影覆盖层（operator 级 `@focus` 写全局账本并清本端覆盖层） | 仅本端（焦点变化来源端）emit | 不声明 `focus:` 则焦点切换静默；多端下 A 端 TAB 不会让 B 端收到 `focus` |
 | **`blur`** | 组件**失去**键盘焦点（被另一个组件取代） | 旧焦点组件存在 | 仅本端（失去焦点的那端）emit | 通过 `pending_blur` 挂起，由 `flush_pending_updates` 在渲染前统一消费——脚本在 blur 里推 IPC 是安全的（不会撞借用冲突） |
-| **`load`** | ① 引擎**初始化完成**（`initialize_if_needed` 首次置 `is_initialized=true`，在 `init_views()` 之后）<br>② IPC `stree update <Tree>` 成功重建 Tree 数据后（全局路径与分区路径都发） | ① 路径：焦点为 `Focus::Component`（即布局里至少有一个 Tree）<br>② 路径：data 载荷解析成功 | ① 全局一次<br>② 分区路径逐端 emit（每个受影响端都收到一次） | **View-only 布局（无 Tree）时 `focus=None`，`load` 永不触发**——这是已知限制，用按键绑定绕过；`load` 绑定的命令若再 `stree update` 同一棵树会形成循环，脚本侧必须 guard |
+| **`init`** | 引擎初始化完成后触发（全局仅一次）。 | **不带选中载荷**（`selected_entity` 为 `None`），纯粹通知脚本"引擎已就绪"。适合用于恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 `select` 信号。 |
+| **`reload`** | IPC 刷新 Tree 数据或分区数据后触发。 | 带有完整的选中载荷，脚本可据此刷新依赖该树的预览或状态。 |
 | **`quit_request`** | 用户按 `Esc`，且引擎处于**最干净状态**（无激活 Input、无浮动层、无搜索词） | Esc 先级联回退：关 Input → 关浮动层 → 清搜索；只有回到最干净状态再按 Esc 才 emit | 仅本端（按键来源端） | 引擎**绝不**自作主张退出——`quit_request` 是纯上下文钩子，脚本通过 `--on "quit_request=..."` 决定是弹确认框、保存草稿、还是 `@exit`；daemon 模式下 `q` = 断开本端投影（会话继续），`quit_request` 与进程形态无关 |
 
 **信号时序契约**（脚本可依赖）：

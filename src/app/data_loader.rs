@@ -286,7 +286,9 @@ impl Engine {
                         let target_owned = target.to_string();
                         self.broadcast_selection_changed(&target_owned, term_width, term_height);
                         self.emit_select_if_changed(term_width, term_height);
-                        self.emit("load", term_width, term_height);
+                        // 【拆分 load】IPC 刷新 Tree 数据后，触发 reload 信号。
+                        // 此时带有完整的选中载荷，脚本可据此刷新依赖该树的预览或状态。
+                        self.emit("reload", term_width, term_height);
                     } else if meta.select.is_some() || meta.title.is_some() {
                         // 事务性：data 解析失败 → meta 不半应用，留痕
                         eprintln!("[stree-engine] IPC: data 载荷解析失败，同帧 meta 未应用");
@@ -525,7 +527,8 @@ impl Engine {
                 self.hydrate_tree_partitions();
                 self.broadcast_selection_changed(tree_name, term_width, term_height);
                 self.emit_select_if_changed(term_width, term_height);
-                self.emit("load", term_width, term_height);
+                // 【拆分 load】分区数据刷新后，逐端触发 reload 信号。
+                self.emit("reload", term_width, term_height);
                 self.stash_tree_partitions();
             }
             self.active_sink = saved_active;

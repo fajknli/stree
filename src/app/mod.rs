@@ -1816,12 +1816,10 @@ impl Engine {
         if !self.is_initialized {
             self.is_initialized = true;
             self.init_views();
-            if let Focus::Component(name) = &self.focus.current.clone() {
-                let name = name.clone();
-                self.broadcast_selection_changed(&name, columns, rows);
-                // 【补丁】启动时触发 load 信号，符合契约
-                self.emit("load", columns, rows);
-            }
+            // 【拆分 load】引擎初始化完成，触发 init 信号。
+            // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
+            // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
+            self.emit("init", columns, rows);
         }
     }
 }

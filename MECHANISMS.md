@@ -263,7 +263,8 @@ Internal events emitted by the engine, so scripts can react to UI state changes 
 - **right_click** — single mouse right-click on a node. Bind it via `--on` for box-select marking and similar business.
 - **focus** — a component gains keyboard focus (requires the `focus:` prefix on the Tree).
 - **blur** — a component loses keyboard focus (user Tabbed away or clicked elsewhere). Useful for saving transient state.
-- **load** — right after the engine starts, and right after an IPC `stree update` successfully refreshes a Tree's data.
+- **init** — fired once after the engine initializes. **Carries no selection payload** (`selected_entity` is `None`), purely notifying the script that the engine is ready. Ideal for restoring CWD or loading initial state. Scripts needing selection info should bind to `select`.
+- **reload** — fired after an IPC `stree update` successfully refreshes a Tree's data or partition. Carries the full selection payload so scripts can refresh dependent previews or states.
 - **quit_request** — the user pressed `Esc` and the engine is in its cleanest state (no search, no floating windows, no input boxes). The engine refuses to exit on its own; it emits this signal so external scripts can ask "Are you sure?" or save drafts.
 
 Warning: a `load` binding that pushes another `stree update` to the same Tree can loop. Guard it in your script.
