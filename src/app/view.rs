@@ -5,6 +5,10 @@ pub enum ViewContent {
     Empty,
     Text(String),
     Graphic(Vec<u8>),
+    /// 【Pixels】原始 RGBA 像素帧：producer 只吐字节，引擎按本端窗格重采样成半块 cell。
+    /// producer 不需要知道终端尺寸/光标/escape —— 光栅化归合成器。
+    /// resize 时引擎自动重采样，producer 无感（这是本变体存在的核心理由）。
+    Pixels { w: u16, h: u16, rgba: Vec<u8> },
 }
 
 impl Default for ViewContent {
@@ -78,6 +82,9 @@ impl ViewState {
     pub fn total_lines(&self) -> usize {
         match &self.content {
             ViewContent::Text(text) => text.lines().count(),
+            // 【Pixels】填充窗格语义，非"按内容撑高"：恒 1 行 → max_off=0 → 滚动天然 no-op。
+            // 约束：Pixels 视图用固定/百分比布局，别用 auto（会塌成一行）。
+            ViewContent::Pixels { .. } => 1,
             _ => 1,
         }
     }

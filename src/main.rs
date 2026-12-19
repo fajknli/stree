@@ -112,6 +112,12 @@ enum Commands {
         /// 【P13 Clean Slate】同帧原子提交的树标题
         #[arg(long)]
         after_title: Option<String>,
+        /// 【流式】保持连接持续推帧：stdin 每行一帧，EOF 结束。
+        #[arg(long)]
+        follow: bool,
+        /// 【像素流】WxH：stdin 每 W*H*4 字节一帧 RGBA，引擎重采样填满窗格。隐含 --follow。
+        #[arg(long)]
+        pixels: Option<String>,
     },
     /// 列出注册表中的 stree 实例（ping 探活）
     Ls,
@@ -132,13 +138,15 @@ enum Commands {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    if let Some(Commands::Update { target, key, sink, after_select, after_title }) = cli.command {
+    if let Some(Commands::Update { target, key, sink, after_select, after_title, follow, pixels }) = cli.command {
         return ipc::run_ctrl_command(
             &target,
             key.as_deref(),
             sink.as_deref(),
             after_select.as_deref(),
             after_title.as_deref(),
+            follow,
+            pixels.as_deref(),
         );
     }
     if let Some(Commands::Ls) = cli.command {

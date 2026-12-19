@@ -87,6 +87,41 @@ impl<'a> WindowRenderer<'a> {
         Ok(())
     }
 
+    /// 【Pixels】把 sw×sh 的 RGBA 帧最近邻重采样到本窗格，每格两像素写成 '▀'
+    /// （fg=上半，bg=下半）。直写 buffer.set_cell，**绕过 print()** ——
+    /// print 在 bg.is_some() 时会对整行铺背景，逐格调用了 800 次就铺 800 遍。
+    /// 几何自适应在此发生：producer 分辨率固定，窗格多大都能填满，resize 无感。
+    pub fn draw_pixels(&mut self, sw: u16, sh: u16, rgba: &[u8]) {
+        let cw = self.content_w;
+        let ch = self.content_h;
+        if sw == 0 || sh == 0 || cw == 0 || ch == 0 { return; }
+        let need = sw as usize * sh as usize * 4;
+        if rgba.len() < need { return; }   // 畸形帧防御：宁可不画，不越界
+
+        let base_x = self.rect.start_col + self.offset_x;
+        let base_y = self.rect.start_row + self.offset_y;
+        let px_rows = ch as u32 * 2;       // 目标像素行数 = 格行数 × 2
+
+        // 采样闭包：最近邻，u32 中间量防溢出
+        let sample = |px: u32, py: u32| -> Color {
+            let sx = (px * sw as u32 / cw as u32).min(sw as u32 - 1);
+            let sy = (py * sh as u32 / px_rows).min(sh as u32 - 1);
+            let i = (sy as usize * sw as usize + sx as usize) * 4;
+            Color::Rgb { r: rgba[i], g: rgba[i + 1], b: rgba[i + 2] }
+        };
+
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let top = sample(cx as u32, (cy as u32) * 2);
+                let bot = sample(cx as u32, (cy as u32) * 2 + 1);
+                self.buffer.set_cell(
+                    (base_x + cx) as usize, (base_y + cy) as usize,
+                    '▀', top, Some(bot), false,
+                );
+            }
+        }
+    }
+
     fn draw_clipped_text(
         &mut self, start_col: u16, row: u16, text: &str, max_width: u16,
         base_style: TextStyle, h_offset: usize
@@ -117,7 +152,14 @@ impl<'a> WindowRenderer<'a> {
                 if let Some(&(_, next_c)) = chars.peek() {
                     if next_c == '[' {
                         chars.next(); // consume '['
-                        let (fg, bg, bold) = Self::parse_ansi_sgr(&mut chars, base_style);
+                        // 【fix】SGR 累积：以当前样式做起点，不再每序列回 base。
+                        // 原实现让 "\033[38;2;..m\033[48;2;..m" 的第二条把第一条设的
+                        // fg 冲回 base → 半块格上像素丢色（三角形灰条纹的根因）。
+                        let (fg, bg, bold) = Self::parse_ansi_sgr(
+                            &mut chars,
+                            base_style,
+                            TextStyle { fg: current_fg, bg: current_bg, bold: current_bold },
+                        );
                         current_fg = fg;
                         current_bg = bg;
                         current_bold = bold;
@@ -169,10 +211,11 @@ impl<'a> WindowRenderer<'a> {
     fn parse_ansi_sgr(
         chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
         base_style: TextStyle,
+        start: TextStyle, // 【fix】累积起点；0/39/49 复位仍回 base，其余在 start 上叠加
     ) -> (Color, Option<Color>, bool) {
-        let mut current_fg = base_style.fg;
-        let mut current_bg = base_style.bg;
-        let mut current_bold = base_style.bold;
+        let mut current_fg = start.fg;
+        let mut current_bg = start.bg;
+        let mut current_bold = start.bold;
 
         let mut params: Vec<u32> = Vec::with_capacity(8); // 绝大多数 SGR 参数不超过 8 个
         let mut current_num: u32 = 0;

@@ -19,7 +19,7 @@
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
-use std::io::{Read, Write, IsTerminal};
+use std::io::{Read, Write, BufRead, IsTerminal};
 
 const MAX_DATA_SIZE: usize = 512 * 1024; // 512KB 硬上限
 const TARGET_MAX_SIZE: usize = 128;
@@ -38,12 +38,24 @@ pub struct FrameMeta {
     pub select: Option<String>,
     pub title: Option<String>,
     pub stream: Option<String>, // 【B方案新增】若为 "1"，表示流式持续推送，引擎不清零滚动且保持连接
+    /// 【Pixels】"WxH"：data 是 base64(RGBA)，引擎解码后光栅化。缺省 = 纯文本。
+    pub pixels: Option<String>,
 }
 
 impl FrameMeta {
     /// 分区路由用的 sink 视图：None/空串统一归约为 ""（引擎全局路径判据与旧版一致）
     pub fn sink_or_empty(&self) -> &str {
         self.sink.as_deref().unwrap_or("")
+    }
+
+    /// 【Pixels】"WxH" → (w, h)；非法/缺省 → None（调用方回退纯文本，不静默画烂）
+    pub fn pixels_dims(&self) -> Option<(u16, u16)> {
+        let s = self.pixels.as_deref()?;
+        let (a, b) = s.split_once('x')?;
+        let w: u16 = a.trim().parse().ok()?;
+        let h: u16 = b.trim().parse().ok()?;
+        if w == 0 || h == 0 { return None; }
+        Some((w, h))
     }
 }
 
@@ -66,6 +78,7 @@ pub fn parse_meta(s: &str) -> FrameMeta {
                 "select" => meta.select = Some(v.to_string()),
                 "title" => meta.title = Some(v.to_string()),
                 "stream" => meta.stream = Some(v.to_string()), // 【B方案新增】
+                "pixels" => meta.pixels = Some(v.to_string()), // 【Pixels】"WxH"
                 _ => {}
             }
         }
@@ -114,6 +127,59 @@ fn encode_frame(target: &str, data: &str, meta: &str) -> Vec<u8> {
     out.extend_from_slice(d);
     out.extend_from_slice(m);
     out
+}
+
+// ================= 【Pixels】base64（零依赖，手写） =================
+// 为什么 base64：IPC 的 data 是 String（from_utf8_lossy），二进制必死。
+// base64 让帧格式一个字不改，33% 开销对 40×40 RGBA（6.4KB→8.5KB）完全无感。
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(src: &[u8]) -> String {
+    let mut out = String::with_capacity((src.len() + 2) / 3 * 4);
+    for chunk in src.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// 解码；任何非法字符/长度 → None（调用方回退纯文本）
+pub fn b64_decode(src: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = src.bytes().filter(|&b| b != b'\n' && b != b'\r').collect();
+    if bytes.len() % 4 != 0 { return None; }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for q in bytes.chunks(4) {
+        let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 { return None; }
+        let mut n: u32 = 0;
+        for (i, &c) in q.iter().enumerate() {
+            let v = if c == b'=' {
+                if i < 2 { return None; }   // '=' 只能出现在末两位
+                0
+            } else { val(c)? };
+            n = (n << 6) | v;
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 { out.push((n >> 8) as u8); }
+        if pad < 1 { out.push(n as u8); }
+    }
+    Some(out)
 }
 
 /// 【B-fix】从累积器 at 处增量切一帧（纯字节，不碰 socket）。
@@ -286,6 +352,8 @@ pub fn run_ctrl_command(
     sink: Option<&str>,
     after_select: Option<&str>,
     after_title: Option<&str>,
+    follow: bool,
+    pixels: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if target.is_empty() {
         eprintln!("[stree-ctl] Usage: stree update <target_window> [--sink <client_key>] [--after-select <id>] [--after-title <title>]");
@@ -321,6 +389,55 @@ pub fn run_ctrl_command(
             std::process::exit(3);
         }
     };
+
+    // 【Pixels/follow】流式分支：连一次 → 循环读 stdin → 封帧带 stream=1 → EOF 关闭。
+    // --pixels WxH 隐含 follow：每帧恰好 W*H*4 字节，长度隐含，不需要任何分隔符。
+    if follow || pixels.is_some() {
+        let dims = match pixels {
+            Some(s) => {
+                let (a, b) = s.split_once('x')
+                    .ok_or("--pixels 格式应为 WxH，例如 40x40")?;
+                let w: u16 = a.trim().parse().map_err(|_| "--pixels 宽非法")?;
+                let h: u16 = b.trim().parse().map_err(|_| "--pixels 高非法")?;
+                if w == 0 || h == 0 { return Err("--pixels 宽高必须 > 0".into()); }
+                Some((w, h))
+            }
+            None => None,
+        };
+        // meta 由引擎自造的整数拼接，值不含 '|'，追加安全（基础串远小于 META_MAX_SIZE）
+        let mut meta = encode_meta(sink, None, None, Some("1"))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if let Some((w, h)) = dims { meta.push_str(&format!("|pixels={w}x{h}")); }
+
+        let mut stdin = std::io::stdin().lock();
+        if let Some((w, h)) = dims {
+            let n = w as usize * h as usize * 4;
+            if n > MAX_DATA_SIZE / 2 {
+                return Err(format!("--pixels {w}x{h} 过大（base64 后超 {MAX_DATA_SIZE} 字节上限）").into());
+            }
+            let mut buf = vec![0u8; n];
+            loop {
+                if stdin.read_exact(&mut buf).is_err() { break; }   // EOF/半帧 → 干净退出
+                let data = b64_encode(&buf);
+                if stream.write_all(&encode_frame(target, &data, &meta)).is_err() { break; }
+            }
+        } else {
+            // 文本流：默认行分隔；--nul 由调用方在 producer 侧用 printf '\0'，此处按行读
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                let data = line.trim_end_matches('\n');
+                if stream.write_all(&encode_frame(target, data, &meta)).is_err() { break; }
+            }
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        return Ok(());
+    }
 
     // 【小修】交互终端直接跑 update 时不再挂死等 EOF：无管道输入就发空数据
     let mut data = String::new();

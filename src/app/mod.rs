@@ -1065,6 +1065,8 @@ impl Engine {
             match &slot.content {
                 crate::app::view::ViewContent::Text(t) => return t.lines().count(),
                 crate::app::view::ViewContent::Graphic(_) => return 1,
+                // 【Pixels】与 total_lines 同口径：填充窗格，不参与滚动
+                crate::app::view::ViewContent::Pixels { .. } => return 1,
                 crate::app::view::ViewContent::Empty => { /* 落到下方回退 */ }
             }
         }

@@ -295,12 +295,23 @@ impl Engine {
                 }
                 Component::View(v) => {
                     let _ = v;
+                    // 【Pixels】meta.pixels 存在且 base64 解出足够字节 → 像素帧；否则纯文本。
+                    // 解码失败不静默画烂：回退 Text（producer 配错时看得见乱码而不是黑屏）。
+                    let decoded = meta.pixels_dims().and_then(|(w, h)| {
+                        crate::ipc::b64_decode(data).and_then(|rgba| {
+                            if rgba.len() >= w as usize * h as usize * 4 {
+                                Some(crate::app::view::ViewContent::Pixels { w, h, rgba })
+                            } else { None }
+                        })
+                    });
                     // 【P10】@update 属 operator 面：写所有端的槽（原共享内容全局生效语义保持）
                     let sids: Vec<u64> = self.sink_view_states.keys().cloned().collect();
                     for sid in sids {
                         let slot = self.sink_view_states.entry(sid).or_default()
                             .view_data.entry(target.to_string()).or_default();
-                        slot.content = crate::app::view::ViewContent::Text(data.to_string());
+                        slot.content = decoded.clone().unwrap_or_else(|| {
+                            crate::app::view::ViewContent::Text(data.to_string())
+                        });
                         slot.cached_entity_id = None;
                         slot.is_loading = false;
                     }

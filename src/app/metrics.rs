@@ -96,6 +96,7 @@ impl Engine {
                     let buffer_len = match slot.map(|s| &s.content) {
                         Some(crate::app::view::ViewContent::Text(s)) => s.len(),
                         Some(crate::app::view::ViewContent::Graphic(b)) => b.len(),
+                        Some(crate::app::view::ViewContent::Pixels { rgba, .. }) => rgba.len(),
                         _ => 0,
                     };
                     m.insert("buffer_kb".into(), (buffer_len / 1024).to_string());

@@ -423,6 +423,12 @@ fn render_view_comp(
                 }
             }
         }
+        ViewContent::Pixels { w, h, rgba } => {
+            // 【Pixels】引擎光栅化：重采样 + 直写 cell，随后走现成 cell diff（增量白拿）。
+            // 不需要 clear_row：像素铺满整个内容区，无残留。
+            // 不需要 dirty 标：内容变 → cell 变 → diff 自然只发变化的格子。
+            renderer.draw_pixels(*w, *h, rgba);
+        }
         ViewContent::Empty => {
             // 空内容，只清理背景
             let max_rows = renderer.content_height() as usize;
