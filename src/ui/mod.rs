@@ -16,13 +16,30 @@ use unicode_width::UnicodeWidthStr;
 use renderer::WindowRenderer;
 use primitives::clip_rect_to_term;
 use tree_view::draw_tree_window;
-use buffer::Buffer;
+use buffer::{Buffer, Cell};
 
 use std::cell::RefCell;
 
 thread_local! {
     // 【2a 步骤 2】STREE_DUMP_FRAMES 帧落盘状态；只在主线程渲染（前台/daemon 循环），无需加锁
     static FRAME_DUMP: RefCell<FrameDump> = RefCell::new(FrameDump::new());
+}
+
+/// 【Phase3】`STREE_DISABLE_VIEW_CACHE=1` 关闭视图渲染缓存（回归排障的安全阀）。
+static VIEW_CACHE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn view_cache_disabled() -> bool {
+    *VIEW_CACHE_DISABLED.get_or_init(|| {
+        std::env::var("STREE_DISABLE_VIEW_CACHE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// 【Phase3】视图渲染缓存条目：键指纹 + 内容区 cell 块（相对坐标，窗格移动不失效）。
+/// 只缓存 Text 内容（静态预览是热点；流式每帧都变，缓存只徒增回读开销）。
+pub struct ViewCacheEntry {
+    pub key: u64,
+    pub cells: Vec<Cell>,
 }
 
 // 【2a 步骤 4b】渲染 sink 接口（CODE_MAP §3-S0 收口）：render_all 只认 trait 不认具体类型。
@@ -55,6 +72,9 @@ pub trait RenderSink {
     /// 【S6】sink 稳定标识：per-sink 演示态（Engine.sink_view_states）的 key。
     /// v1 两循环都用 BasicSink::default()，id 恒 0；Phase 2 多投影每客户端起独立 id。
     fn sink_id(&self) -> u64;
+    /// 【Phase3】视图渲染缓存存取（缓存归 sink：内容/滚动/焦点都随端，属渲染态）。
+    fn view_cache_get(&self, name: &str) -> Option<&ViewCacheEntry>;
+    fn view_cache_put(&mut self, name: &str, entry: ViewCacheEntry);
 }
 
 #[derive(Default)]
@@ -66,6 +86,7 @@ pub struct BasicSink {
     last_sent_show: bool,           // 原 AttachServer.last_sent_show（4b 迁入）
     prev_rects: std::collections::HashMap<String, WindowRect>, // 【S5】上次渲染矩形集（原 Engine.prev_rects 渲染比对身份迁入）
     sink_id: u64,                  // 【S6】per-sink 演示态 key（Default = 0）
+    view_cache: std::collections::HashMap<String, ViewCacheEntry>, // 【Phase3】视图渲染缓存（Default 空 map）
 }
 
 impl RenderSink for BasicSink {
@@ -82,6 +103,8 @@ impl RenderSink for BasicSink {
     fn prev_rects_is_empty(&self) -> bool { self.prev_rects.is_empty() }
     fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>) { self.prev_rects = rects; }
     fn sink_id(&self) -> u64 { self.sink_id }
+    fn view_cache_get(&self, name: &str) -> Option<&ViewCacheEntry> { self.view_cache.get(name) }
+    fn view_cache_put(&mut self, name: &str, entry: ViewCacheEntry) { self.view_cache.insert(name.to_string(), entry); }
 }
 
 impl BasicSink {
@@ -245,21 +268,24 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
 
         primitives::draw_border(&mut curr_buffer, &safe_rect, title, *border, border_color, border_chars)?;
         let is_floating = *_z_index > 0;
-        let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
 
+        // 【Phase3】renderer 改按分支创建：View 走缓存路径，需要独占 sink 做缓存存取，
+        // 不能与 renderer 对 sink.cursor_slot() 的借用共存；其余组件照旧。
         if let Some(comp) = comp_opt {
             match comp {
                 Component::Tree(t) => {
+                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
                     render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, sink_tree_sel.as_deref(), is_focused, &ctx.engine.ui_theme)?;
                 }
                 Component::View(v) => {
-                    renderer.set_tab_width(v.tab_width);   // 用该 View 声明的 tabwidth
-                    render_view_comp(&mut renderer, v, safe_rect, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
+                    render_view_cached(sink, &mut curr_buffer, v, safe_rect, *border, is_floating, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
                 }
                 Component::StatusBar(s) => {
+                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
                     render_statusbar_comp(&mut renderer, s, &ctx.engine.ui_theme)?;
                 }
                 Component::Input(i) => {
+                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
                     render_input_comp(&mut renderer, i, &ctx.engine.ui_theme)?;
                 }
             }
@@ -467,6 +493,125 @@ fn render_input_comp(
     renderer.print(prefix_w, 0, &i.buffer, buffer_style, 0)?;
     renderer.show_cursor(prefix_w + i.cursor as u16, 0)?;
     Ok(())
+}
+
+// ================= 【Phase3】视图渲染缓存 =================
+
+/// 【Phase3】View 渲染的缓存包裹：
+/// - 只缓存 Text。静态预览是重解析热点（空闲帧每帧白烧 SGR 解析）；流式内容每帧都变，
+///   缓存永不命中还徒增回读，故 Pixels/Graphic/Empty 一律直渲不缓存。
+/// - 命中 → 把上次渲染好的内容区 cell 直接 blit 进当前 buffer（零解析）；
+///   未命中 → 正常渲染，再回读内容区存入缓存。
+/// - 键 = (内容哈希, 内容宽高, v/h 滚动, tab宽, 焦点, 是否浮层)。任一变化即失效。
+/// - 缓存存相对坐标：窗格移动（内容/尺寸不变）不失效。
+/// - View 不占光标，用本地占位 cursor 槽建 renderer，避免与缓存对 sink 的借用冲突。
+fn render_view_cached(
+    sink: &mut dyn RenderSink,
+    buffer: &mut Buffer,
+    v: &mut crate::app::ViewState,
+    safe_rect: WindowRect,
+    border: BorderStyle,
+    is_floating: bool,
+    is_focused: bool,
+    name: &str,
+    scroll_v: usize,
+    scroll_h: usize,
+    pending_graphics: &mut Vec<(u16, u16, u16, u16, String, Vec<u8>)>,
+    pending_clears: &mut Vec<(u16, u16, u16, u16)>,
+    ui_theme: &crate::style::UiTheme,
+) -> std::io::Result<()> {
+    let (offset_x, offset_y, oh_x, oh_y) = match border {
+        BorderStyle::Box => (1u16, 1u16, 2u16, 2u16),
+        BorderStyle::Line => (0u16, 1u16, 0u16, 1u16),
+        BorderStyle::None => (0u16, 0u16, 0u16, 0u16),
+    };
+    let content_w = safe_rect.width.saturating_sub(oh_x);
+    let content_h = safe_rect.height.saturating_sub(oh_y);
+    let base_x = safe_rect.start_col + offset_x;
+    let base_y = safe_rect.start_row + offset_y;
+
+    let cacheable = !view_cache_disabled()
+        && matches!(v.content, ViewContent::Text(_))
+        && !v.needs_graphic_clear;
+
+    if cacheable {
+        let key = view_cache_key(v, content_w, content_h, scroll_v, scroll_h, is_focused, is_floating);
+        let expected = content_w as usize * content_h as usize;
+        let hit = match sink.view_cache_get(name) {
+            Some(entry) if entry.key == key && entry.cells.len() == expected => {
+                blit_cells(buffer, base_x, base_y, content_w, content_h, &entry.cells);
+                true
+            }
+            _ => false,
+        };
+        if hit { return Ok(()); }
+
+        // 未命中：正常渲染，随后回读存缓存
+        let mut dummy_cursor: Option<(u16, u16)> = None;
+        let mut renderer = WindowRenderer::new(&mut *buffer, safe_rect, border, is_floating, &mut dummy_cursor, v.tab_width);
+        render_view_comp(&mut renderer, v, safe_rect, is_focused, name, scroll_v, scroll_h, pending_graphics, pending_clears, ui_theme)?;
+        drop(renderer);
+        let cells = read_cells(buffer, base_x, base_y, content_w, content_h);
+        sink.view_cache_put(name, ViewCacheEntry { key, cells });
+        return Ok(());
+    }
+
+    // 不可缓存（Graphic / Empty / Pixels / 待清图形残留）：直渲
+    let mut dummy_cursor: Option<(u16, u16)> = None;
+    let mut renderer = WindowRenderer::new(&mut *buffer, safe_rect, border, is_floating, &mut dummy_cursor, v.tab_width);
+    render_view_comp(&mut renderer, v, safe_rect, is_focused, name, scroll_v, scroll_h, pending_graphics, pending_clears, ui_theme)?;
+    Ok(())
+}
+
+/// 【Phase3】缓存键：内容 FNV-1a 哈希 + 尺寸/滚动/tab/焦点/浮层 混入。
+/// 用哈希不用版本号：哈希自维护，版本号要在每个内容写入点手动 bump，漏一个就串帧。
+fn view_cache_key(v: &crate::app::ViewState, cw: u16, ch: u16, scroll_v: usize, scroll_h: usize, focused: bool, floating: bool) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    if let ViewContent::Text(t) = &v.content {
+        for b in t.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    for x in [cw as u64, ch as u64, scroll_v as u64, scroll_h as u64, v.tab_width as u64, focused as u64, floating as u64] {
+        h ^= x;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 【Phase3】把缓存的相对坐标 cell 块写回 buffer（直写；区域本身渲染时已自洽，无需宽字符降级）。
+fn blit_cells(buffer: &mut Buffer, base_x: u16, base_y: u16, w: u16, h: u16, cells: &[Cell]) {
+    for cy in 0..h as usize {
+        for cx in 0..w as usize {
+            let idx = cy * w as usize + cx;
+            if idx >= cells.len() { return; }
+            let bx = base_x as usize + cx;
+            let by = base_y as usize + cy;
+            if bx < buffer.width && by < buffer.height {
+                buffer.cells[by * buffer.width + bx] = cells[idx];
+            }
+        }
+    }
+}
+
+/// 【Phase3】回读内容区 cell（未命中渲染后存缓存用）。
+fn read_cells(buffer: &Buffer, base_x: u16, base_y: u16, w: u16, h: u16) -> Vec<Cell> {
+    let mut cells = Vec::with_capacity(w as usize * h as usize);
+    for cy in 0..h as usize {
+        for cx in 0..w as usize {
+            let bx = base_x as usize + cx;
+            let by = base_y as usize + cy;
+            cells.push(if bx < buffer.width && by < buffer.height {
+                buffer.cells[by * buffer.width + bx]
+            } else {
+                Cell::default()
+            });
+        }
+    }
+    cells
 }
 
 // ================= 图形渲染提取逻辑 =================
