@@ -564,7 +564,7 @@ impl Engine {
             drag: DragState::default(),
             focus: FocusState {
                 current: focused.clone(),
-                main_tree_name: first_tree_name,
+                main_tree_name: first_tree_name.clone(),  // ← 加 clone
             },
             mouse: MouseState {
                 enabled: mouse_enabled,
@@ -602,6 +602,17 @@ impl Engine {
         };
 
         engine.is_initialized = false;
+
+        // ================= 新增修复代码 =================
+        // 【修复】初始化默认选中后，挂起一次选中变化广播。
+        // 这样在主循环第一帧的 flush_pending_updates 中，会自动触发：
+        // 1. broadcast_selection_changed -> 让依赖 selection 的 View 自动加载首帧内容
+        // 2. emit_select_if_changed -> 发出初始的 select 信号给外部脚本
+        if let Some(first_tree) = first_tree_name {
+            engine.pending_selection_changed = Some(first_tree);
+        }
+        // ================================================
+
         engine
     }
 
@@ -646,9 +657,8 @@ impl Engine {
         if let Some(tree_name) = self.pending_selection_changed.take() {
             self.broadcast_selection_changed(&tree_name, term_width, term_height);
         }
-        // 【S2】select 事件统一出口（两主循环每帧调用）：当帧变更立即尝试；被 200ms 节流
-        // 吞掉的变更由后续帧在此补发（去重键未记录即重试），最终值必达、不重发。
-        self.emit_select_if_changed(term_width, term_height);
+        // 【修复】键盘导航属于常规操作，传 false 保留节流防抖
+        self.emit_select_if_changed(term_width, term_height, false);
 
         // 【重构】处理失去焦点信号
         if let Some(blur_name) = self.pending_blur.take() {
@@ -1459,13 +1469,17 @@ impl Engine {
     }
 
 
-     pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16) -> bool {
-        if signal == "select" {
+    pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16, force: bool) -> bool {
+        // 【修复】只有 "select" 且非强制(force=false)时才走节流
+        if signal == "select" && !force {
             let now = Instant::now();
             if let Some(last) = self.signals.last_emit.get(signal) {
                 if now.duration_since(*last).as_millis() < 200 { return false; }
             }
             self.signals.last_emit.insert(signal, now);
+        } else if signal == "select" && force {
+            // 强制发出时，更新时间戳以防后续正常节流误判
+            self.signals.last_emit.insert(signal, Instant::now());
         }
 
         let active_keymaps_owned = self.get_active_keymaps();
@@ -1526,12 +1540,12 @@ impl Engine {
     /// 【S2】select 事件：载荷级去重 + 200ms 节流尾沿兜底。
     /// - 去重键与 emit 载荷同源（活动树名 + 选中 id + {ids}/{paths} 聚合串），键没变就不发；
     /// - 节流窗口内不发也不记键：flush_pending_updates 每帧调用本方法，窗口过后自动补发，
-    ///   最终选中最迟 200ms 必达上游。旧行为窗口内直接丢弃且键不同步，快速导航的
-    ///   最后一次选中可能永远不上报——本步修复的缺陷。
-    /// emit() 内部的 select 节流保留为第二道防线（last_emit 时间戳仍由它维护）。
-    pub fn emit_select_if_changed(&mut self, term_width: u16, term_height: u16) {
+    ///   最终选中最迟 200ms 必达上游。
+    /// - `force` 参数：IPC 明确意图（如 --after-select）时传 true，绕过节流；键盘导航传 false。
+    pub fn emit_select_if_changed(&mut self, term_width: u16, term_height: u16, force: bool) {
         let tree_name = self.get_active_tree_name().unwrap_or_default();
-        let current_id = self.get_selected_entity().map(|e| e.id.clone());
+        // 【P8 修正】用本端生效选中替代已废弃的 get_selected_entity
+        let current_id = self.tree_selection_of(&tree_name).0;
         let (ids_str, paths_str) = if tree_name.is_empty() {
             (String::new(), String::new())
         } else {
@@ -1551,7 +1565,7 @@ impl Engine {
             .unwrap_or(true);
         if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
 
-        if self.emit("select", term_width, term_height) {
+        if self.emit("select", term_width, term_height, force) {
             self.signals.last_emitted_select_key.insert(self.active_sink, Some(key));
         }
     }
@@ -1819,7 +1833,7 @@ impl Engine {
             // 【拆分 load】引擎初始化完成，触发 init 信号。
             // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
             // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
-            self.emit("init", columns, rows);
+            self.emit("init", columns, rows, false);
         }
     }
 }

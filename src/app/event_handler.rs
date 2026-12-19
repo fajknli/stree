@@ -76,7 +76,7 @@ impl Engine {
                             }
                         } else {
                             self.toggle_expand();
-                            self.emit("confirm", columns, rows);
+                            self.emit("confirm", columns, rows, false);
                         }
                     }
                     InternalCommand::ActivateInput(name) => {
@@ -431,7 +431,7 @@ impl Engine {
                         }
                     }
                 } else {
-                    self.emit("quit_request", columns, rows);
+                    self.emit("quit_request", columns, rows, false);
                 }
             }
         }
@@ -582,7 +582,7 @@ impl Engine {
                         }
                         if let Some(Component::Tree(t)) = self.components.get(name) {
                             if t.focus_to_fire {
-                                self.emit("focus", columns, rows);
+                                self.emit("focus", columns, rows, false);
                             }
                         }
                     }
@@ -635,14 +635,14 @@ impl Engine {
                                 if is_double_click {
                                     self.select_id(&tree_name, cid);
                                     self.toggle_expand();
-                                    self.emit("confirm", columns, rows);
+                                    self.emit("confirm", columns, rows, false);
                                     self.mouse.last_click_time = None;
                                 } else {
                                     self.select_id(&tree_name, cid);
                                     self.mouse.last_click_time = Some(now);
                                     self.mouse.last_clicked_id = Some(cid.clone());
                                     if click_to_fire {
-                                        self.emit("click", columns, rows);
+                                        self.emit("click", columns, rows, false);
                                     }
                                 }
                             }
@@ -652,7 +652,7 @@ impl Engine {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id(&tree_name, cid);
-                                        self.emit("right_click", columns, rows);
+                                        self.emit("right_click", columns, rows, false);
                                     }
                                 }
                             }
@@ -668,7 +668,7 @@ impl Engine {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id(&tree_name, cid);
-                                        self.emit("right_click", columns, rows);
+                                        self.emit("right_click", columns, rows, false);
                                     }
                                 }
                             }
@@ -729,7 +729,7 @@ impl Engine {
 
                     if let Some(Component::Tree(t)) = self.components.get(name) {
                         if t.focus_to_fire {
-                            self.emit("focus", columns, rows);
+                            self.emit("focus", columns, rows, false);
                         }
                     }
                 }

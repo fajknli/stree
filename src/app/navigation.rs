@@ -127,7 +127,7 @@ impl Engine {
         };
 
         if should_emit_focus {
-            self.emit("focus", term_width, term_height);
+            self.emit("focus", term_width, term_height, false);
         }
     }
 
@@ -489,7 +489,8 @@ impl Engine {
 
         // NLL 会在 t 不再使用后自动释放 &mut self.components 的借用
         self.broadcast_selection_changed(&focused_name, term_width, term_height);
-        self.emit_select_if_changed(term_width, term_height);
+        // 【修复】常规键盘导航，传 false 保留 200ms 节流防抖
+        self.emit_select_if_changed(term_width, term_height, false);
         self.mark_dirty(&focused_name);
     }
     // 【新增】针对指定组件进行滚动，而非当前焦点组件
