@@ -177,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         original_hook(panic_info);
     }));
 
-    let ipc_server = ipc::IpcServer::new()?;
+    let mut ipc_server = ipc::IpcServer::new()?;
     let _ = SOCKET_PATH.set(ipc_server.socket_path.clone());
     std::env::set_var("STREE_SOCK", ipc_server.socket_path.clone());
 
@@ -304,11 +304,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.trigger_reload();
         }
 
-        ipc_server.try_accept_and_process(|frame| {
+        ipc_server.try_accept_and_poll(|frame| {
             // 【P13 Clean Slate】闭包收 IpcFrame（target/data/meta 三合一）：
             // data + select + title 在 handle_ipc_update 同一函数栈内原子落地，
             // 渲染管线只见收敛态 —— h 键三帧三渲染的中间帧闪烁在此根治。
             engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
+            // 【B方案】如果带有 stream=1 标记，返回 false (不回 OK，保持连接)；否则返回 true (回 OK，断开)
+            frame.meta.stream.as_deref() != Some("1")
         });
 
         // 【重构】统一收口异步通道消费逻辑
@@ -606,7 +608,7 @@ impl SinkLayoutCache {
 /// 3. 渲染输出装帧下发（attach），无投影时丢弃。
 fn run_daemon_loop(
     mut engine: app::Engine,
-    ipc_server: ipc::IpcServer,
+    mut ipc_server: ipc::IpcServer,
     style_engine: style::StyleEngine,
     mut attach: attach::AttachServer,
     daemon_key: &str,
@@ -646,9 +648,11 @@ fn run_daemon_loop(
         }
 
         // ---- 共享段：IPC + 异步（引擎逻辑态每 tick 只走一份；尺寸跟随最小 id 会话）----
-        ipc_server.try_accept_and_process(|frame| {
+        ipc_server.try_accept_and_poll(|frame| {
             // 【P13 Clean Slate】同前台：meta 在 handle_ipc_update 内与 data 同事务落地
             engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
+            // 【B方案】如果带有 stream=1 标记，返回 false (不回 OK，保持连接)；否则返回 true (回 OK，断开)
+            frame.meta.stream.as_deref() != Some("1")
         });
 
         engine.drain_async_channels(columns, rows);

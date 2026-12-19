@@ -304,8 +304,11 @@ impl Engine {
                         slot.cached_entity_id = None;
                         slot.is_loading = false;
                     }
-                    // 【S6】原 v.scroll_offset = 0：内容注入 → 所有投影的滚动归零
-                    self.reset_view_scroll_all(target);
+                    // 【B方案修复】流式更新 (stream=1) 绝对不清零滚动，否则 30fps 推送会让视图永远锁在顶部。
+                    // 一次性更新 (stream=None) 保持旧语义：新内容来了，旧滚动位置无意义，全部归零。
+                    if meta.stream.as_deref() != Some("1") {
+                        self.reset_view_scroll_all(target);
+                    }
                     self.mark_dirty(target);
                 }
                 Component::StatusBar(s) => {
