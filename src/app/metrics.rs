@@ -114,10 +114,10 @@ impl Engine {
         m.insert("views".into(), self.components.values().filter(|c| matches!(c, Component::View(_))).count().to_string());
 
         // --- 3. 布局与渲染引擎层 ---
-        m.insert("layers".into(), self.layout_layers.iter().filter(|l| l.visible).count().to_string());
+        m.insert("layers".into(), self.layout.layout_layers.iter().filter(|l| l.visible).count().to_string());
         m.insert("windows".into(), all_rects.len().to_string());
         m.insert("containers".into(), crate::layout::get_container_count().to_string());
-        m.insert("overrides".into(), self.window_rect_overrides.len().to_string());
+        m.insert("overrides".into(), self.layout.window_rect_overrides.len().to_string());
         m.insert("dirty".into(), self.dirty_components.len().to_string());
         m.insert("edges".into(), self.drag.cached_edges.len().to_string());
         m.insert("intersections".into(), self.drag.cached_intersections.len().to_string());
@@ -126,7 +126,7 @@ impl Engine {
         m.insert("prev_cols".into(), self.prev_term_size.0.to_string());
         m.insert("prev_rows".into(), self.prev_term_size.1.to_string());
 
-        let ast_str = self.layout_layers.iter()
+        let ast_str = self.layout.layout_layers.iter()
             .find(|l| l.visible)
             .map(|l| {
                 let s = layout_ast_to_string(&l.root);

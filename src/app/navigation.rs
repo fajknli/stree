@@ -97,7 +97,7 @@ impl Engine {
         self.last_error = None;
 
         let mut visible_names = HashSet::new();
-        for layer in &self.layout_layers {
+        for layer in &self.layout.layout_layers {
             if layer.visible {
                 collect_visible_leaf_names(&layer.root, &mut visible_names);
             }
@@ -133,7 +133,7 @@ impl Engine {
 
     // Z 轴图层切换
     pub fn cycle_layer(&mut self, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
-        let visible_layers: Vec<usize> = self.layout_layers.iter()
+        let visible_layers: Vec<usize> = self.layout.layout_layers.iter()
             .filter(|l| l.visible)
             .map(|l| l.z_index)
             .collect();
@@ -202,7 +202,7 @@ impl Engine {
             // 【防线3】方向切换时，绝对过滤掉 StatusBar 和 nofocus！
             if self.is_unfocusable(name) { continue; }
 
-            let layer = self.layout_layers.get(*z);
+            let layer = self.layout.layout_layers.get(*z);
             if let Some(layer) = layer {
                 if !layer.visible { continue; }
             } else { continue; }

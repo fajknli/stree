@@ -1,6 +1,8 @@
 // src/app/engine/layers.rs
 // ============================================================================
 // 【Phase 1 解耦】图层显隐与焦点恢复（自 src/app/mod.rs 原样搬入）
+// 【Phase 2】layout_layers 访问走 self.layout.xxx；layout_contains_window /
+//            get_first_window_name 已搬到 engine/layout.rs 的 impl LayoutEngine
 // ----------------------------------------------------------------------------
 // 职责边界：toggle/set_layout_visible 是 @layout-show / @layout-hide / 内部指令
 // 的唯一入口；apply_layer_visibility 是它们共用的"应用半边"，内含三层焦点
@@ -18,7 +20,7 @@
 // ============================================================================
 
 use crate::app::{Engine, Focus};
-use crate::layout;
+use crate::app::engine::layout::LayoutEngine;
 
 impl Engine {
     // 【新增】提取的统一图层应用逻辑
@@ -27,7 +29,7 @@ impl Engine {
         // 【focus-fix】先取本端生效焦点再借 layout_layers: 方法调用借的是整个 self,
         // 压在 &mut layer 借用期间会撞 E0502, 故提前到借用前计算
         let prev_focus = self.effective_focused_view();
-        let layer = &mut self.layout_layers[layer_idx];
+        let layer = &mut self.layout.layout_layers[layer_idx];
         if layer.visible == visible { return; }
         layer.visible = visible;
 
@@ -37,19 +39,19 @@ impl Engine {
             if let Some(f) = prev_focus {
                 self.overlay_return_focus.insert(self.sinks.active, f);
             }
-            if let Some(win_name) = Self::get_first_window_name(&layer.root) {
+            if let Some(win_name) = LayoutEngine::get_first_window_name(&layer.root) {
                 self.set_focus(&win_name);
             }
         } else {
             if let Focus::Component(curr_name) = &self.focus.current.clone() {
-                let layer_contains_curr = Self::layout_contains_window(&self.layout_layers[layer_idx], curr_name);
+                let layer_contains_curr = LayoutEngine::layout_contains_window(&self.layout.layout_layers[layer_idx], curr_name);
                 if layer_contains_curr {
                     let mut restored = false;
                     // 【focus-fix】优先恢复本端开层前的生效焦点 (仍可见才恢复);
                     // 全局 focus_history 是 operator 层的, TAB 只写本端覆盖层,
                     // 从它弹出来的是 TAB 之前的旧窗口。
                     if let Some(prev) = self.overlay_return_focus.remove(&self.sinks.active) {
-                        let still_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev));
+                        let still_visible = self.layout.layout_layers.iter().any(|l| l.visible && LayoutEngine::layout_contains_window(l, &prev));
                         if still_visible {
                             // 与下方同款走 set_focus: operator 级恢复, 清本端覆盖层
                             self.set_focus(&prev);
@@ -58,7 +60,7 @@ impl Engine {
                     }
                     if !restored {
                         while let Some(prev_name) = self.focus_history.pop() {
-                            let is_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev_name));
+                            let is_visible = self.layout.layout_layers.iter().any(|l| l.visible && LayoutEngine::layout_contains_window(l, &prev_name));
                             if is_visible {
                                 // 【P9】走 set_focus（与 783/801 同款）：恢复属 operator 级结构变更，
                                 // 直写全局字段会留下各端覆盖层（恢复后本端还盯着旧窗）
@@ -83,66 +85,38 @@ impl Engine {
 
     pub fn toggle_layout_visible(&mut self, name: &str) {
         let mut found_idx = None;
-        for (i, layer) in self.layout_layers.iter().enumerate() {
-            if Self::layout_contains_window(layer, name) {
+        for (i, layer) in self.layout.layout_layers.iter().enumerate() {
+            if LayoutEngine::layout_contains_window(layer, name) {
                 found_idx = Some(i);
                 break;
             }
         }
         if found_idx.is_none() {
             if let Ok(idx) = name.parse::<usize>() {
-                if idx < self.layout_layers.len() { found_idx = Some(idx); }
+                if idx < self.layout.layout_layers.len() { found_idx = Some(idx); }
             }
         }
         if let Some(idx) = found_idx {
-            let visible = !self.layout_layers[idx].visible;
+            let visible = !self.layout.layout_layers[idx].visible;
             self.apply_layer_visibility(idx, visible);
         }
     }
 
     pub fn set_layout_visible(&mut self, name: &str, visible: bool) {
         let mut found_idx = None;
-        for (i, layer) in self.layout_layers.iter().enumerate() {
-            if Self::layout_contains_window(layer, name) {
+        for (i, layer) in self.layout.layout_layers.iter().enumerate() {
+            if LayoutEngine::layout_contains_window(layer, name) {
                 found_idx = Some(i);
                 break;
             }
         }
         if found_idx.is_none() {
             if let Ok(idx) = name.parse::<usize>() {
-                if idx < self.layout_layers.len() { found_idx = Some(idx); }
+                if idx < self.layout.layout_layers.len() { found_idx = Some(idx); }
             }
         }
         if let Some(idx) = found_idx {
             self.apply_layer_visibility(idx, visible);
-        }
-    }
-
-    pub fn layout_contains_window(layer: &layout::LayoutLayer, name: &str) -> bool {
-        fn check_node(node: &layout::LayoutNode, name: &str) -> bool {
-            match node {
-                layout::LayoutNode::Window { name: n, .. } => n == name,
-                layout::LayoutNode::Container { children, .. } => {
-                    children.iter().any(|c| check_node(c, name))
-                }
-            }
-        }
-        check_node(&layer.root, name)
-    }
-
-    // 【新增】获取图层中的第一个窗口名称，用于自动获取焦点
-    /// 【可见性说明】原私有 fn；标 `pub(in crate::app)` 保守兼容 app 树内调用。
-    pub(in crate::app) fn get_first_window_name(node: &layout::LayoutNode) -> Option<String> {
-        match node {
-            layout::LayoutNode::Window { name, .. } => Some(name.clone()),
-            layout::LayoutNode::Container { children, .. } => {
-                for c in children {
-                    if let Some(n) = Self::get_first_window_name(c) {
-                        return Some(n);
-                    }
-                }
-                None
-            }
         }
     }
 }

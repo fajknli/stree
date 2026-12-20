@@ -249,10 +249,6 @@ impl SinkStates {
 #[derive(Debug)]
 pub struct Engine {
     pub components: HashMap<String, Component>,
-    pub layout_layers: Vec<layout::LayoutLayer>,
-    pub window_rect_overrides: HashMap<String, layout::WindowSize>,
-    pub window_rect_overrides_dims: (u16, u16), // 【P4】拖拽几何 dims 戳：overrides + runtime 画布锚点的生效端尺寸
-    pub auto_overrides: HashMap<(u16, u16), HashMap<String, layout::WindowSize>>, // 【P3】按端尺寸分桶：Auto 解析值/冻结高度随端尺寸走，异尺寸多投影不串用
     pub key_bindings: BindConfig,
     pub border_chars: HashMap<String, String>,
     pub global_relations: Vec<crate::protocol::Relation>,
@@ -298,7 +294,6 @@ pub struct Engine {
     pub ui_theme: crate::style::UiTheme,
     pub focus_history: Vec<String>,
     pub overlay_return_focus: HashMap<u64, String>, // 【focus-fix】各端开浮层前的生效焦点, 关层恢复用
-    pub layout_blueprint: Vec<String>,
     pub overlay_stack: Vec<OverlayLayer>, // 【新增】统一覆盖栈
     pub custom_vars: HashMap<String, String>,
     /// 进程形态标志：true = --daemon 无头模式。
@@ -307,6 +302,8 @@ pub struct Engine {
     /// 【语义修正 v2.1】daemon 收到 __EXIT__（投影按 q）时置位：
     /// 主循环消费后断开当前投影连接，daemon 会话继续运行。
     pub client_detach_requested: bool,
+    /// 【Phase 2】布局引擎（AST + 几何覆盖 + 蓝图收权）。
+    pub layout: crate::app::engine::layout::LayoutEngine,
 }
 
 fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, &str) {
@@ -585,14 +582,10 @@ impl Engine {
 
         let mut engine = Self {
             components,
-            layout_layers,
             key_bindings,
             last_error: init_error,
             global_relations,
             border_chars: border_chars_map,
-            window_rect_overrides: std::collections::HashMap::new(),
-            window_rect_overrides_dims: (0, 0),
-            auto_overrides: std::collections::HashMap::new(),
             drag: DragState::default(),
             focus: FocusState {
                 current: focused.clone(),
@@ -628,11 +621,17 @@ impl Engine {
             ui_theme: crate::style::UiTheme::parse(&ui_colors),
             focus_history: Vec::new(),
             overlay_return_focus: HashMap::new(),
-            layout_blueprint: layout_strings,
             overlay_stack: Vec::new(), // 【新增】初始化
             custom_vars: HashMap::new(),
             is_daemon: false, // main.rs 的 daemon 分支会显式置 true
             client_detach_requested: false,
+            layout: crate::app::engine::layout::LayoutEngine {
+                layout_layers,
+                window_rect_overrides: std::collections::HashMap::new(),
+                window_rect_overrides_dims: (0, 0),
+                auto_overrides: std::collections::HashMap::new(),
+                layout_blueprint: layout_strings,
+            },
         };
 
         engine.is_initialized = false;

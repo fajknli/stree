@@ -298,9 +298,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if layout_changed {
             // 【P4 拍板落地】dims 戳：前台唯一端，戳恒等旧尺寸 → 恒清（v1 语义不变）；
             // 复位使拖拽画布锚点随 resize 失效，新尺寸按已提交百分比重排
-            if engine.window_rect_overrides_dims == engine.prev_term_size {
-                engine.window_rect_overrides.clear();
-                engine.window_rect_overrides_dims = (0, 0);
+            if engine.layout.window_rect_overrides_dims == engine.prev_term_size {
+                engine.layout.window_rect_overrides.clear();
+                engine.layout.window_rect_overrides_dims = (0, 0);
             }
             engine.prev_term_size = (columns, rows);
             engine.needs_relayout = true;
@@ -335,7 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【新增】在计算布局前，先解析 Auto 高度
         engine.precalculate_auto_sizes(columns, rows);
 
-        let mut all_rects = engine.calc_all_rects(columns, rows);
+        let mut all_rects = engine.layout.calc_all_rects(columns, rows);
 
         engine.rebuild_draggable_edges(columns, rows);
 
@@ -472,7 +472,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【关键修复】事件可能改变了图层显隐状态，如果触发了全屏重绘(needs_relayout 置位)，
         // 必须重算 all_rects，确保渲染的是最新的布局真相，不留空白！
         if engine.needs_relayout {
-            all_rects = engine.calc_all_rects(columns, rows);
+            all_rects = engine.layout.calc_all_rects(columns, rows);
         }
 
         // 【重构】清理过期的状态栏临时消息
@@ -690,8 +690,8 @@ fn run_daemon_loop(
                 if engine.drag.resize_target.is_some() && engine.drag.owner_sid == Some(*id) {
                     engine.drag.resize_target = None;
                     engine.drag.owner_sid = None;
-                    engine.window_rect_overrides.clear();
-                    engine.window_rect_overrides_dims = (0, 0);
+                    engine.layout.window_rect_overrides.clear();
+                    engine.layout.window_rect_overrides_dims = (0, 0);
                     engine.needs_relayout = true;
                     engine.mark_all_dirty();
                 }
@@ -817,9 +817,9 @@ fn daemon_sink_pass(
             //（【P4 拍板落地】dims 戳：只清以"本端旧尺寸"为戳的拖拽几何（overrides +
             //  runtime 画布锚点），他端拖拽中的戳不受本端 resize 影响）
             let old_dims = (sink.term_size().columns, sink.term_size().rows);
-            if engine.window_rect_overrides_dims == old_dims {
-                engine.window_rect_overrides.clear();
-                engine.window_rect_overrides_dims = (0, 0);
+            if engine.layout.window_rect_overrides_dims == old_dims {
+                engine.layout.window_rect_overrides.clear();
+                engine.layout.window_rect_overrides_dims = (0, 0);
             }
             sink.set_term_size(ui::TermSize { columns: c, rows: r });
             engine.prev_term_size = (c, r);
@@ -850,7 +850,7 @@ fn daemon_sink_pass(
         && layout_cache.fingerprint == fp;
     if !cache_ok {
         engine.precalculate_auto_sizes(cols_x, rows_x);
-        let rects = engine.calc_all_rects(cols_x, rows_x);
+        let rects = engine.layout.calc_all_rects(cols_x, rows_x);
         engine.rebuild_draggable_edges(cols_x, rows_x);
 
         let mut view_rects_info = std::collections::HashMap::new();
@@ -919,7 +919,7 @@ fn daemon_sink_pass(
     *relayout_tick = *relayout_tick || engine.needs_relayout;
     engine.needs_relayout = false;
     if *relayout_tick {
-        all_rects = engine.calc_all_rects(cols_x, rows_x);
+        all_rects = engine.layout.calc_all_rects(cols_x, rows_x);
         // v1 post-key 只重算 rects（不重跑 precalculate/drag）；缓存同步矩形与稳态指纹
         layout_cache.rects = all_rects.clone();
         layout_cache.fingerprint = engine.layout_fingerprint(cols_x, rows_x);

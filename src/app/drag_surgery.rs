@@ -1,9 +1,29 @@
+// src/app/drag_surgery.rs
+// ============================================================================
+// 【Phase 2 解耦】拖拽 AST 手术：LayoutEngine 半边 + Engine 协调点
+// ----------------------------------------------------------------------------
+// 本文件含两块 impl：
+//   1. `impl LayoutEngine` — 拖拽 AST 查询 / 重组 / 边缘检测 + 全部 helper。
+//      self 是 &LayoutEngine / &mut LayoutEngine，字段直访（self.layout_layers 等）。
+//   2. `impl Engine` — 3 个跨 manager 协调方法（读 drag + 写 layout）：
+//      rebuild_draggable_edges / force_recalculate_percentages / process_drag_frame。
+//      self 是 &mut Engine，字段访问走 self.layout.xxx。
+//
+// 【为什么混块】：LayoutEngine 的 impl 跨文件分布（Rust 类型语义：同类型
+// impl 可跨模块）—— 布局计算半边在 engine/layout.rs，拖拽手术半边在本文件。
+// 文件职责按「拖拽」切，类型归属按「LayoutEngine」聚合。
+// ============================================================================
+
 use crate::app::{Engine, DragEdge};
+use crate::app::engine::layout::LayoutEngine;
 use std::collections::HashMap;
 use crate::layout::{LayoutNode, LayoutLayer, WindowRect, BorderStyle, WindowSize, Direction};
 
-impl Engine {
-    /// 查找两个相邻窗口在父容器中的“原始百分比总和”
+// ============================================================================
+// impl LayoutEngine：拖拽 AST 手术半边（self: &LayoutEngine 或 &mut LayoutEngine）
+// ============================================================================
+impl LayoutEngine {
+    /// 查找两个相邻窗口在父容器中的"原始百分比总和"
     pub fn get_sibling_percent_sum(&self, name1: &str, name2: &str) -> Option<u16> {
         for layer in &self.layout_layers {
             if let Some(sum) = Self::find_sibling_sum_in_node(&layer.root, name1, name2) {
@@ -50,43 +70,6 @@ impl Engine {
             }
         }
         None
-    }
-
-    pub fn rebuild_draggable_edges(&mut self, term_width: u16, term_height: u16) {
-        self.drag.cached_edges.clear();
-
-        let window_rects = self.calc_all_rects(term_width, term_height);
-        let mut w_map: HashMap<String, WindowRect> = HashMap::new();
-        for (rect, name, _, _) in &window_rects {
-            w_map.insert(name.clone(), *rect);
-        }
-
-        for layer in &self.layout_layers {
-            if !layer.visible { continue; }
-            if !matches!(layer.anchor, crate::layout::Anchor::FullScreen) {
-                continue;
-            }
-            Self::extract_edges_from_node(&layer.root, &w_map, layer.z_index, &mut self.drag.cached_edges);
-        }
-
-        self.drag.cached_intersections.clear();
-        let v_edges: Vec<_> = self.drag.cached_edges.iter().filter(|e| e.direction == Direction::Horizontal).collect();
-        let h_edges: Vec<_> = self.drag.cached_edges.iter().filter(|e| e.direction == Direction::Vertical).collect();
-        for v in &v_edges {
-            for h in &h_edges {
-                let v_x = v.hit_rect.start_col + 1;
-                let v_y_start = v.hit_rect.start_row;
-                let v_y_end = v.hit_rect.start_row + v.hit_rect.height;
-
-                let h_y = h.hit_rect.start_row + 1;
-                let h_x_start = h.hit_rect.start_col;
-                let h_x_end = h.hit_rect.start_col + h.hit_rect.width;
-
-                if v_x >= h_x_start && v_x < h_x_end && h_y >= v_y_start && h_y < v_y_end {
-                    self.drag.cached_intersections.push((v_x, h_y));
-                }
-            }
-        }
     }
 
     pub fn get_node_current_bbox(&self, node_id: &str, term_width: u16, term_height: u16) -> Option<(WindowRect, BorderStyle)> {
@@ -324,24 +307,6 @@ impl Engine {
             }
         }
         None
-    }
-
-    // ================= 终极魔法：运行时树重组 =================
-
-    pub fn force_recalculate_percentages(
-        &mut self,
-        all_rects: &[(WindowRect, String, BorderStyle, usize)]
-    ) {
-        let mut rect_map: HashMap<String, WindowRect> = HashMap::new();
-        for (rect, name, _, _) in all_rects {
-            rect_map.insert(name.clone(), *rect);
-        }
-
-        for layer in &mut self.layout_layers {
-            Self::recalc_node_percentages_recursive(&mut layer.root, &rect_map);
-        }
-        // 【P4】层百分比已变 —— P2 不变量"层变更必置旗标"：否则他端 P2 缓存吃到陈旧布局
-        self.needs_relayout = true;
     }
 
     fn recalc_node_percentages_recursive(
@@ -809,6 +774,67 @@ impl Engine {
             }
         }
     }
+}
+
+// ============================================================================
+// impl Engine：跨 manager 协调方法（读 drag + 写 layout）
+// ============================================================================
+impl Engine {
+    pub fn rebuild_draggable_edges(&mut self, term_width: u16, term_height: u16) {
+        self.drag.cached_edges.clear();
+
+        let window_rects = self.layout.calc_all_rects(term_width, term_height);
+        let mut w_map: HashMap<String, WindowRect> = HashMap::new();
+        for (rect, name, _, _) in &window_rects {
+            w_map.insert(name.clone(), *rect);
+        }
+
+        for layer in &self.layout.layout_layers {
+            if !layer.visible { continue; }
+            if !matches!(layer.anchor, crate::layout::Anchor::FullScreen) {
+                continue;
+            }
+            LayoutEngine::extract_edges_from_node(&layer.root, &w_map, layer.z_index, &mut self.drag.cached_edges);
+        }
+
+        self.drag.cached_intersections.clear();
+        let v_edges: Vec<_> = self.drag.cached_edges.iter().filter(|e| e.direction == Direction::Horizontal).collect();
+        let h_edges: Vec<_> = self.drag.cached_edges.iter().filter(|e| e.direction == Direction::Vertical).collect();
+        for v in &v_edges {
+            for h in &h_edges {
+                let v_x = v.hit_rect.start_col + 1;
+                let v_y_start = v.hit_rect.start_row;
+                let v_y_end = v.hit_rect.start_row + v.hit_rect.height;
+
+                let h_y = h.hit_rect.start_row + 1;
+                let h_x_start = h.hit_rect.start_col;
+                let h_x_end = h.hit_rect.start_col + h.hit_rect.width;
+
+                if v_x >= h_x_start && v_x < h_x_end && h_y >= v_y_start && h_y < v_y_end {
+                    self.drag.cached_intersections.push((v_x, h_y));
+                }
+            }
+        }
+    }
+
+    // ================= 终极魔法：运行时树重组 =================
+
+    pub fn force_recalculate_percentages(
+        &mut self,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)]
+    ) {
+        let mut rect_map: HashMap<String, WindowRect> = HashMap::new();
+        for (rect, name, _, _) in all_rects {
+            rect_map.insert(name.clone(), *rect);
+        }
+
+        for layer in &mut self.layout.layout_layers {
+            LayoutEngine::recalc_node_percentages_recursive(&mut layer.root, &rect_map);
+        }
+        // 【P4】层百分比已变 —— P2 不变量"层变更必置旗标"：否则他端 P2 缓存吃到陈旧布局
+        self.needs_relayout = true;
+    }
+
     /// 处理当前帧的拖拽逻辑，注入 Absolute 覆盖，让布局引擎自然计算
     /// 【重构提取】将 main.rs 中的物理篡改与 AST 重组逻辑收束回引擎内部
     pub fn process_drag_frame(
@@ -820,7 +846,7 @@ impl Engine {
         if self.drag.resize_target.is_some() {
             // 【P4】dims 戳先置位：拖拽几何（overrides + runtime 画布锚点）按写入端尺寸生效，
             // 异端 calc 忽略；戳必须先于本帧内部 calc_all_rects 调用（L914/929/976）
-            self.window_rect_overrides_dims = (columns, rows);
+            self.layout.window_rect_overrides_dims = (columns, rows);
             // 【终极架构】拖拽时注入 Absolute 覆盖，让布局引擎自然计算，彻底消灭 AST 突变与布局偏移
             if let Some(crate::app::DragTarget::ResizeFloating(layer_name, edge_mask)) = self.drag.resize_target.clone() {
                 let dx = self.drag.last_col as i32 - self.drag.start_col as i32;
@@ -897,15 +923,15 @@ impl Engine {
                 let final_h = new_h as u16;
 
                 // 【关键修复】必须同时注入 window_rect_overrides！
-                self.window_rect_overrides.insert(
+                self.layout.window_rect_overrides.insert(
                     layer_name.clone(),
                     crate::layout::WindowSize::Absolute2D(final_w, final_h)
                 );
 
                 // 更新画布尺寸（维持锚点位置）
-                for layer in &mut self.layout_layers {
+                for layer in &mut self.layout.layout_layers {
                     if !matches!(layer.anchor, crate::layout::Anchor::ScreenAbsolute {..}) { continue; }
-                    if Self::layout_contains_window(layer, &layer_name) {
+                    if LayoutEngine::layout_contains_window(layer, &layer_name) {
                         layer.runtime_rect_override = Some(crate::layout::WindowRect {
                             start_col: final_x,
                             start_row: final_y,
@@ -916,7 +942,7 @@ impl Engine {
                     }
                 }
 
-                *all_rects = self.calc_all_rects(columns, rows);
+                *all_rects = self.layout.calc_all_rects(columns, rows);
                 self.mark_all_dirty();
 
             } else if let Some(crate::app::DragTarget::ResizeEdge(primary, neighbor, dir)) = self.drag.resize_target.clone() {
@@ -926,12 +952,12 @@ impl Engine {
                 // 【核心修复】只在首次真正拖拽时重组 AST，并立刻冻结物理像素
                 if !self.drag.is_restructured && has_moved {
                     // 1. 重组 AST（改变拓扑结构，将叶子拉平为兄弟）
-                    self.restructure_tree_after_drag(&primary, &neighbor, dir, all_rects);
+                    self.layout.restructure_tree_after_drag(&primary, &neighbor, dir, all_rects);
                     // 2. 立刻用旧物理坐标反算新 AST 百分比，杜绝拓扑突变带来的视觉跳跃
                     self.force_recalculate_percentages(all_rects);
                     self.drag.is_restructured = true;
                     // 3. AST 变了，必须重算物理真相
-                    *all_rects = self.calc_all_rects(columns, rows);
+                    *all_rects = self.layout.calc_all_rects(columns, rows);
                 }
 
                 // 只有重组完成后，才进行物理坐标篡改
@@ -960,8 +986,8 @@ impl Engine {
                                 let new_w1 = split - r1.start_col;
                                 let new_w2 = (r2.start_col + r2.width) - split;
 
-                                self.window_rect_overrides.insert(primary.clone(), crate::layout::WindowSize::Absolute(new_w1.saturating_sub(oh1)));
-                                self.window_rect_overrides.insert(neighbor.clone(), crate::layout::WindowSize::Absolute(new_w2.saturating_sub(oh2)));
+                                self.layout.window_rect_overrides.insert(primary.clone(), crate::layout::WindowSize::Absolute(new_w1.saturating_sub(oh1)));
+                                self.layout.window_rect_overrides.insert(neighbor.clone(), crate::layout::WindowSize::Absolute(new_w2.saturating_sub(oh2)));
                             }
                         }
                         crate::layout::Direction::Vertical => {
@@ -972,13 +998,13 @@ impl Engine {
                                 let new_h1 = split - r1.start_row;
                                 let new_h2 = (r2.start_row + r2.height) - split;
 
-                                self.window_rect_overrides.insert(primary.clone(), crate::layout::WindowSize::Absolute(new_h1.saturating_sub(oh1)));
-                                self.window_rect_overrides.insert(neighbor.clone(), crate::layout::WindowSize::Absolute(new_h2.saturating_sub(oh2)));
+                                self.layout.window_rect_overrides.insert(primary.clone(), crate::layout::WindowSize::Absolute(new_h1.saturating_sub(oh1)));
+                                self.layout.window_rect_overrides.insert(neighbor.clone(), crate::layout::WindowSize::Absolute(new_h2.saturating_sub(oh2)));
                             }
                         }
                     }
                     // 覆盖注入后，必须重算 all_rects 才能拿到正确的物理坐标供渲染使用
-                    *all_rects = self.calc_all_rects(columns, rows);
+                    *all_rects = self.layout.calc_all_rects(columns, rows);
                 }
             }
         }
@@ -993,7 +1019,7 @@ impl Engine {
 //   ④ 精确 tiling：相邻窗共享边、贴满画布（累计坐标构造性保证，防回归）。
 #[cfg(test)]
 mod tile_convergence_tests {
-    use super::Engine;
+    use super::LayoutEngine;
     use crate::layout::{calc_window_rects, parse_layouts, BorderStyle, LayoutNode, WindowRect, WindowSize};
     use std::collections::HashMap;
 
@@ -1018,7 +1044,7 @@ mod tile_convergence_tests {
         let mut layers = parse_layouts(ls);
         let map: HashMap<String, WindowRect> = rects.iter().map(|(r, n, _, _)| (n.clone(), *r)).collect();
         for layer in layers.layers.iter_mut() {
-            Engine::recalc_node_percentages_recursive(&mut layer.root, &map);
+            LayoutEngine::recalc_node_percentages_recursive(&mut layer.root, &map);
         }
         layers.layers
     }

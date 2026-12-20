@@ -344,11 +344,11 @@ impl Engine {
             }
             "@ping" => true,
             "@layout-reset" => {
-                self.window_rect_overrides.clear();
-                self.window_rect_overrides_dims = (0, 0); // 【P4】布局真相重建，拖拽几何 dims 戳一并失效
-                self.auto_overrides.clear();
-                let parsed_layout = crate::layout::parse_layouts(&self.layout_blueprint);
-                self.layout_layers = parsed_layout.layers;
+                self.layout.window_rect_overrides.clear();
+                self.layout.window_rect_overrides_dims = (0, 0); // 【P4】布局真相重建，拖拽几何 dims 戳一并失效
+                self.layout.auto_overrides.clear();
+                let parsed_layout = crate::layout::parse_layouts(&self.layout.layout_blueprint);
+                self.layout.layout_layers = parsed_layout.layers;
                 self.mark_all_dirty();
                 // 【P2 修复】布局真相重建此前漏置旗标 —— v1 靠每 tick 无条件预键重算兜底；
                 // 多投影时代 render_all 的 force_full 同样依赖旗标，必须显式置位。

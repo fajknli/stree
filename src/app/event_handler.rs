@@ -185,7 +185,7 @@ impl Engine {
                     if has_dragged {
                         self.force_recalculate_percentages(all_rects);
                     }
-                    self.window_rect_overrides.clear();
+                    self.layout.window_rect_overrides.clear();
                     self.mark_all_dirty();
                 }
                 self.drag.resize_target = None;
@@ -207,7 +207,7 @@ impl Engine {
         let mut hit_floating_inside = false;
 
         if let MouseEventKind::Down(MouseButton::Left) = mouse_event.kind {
-            let (edge_hit, inside) = self.check_floating_edge_hit(mouse_event.column, mouse_event.row, all_rects);
+            let (edge_hit, inside) = self.layout.check_floating_edge_hit(mouse_event.column, mouse_event.row, all_rects);
             hit_floating_inside = inside;
 
             if let Some((win_name, edge_mask, init_x, init_y, w, h)) = edge_hit {
@@ -265,8 +265,8 @@ impl Engine {
                     self.pvs_mut().focused = Some(primary_id.clone());
                     self.mark_dirty(&primary_id);
 
-                    let r1 = self.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
-                    let r2 = self.get_node_current_bbox(&neighbor_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
+                    let r1 = self.layout.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
+                    let r2 = self.layout.get_node_current_bbox(&neighbor_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
 
                     self.drag.is_restructured = false;
                     self.drag.resize_target = Some(crate::app::DragTarget::ResizeEdge(primary_id, neighbor_id, dir));
@@ -439,7 +439,7 @@ impl Engine {
     /// 提取拖拽中实时尺寸计算的逻辑，降低 handle_mouse_event 圈复杂度
     fn handle_drag_motion(&mut self, mouse_event: &MouseEvent, columns: u16, rows: u16) {
         // 【P4】dims 戳先置位：本函数写入的 overrides / runtime 画布锚点按本端尺寸生效
-        self.window_rect_overrides_dims = (columns, rows);
+        self.layout.window_rect_overrides_dims = (columns, rows);
         self.drag.last_col = mouse_event.column;
         self.drag.last_row = mouse_event.row;
 
@@ -488,15 +488,15 @@ impl Engine {
             let final_h = new_h as u16;
 
             // 覆盖窗口本身的尺寸声明
-            self.window_rect_overrides.insert(
+            self.layout.window_rect_overrides.insert(
                 name.clone(),
                 crate::layout::WindowSize::Absolute2D(final_w, final_h)
             );
 
             // 覆盖画布尺寸（维持锚点）
             let name_clone = name.clone();
-            for layer in &mut self.layout_layers {
-                if crate::app::Engine::layout_contains_window(layer, &name_clone) {
+            for layer in &mut self.layout.layout_layers {
+                if crate::app::engine::layout::LayoutEngine::layout_contains_window(layer, &name_clone) {
                     layer.runtime_rect_override = Some(crate::layout::WindowRect {
                         start_col: final_x,
                         start_row: final_y,
@@ -517,8 +517,8 @@ impl Engine {
             _ => return,
         };
         if columns == 0 || rows == 0 { return; }
-        for layer in &mut self.layout_layers {
-            if crate::app::Engine::layout_contains_window(layer, &target) {
+        for layer in &mut self.layout.layout_layers {
+            if crate::app::engine::layout::LayoutEngine::layout_contains_window(layer, &target) {
                 if let Some(r) = layer.runtime_rect_override {
                     layer.float_pct = Some((
                         r.start_col as f64 / columns as f64,
