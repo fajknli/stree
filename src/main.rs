@@ -309,7 +309,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
         sink.set_term_size(ui::TermSize { columns, rows });
         // 【S6】帧起点声明活动投影：事件/布局/渲染全程读同一 per-sink 演示态
-        engine.active_sink = sink.sink_id();
+        engine.sinks.active = sink.sink_id();
+
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear(); // 【优先撤退】
@@ -698,7 +699,7 @@ fn run_daemon_loop(
                 sink_layouts.remove(id);
                 // 【P7a】断连回收：该投影的演示态（滚动/焦点/h_scroll）一并清除，
                 // 防止长会话多端进出导致 sink_view_states 无界增长（P6a' 审计项）
-                engine.sink_view_states.remove(id);
+                engine.sinks.states.remove(id);
                 // 【P12a】端身份映射随会话移除（重连 = 新 sid 重新 HELLO 登记）
                 engine.sink_client_keys.remove(id);
             }
@@ -742,7 +743,7 @@ fn run_daemon_loop(
         if let Some(id) = detached {
             sinks.remove(&id);
             sink_layouts.remove(&id);
-            engine.sink_view_states.remove(&id); // 【P7a】投影主动退出（q）同款回收
+            engine.sinks.states.remove(&id);
             engine.sink_client_keys.remove(&id); // 【P12a】端身份同款回收（重连 = 新 sid 重新 HELLO）
         }
 
@@ -828,7 +829,7 @@ fn daemon_sink_pass(
     }
 
     // 【S6】帧起点声明活动投影（per-sink 演示态随 sid 落位）
-    engine.active_sink = sid;
+    engine.sinks.active = sid;
     // 【P12b】pass 级分区水合：该端 HELLO 登记了 client_key 且某树存在其分区 →
     // 分区数据换入 TreeState（渲染/导航/状态栏/emit 载荷全部按分区取数），pass 尾换回。
     // 无 HELLO / 无分区 → 无操作，整条管线逐位等价旧版。HELLO 在上方 up_events

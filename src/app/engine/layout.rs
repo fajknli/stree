@@ -75,7 +75,7 @@ impl Engine {
             h = h.wrapping_mul(31).wrapping_add(match c {
                 // 【P10】加载态读本端槽（内容已 per-sink；渲染差分按端判定）
                 Component::View(_) => {
-                    let loading = self.view_slot_of(self.active_sink, k).map(|s| s.is_loading).unwrap_or(false);
+                    let loading = self.view_slot_of(self.sinks.active, k).map(|s| s.is_loading).unwrap_or(false);
                     if loading { 0x11 } else { 0x10 }
                 }
                 Component::Tree(_) => 0x20,
@@ -160,7 +160,7 @@ impl Engine {
         // 【P10】视图加载态/内容行数快照 = 本端槽（内容已 per-sink），一次预取供 scan/冻结用
         let view_snap: std::collections::HashMap<String, (bool, usize)> = self.components.iter().filter_map(|(n, c)| {
             if let Component::View(v) = c {
-                let (loading, lines) = match self.view_slot_of(self.active_sink, n) {
+                let (loading, lines) = match self.view_slot_of(self.sinks.active, n) {
                     Some(s) => (s.is_loading, match &s.content {
                         crate::app::view::ViewContent::Text(t) => t.lines().count(),
                         _ => 1,

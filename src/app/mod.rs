@@ -214,6 +214,38 @@ pub struct ProjectionViewState {
     pub view_data: HashMap<String, crate::app::view::ViewSlot>, // 【P10】本端视图内容槽：content/cached_id/loading/图形脏标/PID 随端独立
 }
 
+/// 【Step 2 收权】per-sink 演示态容器：把 active_sink + sink_view_states 两个
+/// 原本独立可改的 pub 字段收进一个类型。
+///
+/// 收权动机：字段分离时 "active_sink = 5 但 sink_view_states 无 5 号条目"
+/// 是合法状态（pvs_mut 的 entry().or_default() 兜底），但其它读路径
+/// (sink_view_states.get(&active_sink)) 会返回 None —— 收权后 active_pvs()
+/// 保证活动投影一定存在。
+///
+/// 方法面保持最小：active_pvs_mut / get_active 是核心入口；其余调用点
+/// 直接走 sinks.states / sinks.active 字段访问（Step 2 只做收权，不改
+/// 访问模式；Step 3 若要把所有访问都收进方法，再逐点迁移）。
+#[derive(Debug, Default)]
+pub struct SinkStates {
+    pub active: u64,
+    pub states: HashMap<u64, ProjectionViewState>,
+}
+
+impl SinkStates {
+    /// 当前活动投影的可变借用（无条目按默认值建）。
+    /// 这是 pvs_mut 的唯一实现，保证 active_pvs_mut 调用后活动投影一定存在。
+    pub fn active_pvs_mut(&mut self) -> &mut ProjectionViewState {
+        self.states.entry(self.active).or_default()
+    }
+
+    /// 当前活动投影的只读借用（无条目返回 None）。
+    /// 注意：读路径不 or_default —— 读不该有副作用，调用方自己决定
+    /// 无条目时的默认值语义（滚动无记录 = 0 等）。
+    pub fn get_active(&self) -> Option<&ProjectionViewState> {
+        self.states.get(&self.active)
+    }
+}
+
 #[derive(Debug)]
 pub struct Engine {
     pub components: HashMap<String, Component>,
@@ -236,10 +268,10 @@ pub struct Engine {
     // 本旗标承接前两者（置 true → 渲染前重算布局 + render_all force_full）；
     // "渲染比对"（上次渲染矩形集）迁入 RenderSink（per-sink，见 ui::BasicSink）。
     pub needs_relayout: bool,
-    // 【S6】活动投影声明 + 每投影演示态。active_sink 由两主循环帧起点与 render_all 入口
-    // 用 sink.sink_id() 置位；此后全部滚动读写经 pvs 辅助方法落到对应投影，互不串。
-    pub active_sink: u64,
-    pub sink_view_states: HashMap<u64, ProjectionViewState>,
+    // 【S6/Step 2】活动投影声明 + 每投影演示态（收权进 SinkStates）。
+    // active 由两主循环帧起点与 render_all 入口用 sink.sink_id() 置位；
+    // 此后全部滚动读写经 pvs 辅助方法落到对应投影，互不串。
+    pub sinks: SinkStates,
     pub dirty_components: std::collections::HashSet<String>,
     pub pending_selection_changed: Option<String>,
     pub pending_blur: Option<String>,
@@ -574,8 +606,10 @@ impl Engine {
             is_initialized: false,
             max_lines,
             needs_relayout: true, // 【S5】首帧即"布局真相未渲染"，等价旧 prev_rects 为空
-            active_sink: 0,
-            sink_view_states: HashMap::new(),
+            sinks: SinkStates {
+                active: 0,
+                states: HashMap::new(),
+            },
             dirty_components: std::collections::HashSet::new(),
             pending_selection_changed: None,
             pending_blur: None,

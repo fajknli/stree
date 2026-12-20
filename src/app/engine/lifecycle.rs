@@ -40,7 +40,7 @@ impl Engine {
             self.trigger_reload();
             // 2. 清空 View 缓存
             // 【P10】缓存清所有端槽（operator 面全局刷新语义保持）
-            for p in self.sink_view_states.values_mut() {
+            for p in self.sinks.states.values_mut() {
                 for slot in p.view_data.values_mut() {
                     slot.cached_entity_id = None;
                 }
@@ -72,7 +72,7 @@ impl Engine {
     /// 重载数据源 + 清所有端视图槽缓存 + 刷新本端生效焦点树的视图。
     pub fn post_interactive_refresh(&mut self, columns: u16, rows: u16) {
         self.trigger_reload();
-        for p in self.sink_view_states.values_mut() {
+        for p in self.sinks.states.values_mut() {
             for slot in p.view_data.values_mut() {
                 slot.cached_entity_id = None;
             }
@@ -106,7 +106,7 @@ impl Engine {
         while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
             // 【P10】结果写回"发起端"的槽（内容随端独立）；过期结果由 cached 比对丢弃
             let accepted = {
-                let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                let slot = self.sinks.states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
                 slot.is_loading = false;
                 if slot.cached_entity_id != target_id { false } else {
 
@@ -147,7 +147,7 @@ impl Engine {
                 // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink：本函数在各端 pass 内 drain
                 // 所有端的结果，active_sink 是当前 pass 端 —— 旧码清路过端、发起端反不清。
                 // 单端（sid == active_sink）行为逐位不变。
-                if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                if let Some(p) = self.sinks.states.get_mut(&sid) {
                     p.view_scroll.insert(view_name.clone(), 0);
                     p.view_h_scroll.insert(view_name.clone(), 0);
                 }

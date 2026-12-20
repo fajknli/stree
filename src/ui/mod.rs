@@ -143,7 +143,8 @@ impl Default for TextStyle {
 
 pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
     // 【S6】声明本帧活动投影（原 impl 内逻辑前置：【P10】水合必须在 active_sink 就位后进行）
-    ctx.engine.active_sink = sink.sink_id();
+    ctx.engine.sinks.active = sink.sink_id();
+
 
     // 【P10】per-sink 视图内容水合：本端槽 ↔ 共享草稿字段零拷贝 swap —— 渲染管线照旧
     // 读写 ViewState.content/graphic_dirty/needs_graphic_clear，帧尾换回本端槽。
@@ -181,7 +182,7 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     // 【S6】声明本帧活动投影：per-sink 演示态（滚动/矩形）随 sink.sink_id 走。
     // v1 单 sink id=0；Phase 2 多投影逐 sink 调 render_all 时天然 per-projection。
     // 【P10】已在包裹层赋值（水合依赖），此处保留为幂等声明。
-    ctx.engine.active_sink = sink.sink_id();
+    ctx.engine.sinks.active = sink.sink_id();
 
     // 【S5】force_full 两个来源：Engine.needs_relayout（布局真相/脏标记，原 prev_rects.clear() 语义）
     // 或本 sink 从未渲染过（per-sink prev_rects 为空，原"首帧 prev_rects.is_empty"语义）。

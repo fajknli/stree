@@ -35,7 +35,7 @@ impl Engine {
             // 【focus-fix】开层前记下本端生效焦点, 关层时回到它 —— 否则走全局历史,
             // 恢复到 TAB 之前的陈旧窗口 ("书签弹窗关掉后焦点自动跳回 A 窗格"的根因)
             if let Some(f) = prev_focus {
-                self.overlay_return_focus.insert(self.active_sink, f);
+                self.overlay_return_focus.insert(self.sinks.active, f);
             }
             if let Some(win_name) = Self::get_first_window_name(&layer.root) {
                 self.set_focus(&win_name);
@@ -48,7 +48,7 @@ impl Engine {
                     // 【focus-fix】优先恢复本端开层前的生效焦点 (仍可见才恢复);
                     // 全局 focus_history 是 operator 层的, TAB 只写本端覆盖层,
                     // 从它弹出来的是 TAB 之前的旧窗口。
-                    if let Some(prev) = self.overlay_return_focus.remove(&self.active_sink) {
+                    if let Some(prev) = self.overlay_return_focus.remove(&self.sinks.active) {
                         let still_visible = self.layout_layers.iter().any(|l| l.visible && Self::layout_contains_window(l, &prev));
                         if still_visible {
                             // 与下方同款走 set_focus: operator 级恢复, 清本端覆盖层

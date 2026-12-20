@@ -39,7 +39,7 @@ impl Engine {
         // 模型）里 A 端刚 TAB/点击选好的焦点，会被 B 端按 f/z/' 开关浮层时的 set_focus
         // 一并抹掉（跨端焦点抢夺）。前台单端行为逐位不变：唯一端覆盖被清 → 回到全局焦点，
         // 与旧语义一致。
-        if let Some(p) = self.sink_view_states.get_mut(&self.active_sink) {
+        if let Some(p) = self.sinks.states.get_mut(&self.sinks.active) {
             p.focused = None;
         }
         self.mark_dirty(name);
@@ -61,7 +61,7 @@ impl Engine {
     /// operator 命令与数据面（选中→加载、@metrics 树定位）仍读全局 focus.current，
     /// 两层互不污染。等价旧语义：无本地覆盖时逐位回到全局焦点。
     pub fn effective_focused_view(&self) -> Option<String> {
-        if let Some(p) = self.sink_view_states.get(&self.active_sink) {
+        if let Some(p) = self.sinks.states.get(&self.sinks.active) {
             if let Some(n) = &p.focused {
                 return Some(n.clone());
             }

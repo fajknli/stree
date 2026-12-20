@@ -29,7 +29,7 @@ impl Engine {
     /// 前台进程 sink_client_keys 恒空 → 本方法在恒为无操作，前台零调用亦安全。
     pub fn hydrate_tree_partitions(&mut self) {
         self.stash_tree_partitions(); // 防御：任何逃逸路径留下的暂存先归位（配对性自愈）
-        let Some(key) = self.sink_client_keys.get(&self.active_sink).cloned() else { return };
+        let Some(key) = self.sink_client_keys.get(&self.sinks.active).cloned() else { return };
         let mut scratch: HashMap<String, crate::app::tree::TreePartition> = HashMap::new();
         for (name, comp) in self.components.iter_mut() {
             if let Component::Tree(t) = comp {

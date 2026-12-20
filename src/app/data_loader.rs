@@ -25,10 +25,10 @@ impl Engine {
         // 【S6】视图 rect 尺寸是 per-sink 演示态：循环前快照当前活动投影的（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
-        let sink_rects = self.sink_view_states.get(&self.active_sink)
+        let sink_rects = self.sinks.states.get(&self.sinks.active)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
 
-        let sid = self.active_sink;
+        let sid = self.sinks.active;
         // 【P10】视图名快照：槽读写（sink_view_states）与组件读取（components）分两段，
         // 规避 self 双可变借用；槽内判定/写入全走本端 ViewSlot。
         let view_names: Vec<String> = self.components.iter()
@@ -56,7 +56,7 @@ impl Engine {
                 let is_empty;
                 let act;
                 {
-                    let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                    let slot = self.sinks.states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
                     is_empty = matches!(slot.content, crate::app::view::ViewContent::Empty);
                     if slot.cached_entity_id == new_cached_id && !is_empty {
                         act = Action::Skip;
@@ -92,7 +92,7 @@ impl Engine {
                     let full_cmd_args = exec::replace_placeholders_in_args(&template_args_vec, &ctx);
 
                     if is_empty_command(&full_cmd_args) {
-                        let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                        let slot = self.sinks.states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
                         slot.content = crate::app::view::ViewContent::Empty;
                         slot.is_loading = false;
                         dirty_views.push(view_name.clone());
@@ -126,9 +126,9 @@ impl Engine {
         // 【S6】per-sink rect 尺寸快照（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
-        let sink_rects = self.sink_view_states.get(&self.active_sink)
+        let sink_rects = self.sinks.states.get(&self.sinks.active)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
-        let sid = self.active_sink;
+        let sid = self.sinks.active;
         let view_names: Vec<String> = self.components.iter()
             .filter(|(_, c)| matches!(c, Component::View(_)))
             .map(|(n, _)| n.clone()).collect();
@@ -153,13 +153,13 @@ impl Engine {
             if is_empty_command(&full_cmd_args) { continue; }
 
             // 传入 PID 共享指针（本端槽专属）
-            let child_pid = self.sink_view_states.entry(sid).or_default()
+            let child_pid = self.sinks.states.entry(sid).or_default()
                 .view_data.entry(view_name.clone()).or_default().child_pid.clone();
             match exec::execute_command_args(&full_cmd_args, self.max_lines, child_pid) {
                 Ok(res) => {
                     let (content_bytes, is_graphic) = format_command_result(Ok(Ok(res)));
                     // 【P10】内容写本端槽（原共享字段）
-                    let slot = self.sink_view_states.entry(sid).or_default()
+                    let slot = self.sinks.states.entry(sid).or_default()
                         .view_data.entry(view_name.clone()).or_default();
                     slot.content = if is_graphic {
                         crate::app::view::ViewContent::Graphic(content_bytes)
@@ -172,7 +172,7 @@ impl Engine {
                 }
                 Err(e) => {
                     let (content_bytes, _) = format_command_result(Ok(Err(e)));
-                    let slot = self.sink_view_states.entry(sid).or_default()
+                    let slot = self.sinks.states.entry(sid).or_default()
                         .view_data.entry(view_name.clone()).or_default();
                     slot.content = crate::app::view::ViewContent::Text(String::from_utf8_lossy(&content_bytes).to_string());
                 }
@@ -269,14 +269,14 @@ impl Engine {
                             if valid_ids.contains(sel) {
                                 let resolved: Vec<(u64, Option<String>, usize)> = {
                                     let Some(Component::Tree(t)) = self.components.get(target) else { return };
-                                    self.sink_view_states.iter().map(|(sid, p)| {
+                                    self.sinks.states.iter().map(|(sid, p)| {
                                         let cur_idx = p.tree_selected_idx.get(target).copied().unwrap_or(0);
                                         let (nid, nidx) = t.resolve_selection(sel, cur_idx);
                                         (*sid, nid, nidx)
                                     }).collect()
                                 };
                                 for (sid, nid, nidx) in resolved {
-                                    if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                                    if let Some(p) = self.sinks.states.get_mut(&sid) {
                                         p.tree_selected.insert(target.to_string(), nid);
                                         p.tree_selected_idx.insert(target.to_string(), nidx);
                                     }
@@ -308,9 +308,9 @@ impl Engine {
                         })
                     });
                     // 【P10】@update 属 operator 面：写所有端的槽（原共享内容全局生效语义保持）
-                    let sids: Vec<u64> = self.sink_view_states.keys().cloned().collect();
+                    let sids: Vec<u64> = self.sinks.states.keys().cloned().collect();
                     for sid in sids {
-                        let slot = self.sink_view_states.entry(sid).or_default()
+                        let slot = self.sinks.states.entry(sid).or_default()
                             .view_data.entry(target.to_string()).or_default();
                         slot.content = decoded.clone().unwrap_or_else(|| {
                             crate::app::view::ViewContent::Text(data.to_string())
@@ -458,13 +458,13 @@ impl Engine {
                 let global_idx = t.selected_idx;
                 let mut out = Vec::new();
                 for sid in &sids {
-                    let cur_idx = self.sink_view_states.get(sid)
+                    let cur_idx = self.sinks.states.get(sid)
                         .and_then(|p| p.tree_selected_idx.get(tree_name)).copied().unwrap_or(global_idx);
-                    let has_overlay = self.sink_view_states.get(sid)
+                    let has_overlay = self.sinks.states.get(sid)
                         .map(|p| p.tree_selected.contains_key(tree_name)).unwrap_or(false);
                     let (nid, nidx) = match has_overlay {
                         true => {
-                            let ov = self.sink_view_states.get(sid)
+                            let ov = self.sinks.states.get(sid)
                                 .and_then(|p| p.tree_selected.get(tree_name)).cloned().flatten();
                             match ov {
                                 Some(id) => part.resolve_selection(&id, cur_idx),
@@ -484,7 +484,7 @@ impl Engine {
                 out
             };
             for (sid, nid, nidx) in resolved {
-                if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                if let Some(p) = self.sinks.states.get_mut(&sid) {
                     p.tree_selected.insert(tree_name.to_string(), nid);
                     p.tree_selected_idx.insert(tree_name.to_string(), nidx);
                 }
@@ -503,7 +503,7 @@ impl Engine {
                     }
                     let mut out = Vec::new();
                     for sid in &sids {
-                        let cur_idx = self.sink_view_states.get(sid)
+                        let cur_idx = self.sinks.states.get(sid)
                             .and_then(|p| p.tree_selected_idx.get(tree_name)).copied().unwrap_or(0);
                         let (nid, nidx) = part.resolve_selection(sel, cur_idx);
                         out.push((*sid, nid, nidx));
@@ -511,7 +511,7 @@ impl Engine {
                     out
                 };
                 for (sid, nid, nidx) in resolved_meta {
-                    if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                    if let Some(p) = self.sinks.states.get_mut(&sid) {
                         p.tree_selected.insert(tree_name.to_string(), nid);
                         p.tree_selected_idx.insert(tree_name.to_string(), nidx);
                     }
@@ -521,10 +521,10 @@ impl Engine {
             // 4. 逐端广播：active_sink/active_key_source 指到该端 → 分区换入 → View 刷新
             //    （broadcast/emit 读本端生效焦点与本端生效选中，数据源 = 分区）→ 换回。
             //    残留 active_sink 污染被快照/恢复夹住（@update 在 pass 外处理的老约束保持）。
-            let saved_active = self.active_sink;
+            let saved_active = self.sinks.active;
             let saved_key_source = self.active_key_source;
             for sid in &sids {
-                self.active_sink = *sid;
+                self.sinks.active = *sid;
                 self.active_key_source = *sid;
                 self.hydrate_tree_partitions();
                 self.broadcast_selection_changed(tree_name, term_width, term_height);
@@ -534,7 +534,7 @@ impl Engine {
                 self.emit("reload", term_width, term_height, false);
                 self.stash_tree_partitions();
             }
-            self.active_sink = saved_active;
+            self.sinks.active = saved_active;
             self.active_key_source = saved_key_source;
         }
         self.mark_dirty(tree_name);
@@ -558,7 +558,7 @@ impl Engine {
             let part = t.sink_partitions.get(key);
             let mut out = Vec::new();
             for sid in &sids {
-                let cur_idx = self.sink_view_states.get(sid)
+                let cur_idx = self.sinks.states.get(sid)
                     .and_then(|p| p.tree_selected_idx.get(tree_name)).copied()
                     .unwrap_or(t.selected_idx);
                 let (nid, nidx) = match part {
@@ -570,16 +570,16 @@ impl Engine {
             out
         };
         for (sid, nid, nidx) in resolved {
-            if let Some(p) = self.sink_view_states.get_mut(&sid) {
+            if let Some(p) = self.sinks.states.get_mut(&sid) {
                 p.tree_selected.insert(tree_name.to_string(), nid);
                 p.tree_selected_idx.insert(tree_name.to_string(), nidx);
             }
         }
         // 选中变化 → 逐端 View 刷新 + select 事件（active_key_source 同步归位该端）
-        let saved_active = self.active_sink;
+        let saved_active = self.sinks.active;
         let saved_key_source = self.active_key_source;
         for sid in &sids {
-            self.active_sink = *sid;
+            self.sinks.active = *sid;
             self.active_key_source = *sid;
             self.hydrate_tree_partitions();
             self.broadcast_selection_changed(tree_name, term_width, term_height);
@@ -587,7 +587,7 @@ impl Engine {
             self.emit_select_if_changed(term_width, term_height, false);
             self.stash_tree_partitions();
         }
-        self.active_sink = saved_active;
+        self.sinks.active = saved_active;
         self.active_key_source = saved_key_source;
         self.mark_dirty(tree_name);
         self.pending_selection_changed = Some(tree_name.to_string());

@@ -140,13 +140,13 @@ fn tree_scroll_isolated_per_sink() {
     assert_eq!(engine.tree_v_scroll_of("T"), 0); // 无记录 = 0（等价旧字段初值）
     engine.set_tree_v_scroll("T", 5);
 
-    engine.active_sink = 1; // 切到另一端：演示态互不可见
+    engine.sinks.active = 1; // 切到另一端：演示态互不可见
     assert_eq!(engine.tree_v_scroll_of("T"), 0);
     engine.set_tree_v_scroll("T", 7);
 
-    engine.active_sink = 0; // 切回：原端的滚动原样保留
+    engine.sinks.active = 0; // 切回：原端的滚动原样保留
     assert_eq!(engine.tree_v_scroll_of("T"), 5);
-    engine.active_sink = 1;
+    engine.sinks.active = 1;
     assert_eq!(engine.tree_v_scroll_of("T"), 7);
 }
 
@@ -155,13 +155,13 @@ fn view_slot_falls_back_to_sink_zero_for_fresh_sinks() {
     let mut engine = make_engine(&["area:V"], &[], &["V"], Dataset::new());
 
     // 前台（sink 0）已有内容
-    engine.sink_view_states.entry(0).or_default().view_data.insert(
+    engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("front".to_string()), ..Default::default() },
     );
 
     // 未首刷的新端（sink 7 无自己的槽）→ 回退前台槽（P10 懒种子语义的读取半边）
-    engine.active_sink = 7;
+    engine.sinks.active = 7;
     let slot = engine.view_slot_of(7, "V").expect("新端应回退到前台（sink 0）槽");
     assert!(matches!(slot.content, ViewContent::Text(ref t) if t.as_str() == "front"));
     // view_content_lines 同口径走槽回退：Text 一行
@@ -197,15 +197,15 @@ fn layout_fingerprint_tracks_active_sink_loading_slot() {
     let fp_sink0 = engine.layout_fingerprint(80, 24);
 
     // sink 1 有 loading 槽，activity 切到它 → 指纹必须变（P10：加载态读本端槽）
-    engine.sink_view_states.entry(1).or_default().view_data.insert(
+    engine.sinks.states.entry(1).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { is_loading: true, ..Default::default() },
     );
-    engine.active_sink = 1;
+    engine.sinks.active = 1;
     assert_ne!(engine.layout_fingerprint(80, 24), fp_sink0);
 
     // 切回前台 → 指纹复原（他端的加载态不影响本端缓存命中）
-    engine.active_sink = 0;
+    engine.sinks.active = 0;
     assert_eq!(engine.layout_fingerprint(80, 24), fp_sink0);
 }
 
@@ -260,7 +260,7 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
 
     // sink 0：100 行真实内容 + 滚动 120 → 钳到 max_off = 100 - 10 = 90
     //（钳制上限必须读本端槽内容行数；读草稿区会恒 0，把导航滚动每帧清零 —— 原修复注释）
-    engine.sink_view_states.entry(0).or_default().view_data.insert(
+    engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("line\n".repeat(100)), ..Default::default() },
     );
@@ -269,8 +269,8 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
     assert_eq!(engine.view_scroll_of("V"), 90);
 
     // sink 1：自己的槽只有 5 行 → max_off = 5-10 饱和 = 0 → 滚动钳到 0
-    engine.active_sink = 1;
-    engine.sink_view_states.entry(1).or_default().view_data.insert(
+    engine.sinks.active = 1;
+    engine.sinks.states.entry(1).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("x\n".repeat(5)), ..Default::default() },
     );
@@ -279,9 +279,9 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
     assert_eq!(engine.view_scroll_of("V"), 0);
 
     // 端间互不污染：sink 0 的滚动仍是 90，矩形尺寸按端落账
-    engine.active_sink = 0;
+    engine.sinks.active = 0;
     assert_eq!(engine.view_scroll_of("V"), 90);
-    assert_eq!(engine.sink_view_states[&1].view_rect["V"], (80, 24));
+    assert_eq!(engine.sinks.states[&1].view_rect["V"], (80, 24));
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +293,7 @@ fn precalculate_auto_sizes_freezes_loading_view_height() {
     let mut engine = make_engine(&["vertical(area(auto:5):V)"], &[], &["V"], Dataset::new());
 
     // 视图正在加载（本端槽 is_loading）+ 上一帧已有高度 Absolute(7)
-    engine.sink_view_states.entry(0).or_default().view_data.insert(
+    engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { is_loading: true, ..Default::default() },
     );
@@ -316,7 +316,7 @@ fn precalculate_auto_sizes_follows_content_when_loaded() {
     let mut engine = make_engine(&["vertical(area(auto:5):V)"], &[], &["V"], Dataset::new());
 
     // 加载完成：槽内 20 行文本 → Auto 解析为 Absolute(20)（min(内容, 端高).max(1)）
-    engine.sink_view_states.entry(0).or_default().view_data.insert(
+    engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("l\n".repeat(20)), ..Default::default() },
     );

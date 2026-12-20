@@ -117,7 +117,7 @@ impl Engine {
         };
         let key = (tree_name, current_id, ids_str, paths_str);
         // 【P8】去重键随投影分桶：双端各自选中互不吞并（共享单键会逐帧翻转 → select 洪泛）
-        let dup = match self.signals.last_emitted_select_key.get(&self.active_sink) {
+        let dup = match self.signals.last_emitted_select_key.get(&self.sinks.active) {
             Some(Some(prev)) => prev == &key,
             _ => false,
         };
@@ -130,7 +130,7 @@ impl Engine {
         if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
 
         if self.emit("select", term_width, term_height, force) {
-            self.signals.last_emitted_select_key.insert(self.active_sink, Some(key));
+            self.signals.last_emitted_select_key.insert(self.sinks.active, Some(key));
         }
     }
 

@@ -68,7 +68,7 @@ impl Engine {
             // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影；
             // 【P8】树定位键统一用生效树名（原 match focus.current）
             let tree_key = tn;
-            m.insert("scroll_v".into(), self.sink_view_states.get(&self.active_sink)
+            m.insert("scroll_v".into(), self.sinks.states.get(&self.sinks.active)
                 .and_then(|p| p.tree_v_scroll.get(&tree_key)).copied().unwrap_or(0).to_string());
             m.insert("scroll_h".into(), self.tree_h_scroll_of(&tree_key).to_string());
         }
@@ -77,13 +77,13 @@ impl Engine {
         // 【fix】焦点读本端生效焦点（与第 1 节/P9 同口径）：全局 focus.current 在 P7 后
         // 滞后于覆盖层 —— view_* 指标原跟着离开的窗。
         let focused_name = self.effective_focused_view();
-        let sink_pvs = self.sink_view_states.get(&self.active_sink);
+        let sink_pvs = self.sinks.states.get(&self.sinks.active);
         let mut loading_count = 0u32;
         for (name, comp) in &self.components {
             if let Component::View(v) = comp {
                 // 【fix】加载态/内容/cached_id 读本端槽（P10）：组件字段是渲染期草稿区，
                 // 帧外恒 Empty/false —— buffer_kb/view_max_v/cached_id/loading 原恒 0/空。
-                let slot = self.view_slot_of(self.active_sink, name);
+                let slot = self.view_slot_of(self.sinks.active, name);
                 if slot.map(|s| s.is_loading).unwrap_or(v.is_loading) { loading_count += 1; }
                 if focused_name.as_deref() == Some(name.as_str()) {
                     let (rw, rh) = sink_pvs.and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0));
