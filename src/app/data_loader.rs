@@ -242,7 +242,7 @@ impl Engine {
                                 t.select_id(sel);
                             } else {
                                 // 失效不静默：debug 日志 + 安全回退（保留旧 idx，钳制到新数据集）
-                                eprintln!("[stree-engine] IPC meta select: id '{}' 不在新数据集中，回退安全位置", sel);
+                                // resolve_selection 契约本身已保证：ID 失效时保留旧 idx 或钳制到可见项，无需日志喧哗。
                                 let safe_idx = t.selected_idx.min(t.visible_ids.len().saturating_sub(1));
                                 t.selected_idx = safe_idx;
                                 t.selected_id = t.visible_ids.get(safe_idx).cloned();
@@ -292,7 +292,7 @@ impl Engine {
                         self.emit("reload", term_width, term_height, false);
                     } else if meta.select.is_some() || meta.title.is_some() {
                         // 事务性：data 解析失败 → meta 不半应用，留痕
-                        eprintln!("[stree-engine] IPC: data 载荷解析失败，同帧 meta 未应用");
+                        // 严禁 eprintln!（会击穿 Alternate Screen 破坏布局），静默丢弃坏帧。
                     }
                     self.mark_dirty(target);
                 }
@@ -497,8 +497,9 @@ impl Engine {
                     let Some(Component::Tree(t)) = self.components.get(tree_name) else { return };
                     let Some(part) = t.sink_partitions.get(key) else { return };
                     if !part.dataset.entity_map.contains_key(sel) {
-                        // 失效不静默：resolve_selection 契约回退 + debug 日志
-                        eprintln!("[stree-engine] IPC meta select: id '{}' 不在 '{}' 分区数据集中，将回退可见项", sel, tree_name);
+                    // 【修复】静默安全回退：TUI 运行期严禁 eprintln!（会击穿 Alternate Screen 破坏布局）。
+                    // resolve_selection 契约本身已保证：ID 失效时保留旧 idx 或钳制到可见项，无需日志喧哗。
+
                     }
                     let mut out = Vec::new();
                     for sid in &sids {

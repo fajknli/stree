@@ -6,8 +6,8 @@ stree --daemon test1 \
 --view "D:echo test"
 
 
-stree \
 --daemon d1 \
+stree \
 --layout "vertical(horizontal(area(50%)[drag]:A,area(50%)[drag]:B),horizontal(area(50%)[drag]:C,area(50%)[drag]:D))" \
 --view "A:echo test" \
 --view "B:echo test" \

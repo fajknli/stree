@@ -1,0 +1,180 @@
+// src/app/engine/lifecycle.rs
+// ============================================================================
+// 【Phase 1 解耦】异步管线与引擎生命周期（自 src/app/mod.rs 原样搬入）
+// ----------------------------------------------------------------------------
+// 职责边界：Engine 的三条异步通道（async_reload / async_exec / async_view）
+// 的消费收口、状态栏临时消息生命周期、以及 initialize_if_needed 这个
+// "首帧只跑一次"的闸门。main.rs 的前台循环与 daemon 循环都只调这里，
+// 不再各写一份 drain 逻辑（这正是当初收口的动机，注释保留）。
+//
+// 两个易碎点（搬运时逐字保留，勿改）：
+//   * process_async_view_updates 的"过期结果丢弃"靠 cached_entity_id 比对；
+//     归零的是"发起端 sid"的滚动而不是 active_sink（【fix】注释是竞态修复记录）。
+//   * drain_async_channels 的 async_exec 分支 = trigger_reload + 清全端缓存 +
+//     按本端生效焦点重广播 —— P11 起静默脚本不再发完成通知，这条链只剩
+//     显式 async_exec_tx 发送方在用，语义保持原样等待后续审计。
+// ============================================================================
+
+use crate::app::{Component, Engine};
+
+impl Engine {
+    /// 统一消费异步通道，收口 main.rs 的零散逻辑
+    pub fn drain_async_channels(&mut self, columns: u16, rows: u16) {
+        // 1. 接收异步重载数据
+        while let Ok((tree_name, result)) = self.async_reload_rx.try_recv() {
+            match result {
+                Ok(stdout) => {
+                    // 【P12b】reload 结果只落全局数据面（分层原则：reload 不碰分区，
+                    // 分区由脚本推送自愈）—— sink 传空串走全局路径
+                    self.handle_ipc_update(&tree_name, &stdout, &crate::ipc::FrameMeta::default(), columns, rows);
+                }
+                Err(e) => {
+                    self.last_error = Some(format!("Reload failed for {}: {}", tree_name, e));
+                }
+            }
+        }
+
+        // 2. 接收后台静默脚本执行完毕的信号，触发全局刷新
+        while let Ok(()) = self.async_exec_rx.try_recv() {
+            // 1. 重新加载 Tree 数据源
+            self.trigger_reload();
+            // 2. 清空 View 缓存
+            // 【P10】缓存清所有端槽（operator 面全局刷新语义保持）
+            for p in self.sink_view_states.values_mut() {
+                for slot in p.view_data.values_mut() {
+                    slot.cached_entity_id = None;
+                }
+            }
+            // 3. 刷新 View 内容
+            // 【P10】读本端生效焦点（原全局 focus.current）：静默脚本完成后的刷新落到
+            // 操作端聚焦的树（P9 生效层语义同款收口，多端不串刷）
+            if let Some(tree_name) = self.effective_focused_view() {
+                self.broadcast_selection_changed(&tree_name, columns, rows);
+            }
+            self.mark_all_dirty();
+        }
+    }
+
+    /// 状态栏临时提示（3 秒过期，复用 @message 系统命令的展示通道）。
+    /// daemon 下被忽略的动词用它告知 attach 端"发生了什么"，而不是无声吞掉按键。
+    pub fn set_status_notice(&mut self, msg: &str) {
+        let expire = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        for comp in self.components.values_mut() {
+            if let Component::StatusBar(s) = comp {
+                s.message = Some(msg.to_string());
+                s.message_expire = Some(expire);
+            }
+        }
+        self.mark_all_dirty();
+    }
+
+    /// 【P10/E】交互式命令退出后的统一刷新（前台与 attach 客户端共用）：
+    /// 重载数据源 + 清所有端视图槽缓存 + 刷新本端生效焦点树的视图。
+    pub fn post_interactive_refresh(&mut self, columns: u16, rows: u16) {
+        self.trigger_reload();
+        for p in self.sink_view_states.values_mut() {
+            for slot in p.view_data.values_mut() {
+                slot.cached_entity_id = None;
+            }
+        }
+        if let Some(tree_name) = self.effective_focused_view() {
+            self.broadcast_selection_changed(&tree_name, columns, rows);
+        }
+    }
+
+    /// 清理过期的状态栏临时消息
+    pub fn expire_status_messages(&mut self) {
+        let mut status_expired = false;
+        for comp in self.components.values_mut() {
+            if let Component::StatusBar(s) = comp {
+                if let Some(expire) = s.message_expire {
+                    if std::time::Instant::now() >= expire {
+                        s.message = None;
+                        s.message_expire = None;
+                        status_expired = true;
+                    }
+                }
+            }
+        }
+        if status_expired {
+            self.mark_all_dirty();
+        }
+    }
+
+    /// 统一接收并处理异步视图更新，收口 main.rs 的零散逻辑
+    pub fn process_async_view_updates(&mut self, columns: u16, rows: u16) {
+        while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
+            // 【P10】结果写回"发起端"的槽（内容随端独立）；过期结果由 cached 比对丢弃
+            let accepted = {
+                let slot = self.sink_view_states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                slot.is_loading = false;
+                if slot.cached_entity_id != target_id { false } else {
+
+                    // 【修复】检测内容是否真的改变了，防止相同图片重复渲染导致卡顿！
+                    let changed = match &slot.content {
+                        crate::app::view::ViewContent::Graphic(old_bytes) => {
+                            if is_graphic {
+                                // 对比新旧字节流，只有不一样才重绘
+                                old_bytes.as_slice() != content_bytes.as_slice()
+                            } else {
+                                true
+                            }
+                        }
+                        _ => true,
+                    };
+
+                    if changed {
+                        // 【修复缺失的代码】在这里检测是否从图片切换到了非图片
+                        let was_graphic = matches!(slot.content, crate::app::view::ViewContent::Graphic(_));
+                        let will_be_graphic = is_graphic;
+
+                        if was_graphic && !will_be_graphic {
+                            slot.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
+                        }
+
+                        slot.content = if is_graphic {
+                            crate::app::view::ViewContent::Graphic(content_bytes)
+                        } else {
+                            let text = String::from_utf8_lossy(&content_bytes).to_string();
+                            crate::app::view::ViewContent::Text(text)
+                        };
+                        slot.graphic_dirty = true; // 只有真正改变时才标记 dirty
+                    }
+                    true
+                }
+            };
+            if accepted {
+                // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink：本函数在各端 pass 内 drain
+                // 所有端的结果，active_sink 是当前 pass 端 —— 旧码清路过端、发起端反不清。
+                // 单端（sid == active_sink）行为逐位不变。
+                if let Some(p) = self.sink_view_states.get_mut(&sid) {
+                    p.view_scroll.insert(view_name.clone(), 0);
+                    p.view_h_scroll.insert(view_name.clone(), 0);
+                }
+                self.mark_dirty(&view_name);
+            }
+        }
+
+        // 如果之前有因加载中而被挂起的更新，现在重新触发
+        // 【P10】挂起项按 (端, 视图) 记账；重触发仍走活动端上下文（与旧单次广播口径一致）
+        if !self.pending_view_reload.is_empty() {
+            self.pending_view_reload.clear();
+            // 【P10】读本端生效焦点（原全局 focus.current）
+            if let Some(tree_name) = self.effective_focused_view() {
+                self.broadcast_selection_changed(&tree_name, columns, rows);
+            }
+        }
+    }
+
+    /// 初始化引擎状态，触发首次加载
+    pub fn initialize_if_needed(&mut self, columns: u16, rows: u16) {
+        if !self.is_initialized {
+            self.is_initialized = true;
+            self.init_views();
+            // 【拆分 load】引擎初始化完成，触发 init 信号。
+            // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
+            // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
+            self.emit("init", columns, rows, false);
+        }
+    }
+}

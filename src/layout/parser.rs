@@ -394,7 +394,7 @@ pub fn parse_layout(s: &str) -> Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{calc_window_rects, WindowRect};
+    use crate::layout::{calc_window_rects};
 
     #[test]
     fn test_parse_percentage() {
