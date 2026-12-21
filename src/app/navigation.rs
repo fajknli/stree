@@ -401,30 +401,9 @@ impl Engine {
         }
     }
 
-    /// operator 路径的选中（`@select <Tree> <id>`、启动参数 `--select`）。
-    /// 用户路径（鼠标点选）不走这里，走 [`Engine::select_id_for_sink`]。
-    /// 【待收编】本函数仍写「当前活动端」的覆盖层；按设计文档附录 B 的 S6，
-    /// 它将在事务层（R5）落地时改为 Broadcast { scope: All }。
-    pub fn select_id(&mut self, tree_name: &str, id: &str) {
-        self.last_error = None;
-        // 【P8】选中随投影：解析走 resolve_selection（Bug #12 契约），写入本端覆盖层；
-        // 树不存在时不写覆盖（旧行为 = 不改选中），广播/脏标记副作用原样保留。
-        let resolved = match self.components.get(tree_name) {
-            Some(Component::Tree(t)) => {
-                let (_, cur_idx) = self.tree_selection_of(tree_name);
-                Some(t.resolve_selection(id, cur_idx))
-            }
-            _ => None,
-        };
-        if let Some((new_id, new_idx)) = resolved {
-            self.set_tree_selection(tree_name, new_id, new_idx);
-        }
-        self.pending_selection_changed = Some(tree_name.to_string());
-        self.mark_dirty(tree_name);
-    }
-
     /// 【R3】用户路径的选中（鼠标单击 / 双击 / 右键）：写入事件 origin 端，
     /// 经动词代数 Write 按该端自己的数据面解析；树不存在时不写（旧行为）。
+    /// operator 路径的选中不在这里，在 transactions.rs 的 operator_select。
     pub fn select_id_for_sink(&mut self, sink: u64, tree_name: &str, id: &str) {
         self.last_error = None;
         self.apply_selection(SelectionIntent::Write {

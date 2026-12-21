@@ -41,13 +41,15 @@
 // pending_selection_changed、不发信号、不触发 View 刷新。这些由调用点（用户
 // 路径）或事务编排函数（IPC 路径）按返回的 dirty 落地。
 //
-// 【用户路径已接入】附录 B 的 S1–S14 与鼠标点选经 Write 落地，sink 来自事件
-// origin 参数链（handle_key_event / handle_mouse_event → 导航函数）。operator
-// 路径（S15–S26）仍走 data_loader 的既有代码，待事务层（R5）收编。
+// 【调用点】用户路径（附录 B 的 S1–S14、鼠标点选）经 Write 落地，sink 来自事件
+// origin 参数链（handle_key_event / handle_mouse_event → 导航函数）。operator 路径
+// （S6、S15–S26）与数据更新事务由 transactions.rs 编排，在那里构造 Broadcast /
+// Seed / Revalidate。
 //
-// 【临时】Broadcast / Seed / Revalidate 与 BroadcastScope::ClientKey 由事务层构造，
-// 目前只有 Write 有生产调用点，所以这两个类型上各挂了一条 allow(dead_code)。
-// 事务层（R5）落地、这些变体有了生产调用点时，删除那两条。
+// 【无覆盖层的分区端】「跟随蓝本种子」只对数据面是蓝本的端成立：种子是蓝本里的 id，
+// 未必在该端的分区里。所以保持分支对无覆盖层的分区端会把「种子在本端数据面的
+// 解析值」写入覆盖层（种子为空时取分区首项）—— 即原分区更新路径里的「播种一次」，
+// 现在任何一次重校验都会补上，带分区的端刚附着时不再读到一个不在其分区里的选中。
 // ============================================================================
 
 use crate::app::tree::{TreePartition, TreeState};
@@ -57,7 +59,6 @@ use crate::app::{Component, Engine};
 pub type ComponentKey = String;
 
 /// Broadcast 的作用域（R2）。
-#[allow(dead_code)] // 【临时】见文件头：事务层（R5）落地时删除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BroadcastScope {
     /// 全部在线端，并同步蓝本种子。
@@ -71,19 +72,20 @@ pub enum BroadcastScope {
 /// id / target 一律是绝对 id，不接受 idx：selected_idx 是 visible_ids 里的位置，
 /// 属派生缓存，由 apply 内部维护；相对操作（上移 / 下移）在调用点换算成绝对 id。
 /// None = 显式空选（沿用 P8 两态契约：覆盖层有键但值为 None = 本端明确不选）。
-#[allow(dead_code)] // 【临时】见文件头：事务层（R5）落地时删除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionIntent {
     /// 本端交互态写入（user）。sink 来自事件 origin 参数链（R3）。
     Write { sink: u64, tree: String, id: Option<String> },
     /// 传播意图（operator）：作用域内各端按自身数据面解析同一目标。
     Broadcast { tree: String, target: Option<String>, scope: BroadcastScope },
-    /// 写蓝本种子（seed）：供新端播种与回退。
+    /// 写蓝本种子（seed）：目标按蓝本解析；目标失效时原值仍有效则保留原值，
+    /// 否则原位回退。原无种子而需要默认值（首项）时，由事务算出首项后传入。
     Seed { tree: String, target: Option<String> },
-    /// 保持性重校验（user）：全部在线端，原值仍有效则保留，否则种子回退。
+    /// 保持性重校验：全部在线端，原值仍有效则保留，否则种子回退；无覆盖层的分区端
+    /// 按种子在其分区的解析值写入（见文件头）。
     ///
     /// 不触碰种子本身。数据更新后调用前，事务须已按新蓝本重解析种子
-    /// （apply_data_update 的固定次序），否则无覆盖层的端会按陈旧种子回退。
+    /// （apply_data_update 的固定次序）。
     Revalidate { tree: String },
 }
 
@@ -95,6 +97,20 @@ pub struct ApplyResult {
     pub revalidated: usize,
     pub seeded: usize,
     pub dirty: Vec<ComponentKey>,
+}
+
+impl ApplyResult {
+    /// 事务把多个原语步骤的结果汇总成一个返回值（计数相加，dirty 去重合并）。
+    pub fn merge(&mut self, other: ApplyResult) {
+        self.applied += other.applied;
+        self.revalidated += other.revalidated;
+        self.seeded += other.seeded;
+        for key in other.dirty {
+            if !self.dirty.contains(&key) {
+                self.dirty.push(key);
+            }
+        }
+    }
 }
 
 /// 解析链的三个出口。
@@ -146,6 +162,30 @@ impl Plane<'_> {
             None => (None, cur_idx),
         }
     }
+
+    /// 本数据面的首项（无可见项 = 空选）。
+    fn first_visible(&self) -> (Option<String>, usize) {
+        let first = match self {
+            Plane::Tree(t) => t.visible_ids.first().cloned(),
+            Plane::Partition(p) => p.visible_ids.first().cloned(),
+        };
+        (first, 0)
+    }
+
+    /// 本数据面当前没有任何可见项。
+    fn has_no_visible(&self) -> bool {
+        match self {
+            Plane::Tree(t) => t.visible_ids.is_empty(),
+            Plane::Partition(p) => p.visible_ids.is_empty(),
+        }
+    }
+
+    /// 数据面没有可见项时的选中：空选，行号归零。
+    /// resolve_selection 在空可见集上会保留原行号；行号非零的空选在数据恢复后
+    /// 会让「下移」原地不动，所以在这里归零（与迁移前数据更新路径的钳制一致）。
+    fn empty() -> (Option<String>, usize) {
+        (None, 0)
+    }
 }
 
 /// 单端解析结论。纯数据：解析阶段只持只读借用，全部算完后再落地。
@@ -192,24 +232,25 @@ impl Engine {
         sids
     }
 
-    /// 该端解析所依据的数据面。
-    fn plane_of<'a>(&'a self, t: &'a TreeState, tree: &str, sink: u64) -> Plane<'a> {
+    /// 该端解析所依据的数据面，以及它是否是一份分区（而非蓝本）。
+    fn plane_of<'a>(&'a self, t: &'a TreeState, tree: &str, sink: u64) -> (Plane<'a>, bool) {
         let key = self.sink_client_keys.get(&sink);
+        let own_partition = || key.and_then(|k| t.sink_partitions.get(k));
         if let Some((hydrated_key, scratch)) = &self.tree_partition_scratch {
             if let Some(blueprint) = scratch.get(tree) {
                 // 水合期：TreeState 装的是 hydrated_key 那份分区，蓝本在 scratch。
                 return if key == Some(hydrated_key) {
-                    Plane::Tree(t)
-                } else if let Some(part) = key.and_then(|k| t.sink_partitions.get(k)) {
-                    Plane::Partition(part)
+                    (Plane::Tree(t), true)
+                } else if let Some(part) = own_partition() {
+                    (Plane::Partition(part), true)
                 } else {
-                    Plane::Partition(blueprint)
+                    (Plane::Partition(blueprint), false)
                 };
             }
         }
-        match key.and_then(|k| t.sink_partitions.get(k)) {
-            Some(part) => Plane::Partition(part),
-            None => Plane::Tree(t),
+        match own_partition() {
+            Some(part) => (Plane::Partition(part), true),
+            None => (Plane::Tree(t), false),
         }
     }
 
@@ -274,33 +315,47 @@ impl Engine {
         let seed = t.selected_id.as_deref();
         let mut writes: Vec<SinkWrite> = Vec::new();
         for &sid in sids {
-            let plane = self.plane_of(t, tree, sid);
-            let cur = self.selection_of_sink(t, tree, sid);
-            let (branch, (id, idx)) = Self::resolve_chain(plane, target, cur, seed);
+            let (plane, partitioned) = self.plane_of(t, tree, sid);
+            let has_overlay = self.sinks.states.get(&sid)
+                .map_or(false, |p| p.tree_selected.contains_key(tree));
+            let mut cur = self.selection_of_sink(t, tree, sid);
+            if !has_overlay && partitioned {
+                // 无覆盖层的分区端不能直接「跟随种子」：种子是蓝本里的 id，未必在该分区里。
+                // 把种子按本端数据面解析成该端实际显示的值（种子为空 → 分区首项），
+                // 这一步即原分区更新路径里的「播种」。
+                cur = match seed {
+                    Some(s) => plane.resolve(s, cur.1),
+                    None => plane.first_visible(),
+                };
+            }
+            let no_visible = plane.has_no_visible();
+            let (branch, (mut id, mut idx)) = Self::resolve_chain(plane, target, cur, seed);
+            if no_visible {
+                (id, idx) = Plane::empty();
+            }
             match branch {
                 Branch::Applied => result.applied += 1,
                 Branch::Revalidated => result.revalidated += 1,
                 Branch::Seeded => result.seeded += 1,
             }
-            // 保持分支：已有覆盖层的端刷新 idx；无覆盖层的端不写，继续跟随种子。
-            let has_overlay = self.sinks.states.get(&sid)
-                .map_or(false, |p| p.tree_selected.contains_key(tree));
-            if branch != Branch::Revalidated || has_overlay {
+            // 保持分支：已有覆盖层的端刷新 idx；无覆盖层的蓝本端不写，继续跟随种子；
+            // 无覆盖层的分区端写入（播种，此后随分区重校验）。
+            if branch != Branch::Revalidated || has_overlay || partitioned {
                 writes.push(SinkWrite { sink: sid, id, idx });
             }
         }
 
-        // 种子实例：目标有效或显式空选 → 写；否则原样保留。
-        // 种子自身就是回退源，不再往下回退。
+        // 种子实例：与各端走同一条解析链，回退源是种子自己的原值 ——
+        // 目标失效而原值也失效时原位回退（数据更新后旧选中不复存在的情形）。
         let seed_write: Option<(Option<String>, usize)> = if !with_seed {
             None
         } else {
             let plane = self.blueprint_plane(t, tree);
-            match target {
-                Target::Select(Some(id)) if plane.contains(id) => Some(plane.resolve(id, t.selected_idx)),
-                Target::Select(None) => Some((None, t.selected_idx)),
-                _ => None,
-            }
+            let cur = (t.selected_id.clone(), t.selected_idx);
+            let own = cur.0.clone();
+            let no_visible = plane.has_no_visible();
+            let (_, value) = Self::resolve_chain(plane, target, cur, own.as_deref());
+            Some(if no_visible { Plane::empty() } else { value })
         };
 
         // ---- 落地阶段 ----

@@ -29,6 +29,7 @@
 //   helpers.rs    脏标记、执行上下文、焦点树名等杂项
 //   lifecycle.rs  异步通道消费 / 引擎初始化 / 状态栏生命周期
 //   write.rs      动词代数：值域写入的唯一入口（设计文档 v1.2.2 §3，阶段 1）
+//   transactions.rs 事务层：四原语的固定编排 + IPC 薄分发器（设计文档 §3.3 / 附录 C）
 //   tests.rs      characterization 测试（仅 cargo test 时编译）
 //
 // 留在 src/app/mod.rs 的：全部结构体与枚举（Engine / EngineConfig /
@@ -45,6 +46,7 @@ pub mod signals;
 pub mod helpers;
 pub mod lifecycle;
 pub mod write;
+pub mod transactions;
 
 // characterization 测试集中放这里：它们需要构造完整 Engine（走 Engine::new），
 // 独立成文件避免污染生产代码的阅读动线。

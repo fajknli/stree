@@ -2,7 +2,6 @@
 
 use crate::app::{Engine, Component};
 use crate::exec;
-use std::collections::HashSet;
 use crate::app::quote_if_needed;
 
 impl Engine {
@@ -182,160 +181,10 @@ impl Engine {
         for n in scroll_resets { self.reset_view_scroll_all(&n); }
     }
 
-    /// 【P13 Clean Slate】IPC 入口：data + select + title 同帧原子提交。
-    /// 一个 handler 栈内完成：数据落地 → meta.select 覆盖 → meta.title 落地 →
-    /// revalidate/broadcast —— 渲染管线只见到收敛态，h 键三帧三渲染的中间帧闪烁根治。
-    /// meta 以极简键值对串随帧携带（sink=…|select=…|title=…，解析在 ipc::read_frame）。
-    pub fn handle_ipc_update(&mut self, target: &str, data: &str, meta: &crate::ipc::FrameMeta, term_width: u16, term_height: u16) {
-        let sink = meta.sink_or_empty();
-        if self.handle_system_command(target, meta, term_width, term_height) {
-            return;
-        }
-
-        if let Some(comp) = self.components.get_mut(target) {
-            match comp {
-                Component::Tree(t) => {
-                    if !sink.is_empty() {
-                        self.handle_tree_partition_update(target, sink, data, meta, term_width, term_height);
-                        return;
-                    }
-                    let cursor = std::io::Cursor::new(data.to_string());
-                    if let Ok(mut new_dataset) = crate::protocol::parse_entities(cursor) {
-                        new_dataset.relations = if let Some(p) = &t.relations_path {
-                            crate::protocol::parse_relations(Some(p)).unwrap_or_default()
-                        } else {
-                            t.dataset.relations.clone()
-                        };
-                        new_dataset.child_index = crate::protocol::build_child_index(&new_dataset.relations);
-
-                        // 【修复闪烁】记录旧的选中状态
-                        let old_selected_id = t.selected_id.clone();
-                        let old_selected_idx = t.selected_idx;
-
-                        t.dataset = new_dataset;
-                        t.root_tree = crate::tree::build_tree(&t.dataset);
-                        let valid_ids: HashSet<_> = t.dataset.entity_map.keys().cloned().collect();
-                        t.expanded_ids.retain(|id| valid_ids.contains(id));
-                        t.search_query = None;
-                        t.rebuild_visible_ids();
-
-                        if let Some(id) = old_selected_id {
-                            if valid_ids.contains(&id) {
-                                // 如果旧 ID 依然有效，正常选中
-                                t.select_id(&id);
-                            } else {
-                                // 【核心修复】旧 ID 失效时（如 cd up 后子目录 ID 改变），不立即回退到顶部 (idx=0)。
-                                // 保留旧的 idx (限制在新数据集的有效范围内)，等待脚本随后的 @select 命令覆盖。
-                                // 这消除了“先跳到顶部，再跳回目标”的中间帧渲染。
-                                let safe_idx = old_selected_idx.min(t.visible_ids.len().saturating_sub(1));
-                                t.selected_idx = safe_idx;
-                                t.selected_id = t.visible_ids.get(safe_idx).cloned();
-                            }
-                        } else if let Some(first_id) = t.visible_ids.first().cloned() {
-                            t.select_id(&first_id);
-                        }
-
-                        // 【P13】meta.select 原子覆盖：排在旧选中保持之后 —— 脚本意图最终生效。
-                        // 数据与选中同帧收敛，不再依赖后续 @select 帧（先跳顶部再跳目标的中间帧消失）。
-                        if let Some(sel) = &meta.select {
-                            if valid_ids.contains(sel) {
-                                t.select_id(sel);
-                            } else {
-                                // 失效不静默：debug 日志 + 安全回退（保留旧 idx，钳制到新数据集）
-                                // resolve_selection 契约本身已保证：ID 失效时保留旧 idx 或钳制到可见项，无需日志喧哗。
-                                let safe_idx = t.selected_idx.min(t.visible_ids.len().saturating_sub(1));
-                                t.selected_idx = safe_idx;
-                                t.selected_id = t.visible_ids.get(safe_idx).cloned();
-                            }
-                        }
-
-                        // 【P13】meta.title 原子应用（全局 title_override，决策④渲染期回退语义）
-                        if let Some(new_title) = &meta.title {
-                            t.title_override = Some(new_title.clone());
-                        }
-
-                        // 【P8】全局选中已按新数据集解析；各端自己的选中覆盖逐端重解析
-                        let target_for_revalidate = target.to_string();
-                        self.revalidate_tree_selection_all(&target_for_revalidate);
-                        // 【P13b】meta.select 覆盖层同步（修复 cd-up 高亮停在旧行）：
-                        // 上面只写了全局层（t.select_id），但渲染读 tree_selection_of =
-                        // 本端覆盖 || 全局 —— j/k 导航过的端有覆盖层，全局选中被遮住；
-                        // revalidate 又只按覆盖层旧值重解析（旧 id 失效 → resolve_selection
-                        // 契约 idx 钳制原行），从不读 meta.select → 高亮留在旧行。
-                        // 修法与分区路径 step 2.5 同款：revalidate 之后把全部活动端的该树
-                        // 覆盖层强制对齐到 sel（必须排在 revalidate 之后，否则被它按旧
-                        // 覆盖值重解析冲掉），随后的 broadcast 只见最终选中。
-                        if let Some(sel) = &meta.select {
-                            if valid_ids.contains(sel) {
-                                let resolved: Vec<(u64, Option<String>, usize)> = {
-                                    let Some(Component::Tree(t)) = self.components.get(target) else { return };
-                                    self.sinks.states.iter().map(|(sid, p)| {
-                                        let cur_idx = p.tree_selected_idx.get(target).copied().unwrap_or(0);
-                                        let (nid, nidx) = t.resolve_selection(sel, cur_idx);
-                                        (*sid, nid, nidx)
-                                    }).collect()
-                                };
-                                for (sid, nid, nidx) in resolved {
-                                    if let Some(p) = self.sinks.states.get_mut(&sid) {
-                                        p.tree_selected.insert(target.to_string(), nid);
-                                        p.tree_selected_idx.insert(target.to_string(), nidx);
-                                    }
-                                }
-                            }
-                        }
-                        let target_owned = target.to_string();
-                        self.broadcast_selection_changed(&target_owned, term_width, term_height);
-                        // 【修复】IPC 单帧原子更新是明确意图，必须绕过 200ms 节流强制发出 select 信号
-                        self.emit_select_if_changed(term_width, term_height, true);
-                        // 【拆分 load】IPC 刷新 Tree 数据后，触发 reload 信号。
-                        // 此时带有完整的选中载荷，脚本可据此刷新依赖该树的预览或状态。
-                        self.emit("reload", term_width, term_height, false);
-                    } else if meta.select.is_some() || meta.title.is_some() {
-                        // 事务性：data 解析失败 → meta 不半应用，留痕
-                        // 严禁 eprintln!（会击穿 Alternate Screen 破坏布局），静默丢弃坏帧。
-                    }
-                    self.mark_dirty(target);
-                }
-                Component::View(v) => {
-                    let _ = v;
-                    // 【Pixels】meta.pixels 存在且 base64 解出足够字节 → 像素帧；否则纯文本。
-                    // 解码失败不静默画烂：回退 Text（producer 配错时看得见乱码而不是黑屏）。
-                    let decoded = meta.pixels_dims().and_then(|(w, h)| {
-                        crate::ipc::b64_decode(data).and_then(|rgba| {
-                            if rgba.len() >= w as usize * h as usize * 4 {
-                                Some(crate::app::view::ViewContent::Pixels { w, h, rgba })
-                            } else { None }
-                        })
-                    });
-                    // 【P10】@update 属 operator 面：写所有端的槽（原共享内容全局生效语义保持）
-                    let sids: Vec<u64> = self.sinks.states.keys().cloned().collect();
-                    for sid in sids {
-                        let slot = self.sinks.states.entry(sid).or_default()
-                            .view_data.entry(target.to_string()).or_default();
-                        slot.content = decoded.clone().unwrap_or_else(|| {
-                            crate::app::view::ViewContent::Text(data.to_string())
-                        });
-                        slot.cached_entity_id = None;
-                        slot.is_loading = false;
-                    }
-                    // 【B方案修复】流式更新 (stream=1) 绝对不清零滚动，否则 30fps 推送会让视图永远锁在顶部。
-                    // 一次性更新 (stream=None) 保持旧语义：新内容来了，旧滚动位置无意义，全部归零。
-                    if meta.stream.as_deref() != Some("1") {
-                        self.reset_view_scroll_all(target);
-                    }
-                    self.mark_dirty(target);
-                }
-                Component::StatusBar(s) => {
-                    s.message = Some(data.to_string());
-                    s.message_expire = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                    self.mark_dirty(target);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn handle_system_command(&mut self, target: &str, meta: &crate::ipc::FrameMeta, term_width: u16, term_height: u16) -> bool {
+    /// 系统指令（@exit / @layout-* / @select / @title / @set-var）。
+    /// 返回 true = 该帧是系统指令，已处理；false = 普通组件帧，由分发器继续。
+    /// 【可见性】IPC 薄分发器在 engine/transactions.rs，这里标 `pub(in crate::app)`。
+    pub(in crate::app) fn handle_system_command(&mut self, target: &str, meta: &crate::ipc::FrameMeta, term_width: u16, term_height: u16) -> bool {
         let sink = meta.sink_or_empty();
         match target {
             "@exit" => {
@@ -365,23 +214,21 @@ impl Engine {
                 } else if let Some(args) = target.strip_prefix("@select ") {
                     let parts: Vec<&str> = args.splitn(2, ' ').collect();
                     if parts.len() == 2 {
-                        if sink.is_empty() {
-                            self.select_id(parts[0], parts[1]);
+                        // 【R5】operator 的选中按作用域广播，各端按自身数据面解析：
+                        // 带 --sink 只写该 client_key 的在线端；不带则写全部端与蓝本种子。
+                        let scope = if sink.is_empty() {
+                            crate::app::engine::write::BroadcastScope::All
                         } else {
-                            // 【P12b】--sink 定向选中：写该 client_key 活动端的覆盖层，解析基准 =
-                            // 该端实际渲染的数据面。P10 遗留竞态（IPC 处理时 active_sink 是上一个
-                            // pass 的残留值）的显式修复形态 —— 不传 --sink 的旧脚本保持旧路径。
-                            self.select_id_for_client_key(parts[0], parts[1], sink, term_width, term_height);
-                        }
+                            crate::app::engine::write::BroadcastScope::ClientKey(sink.to_string())
+                        };
+                        self.operator_select(parts[0], parts[1], scope, term_width, term_height);
                     }
                     true
                 } else if let Some(args) = target.strip_prefix("@title ") {
                     let parts: Vec<&str> = args.splitn(2, ' ').collect();
                     if parts.len() == 2 {
-                        if let Some(Component::Tree(t)) = self.components.get_mut(parts[0]) {
-                            t.title_override = Some(parts[1].to_string());
-                            self.mark_dirty(parts[0]);
-                        }
+                        self.set_tree_title(parts[0], parts[1]);
+                        self.mark_dirty(parts[0]);
                     }
                     true
                 } else if let Some(args) = target.strip_prefix("@set-var ") {
@@ -400,197 +247,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    /// 【P12b】`stree update <Tree> --sink <client_key>`：写该 client_key 的数据分区。
-    /// 分层原则（§3.3）：引擎拥有全局数据面与 reload；分区是脚本用 IPC 维护的私有缓存 ——
-    /// 本路径绝不写全局 dataset/root_tree/selected_id，也不触发 trigger_reload。
-    /// 【P13 Clean Slate】meta.select 在分区播种之后、广播之前原子覆盖（脚本意图最终生效，
-    /// 广播只见最终选中）；meta.title 照旧落全局 title_override（决策④渲染期回退语义）。
-    fn handle_tree_partition_update(&mut self, tree_name: &str, key: &str, data: &str, meta: &crate::ipc::FrameMeta, term_width: u16, term_height: u16) {
-        if self.components.get(tree_name).map(|c| !matches!(c, Component::Tree(_))).unwrap_or(true) {
-            return; // target 不是树组件：分区写入无意义（View/StatusBar 走全局 operator 面）
-        }
-
-        // 1. 解析载荷（relations 逻辑与全局路径同款）
-        let cursor = std::io::Cursor::new(data.to_string());
-        if let Ok(new_dataset) = crate::protocol::parse_entities(cursor) {
-            {
-                let Some(Component::Tree(t)) = self.components.get_mut(tree_name) else { return };
-                let new_dataset = {
-                    let mut ds = new_dataset;
-                    ds.relations = if let Some(p) = &t.relations_path {
-                        crate::protocol::parse_relations(Some(p)).unwrap_or_default()
-                    } else {
-                        t.dataset.relations.clone()
-                    };
-                    ds.child_index = crate::protocol::build_child_index(&ds.relations);
-                    ds
-                };
-                // 2. 分区写入：首次以当前全局内容播种（数据 + 展开态克隆），此后全量替换数据面
-                if !t.sink_partitions.contains_key(key) {
-                    let seed = t.seed_partition();
-                    t.sink_partitions.insert(key.to_string(), seed);
-                }
-                let part = t.sink_partitions.get_mut(key).expect("分区条目刚插入");
-                part.dataset = new_dataset;
-                part.root_tree = crate::tree::build_tree(&part.dataset);
-                let valid_ids: HashSet<_> = part.dataset.entity_map.keys().cloned().collect();
-                part.expanded_ids.retain(|id| valid_ids.contains(id));
-                part.rebuild_visible_ids();
-                // 【P13】meta.title 原子应用（全局 title_override）
-                if let Some(new_title) = &meta.title {
-                    t.title_override = Some(new_title.clone());
-                }
-            }
-
-            // 3. 该 key 全部活动端的选中重校验/播种（分区契约；全局层不动）
-            //    无覆盖端以全局选中为种子按分区解析（P8 语义：无覆盖端跟随全局，
-            //    但分区端的全局 id 可能不在分区数据里 —— 播种一次，此后随分区重校验走）。
-            let sids: Vec<u64> = self.sink_client_keys.iter()
-                .filter(|(_, k)| k.as_str() == key)
-                .map(|(s, _)| *s)
-                .collect();
-            let resolved: Vec<(u64, Option<String>, usize)> = {
-                let Some(Component::Tree(t)) = self.components.get(tree_name) else { return };
-                let Some(part) = t.sink_partitions.get(key) else { return };
-                let global_sel = t.selected_id.clone();
-                let global_idx = t.selected_idx;
-                let mut out = Vec::new();
-                for sid in &sids {
-                    let cur_idx = self.sinks.states.get(sid)
-                        .and_then(|p| p.tree_selected_idx.get(tree_name)).copied().unwrap_or(global_idx);
-                    let has_overlay = self.sinks.states.get(sid)
-                        .map(|p| p.tree_selected.contains_key(tree_name)).unwrap_or(false);
-                    let (nid, nidx) = match has_overlay {
-                        true => {
-                            let ov = self.sinks.states.get(sid)
-                                .and_then(|p| p.tree_selected.get(tree_name)).cloned().flatten();
-                            match ov {
-                                Some(id) => part.resolve_selection(&id, cur_idx),
-                                None => (None, cur_idx), // 显式空选端保持空选
-                            }
-                        }
-                        false => match &global_sel {
-                            Some(id) => part.resolve_selection(id, cur_idx),
-                            None => match part.visible_ids.first() {
-                                Some(f) => (Some(f.clone()), 0),
-                                None => (None, 0),
-                            },
-                        },
-                    };
-                    out.push((*sid, nid, nidx));
-                }
-                out
-            };
-            for (sid, nid, nidx) in resolved {
-                if let Some(p) = self.sinks.states.get_mut(&sid) {
-                    p.tree_selected.insert(tree_name.to_string(), nid);
-                    p.tree_selected_idx.insert(tree_name.to_string(), nidx);
-                }
-            }
-
-            // 2.5 【P13】meta.select 原子覆盖：排在分区播种之后、广播之前 —— 脚本意图
-            //     最终生效，step 3 的广播只见最终选中（数据+选中同帧收敛，零中间帧）。
-            if let Some(sel) = &meta.select {
-                let resolved_meta: Vec<(u64, Option<String>, usize)> = {
-                    let Some(Component::Tree(t)) = self.components.get(tree_name) else { return };
-                    let Some(part) = t.sink_partitions.get(key) else { return };
-                    if !part.dataset.entity_map.contains_key(sel) {
-                    // 【修复】静默安全回退：TUI 运行期严禁 eprintln!（会击穿 Alternate Screen 破坏布局）。
-                    // resolve_selection 契约本身已保证：ID 失效时保留旧 idx 或钳制到可见项，无需日志喧哗。
-
-                    }
-                    let mut out = Vec::new();
-                    for sid in &sids {
-                        let cur_idx = self.sinks.states.get(sid)
-                            .and_then(|p| p.tree_selected_idx.get(tree_name)).copied().unwrap_or(0);
-                        let (nid, nidx) = part.resolve_selection(sel, cur_idx);
-                        out.push((*sid, nid, nidx));
-                    }
-                    out
-                };
-                for (sid, nid, nidx) in resolved_meta {
-                    if let Some(p) = self.sinks.states.get_mut(&sid) {
-                        p.tree_selected.insert(tree_name.to_string(), nid);
-                        p.tree_selected_idx.insert(tree_name.to_string(), nidx);
-                    }
-                }
-            }
-
-            // 4. 逐端广播：active_sink/active_key_source 指到该端 → 分区换入 → View 刷新
-            //    （broadcast/emit 读本端生效焦点与本端生效选中，数据源 = 分区）→ 换回。
-            //    残留 active_sink 污染被快照/恢复夹住（@update 在 pass 外处理的老约束保持）。
-            let saved_active = self.sinks.active;
-            let saved_key_source = self.active_key_source;
-            for sid in &sids {
-                self.sinks.active = *sid;
-                self.active_key_source = *sid;
-                self.hydrate_tree_partitions();
-                self.broadcast_selection_changed(tree_name, term_width, term_height);
-                // 【修复】分区更新同样是明确意图，强制发出
-                self.emit_select_if_changed(term_width, term_height, true);
-                // 【拆分 load】分区数据刷新后，逐端触发 reload 信号。
-                self.emit("reload", term_width, term_height, false);
-                self.stash_tree_partitions();
-            }
-            self.sinks.active = saved_active;
-            self.active_key_source = saved_key_source;
-        }
-        self.mark_dirty(tree_name);
-    }
-
-    /// 【P12b】@select 的 --sink 定向路由（P10 竞态修复的显式形态）：选中写入该 client_key
-    /// 全部活动端的覆盖层，解析基准 = 该端实际渲染的数据面（有分区按分区，无分区按全局），
-    /// 不再读 IPC 处理时的残留 active_sink。key 无活动端 → 无操作（无人观看，选中无处落；
-    /// 分区数据不受影响 —— 选中是端状态，分区是数据状态）。
-    fn select_id_for_client_key(&mut self, tree_name: &str, id: &str, key: &str, term_width: u16, term_height: u16) {
-        self.last_error = None;
-        let sids: Vec<u64> = self.sink_client_keys.iter()
-            .filter(|(_, k)| k.as_str() == key)
-            .map(|(s, _)| *s)
-            .collect();
-        if sids.is_empty() { return; }
-
-        // 每端按其实际渲染数据面解析（resolve_selection 契约不变），写该端覆盖层
-        let resolved: Vec<(u64, Option<String>, usize)> = {
-            let Some(Component::Tree(t)) = self.components.get(tree_name) else { return };
-            let part = t.sink_partitions.get(key);
-            let mut out = Vec::new();
-            for sid in &sids {
-                let cur_idx = self.sinks.states.get(sid)
-                    .and_then(|p| p.tree_selected_idx.get(tree_name)).copied()
-                    .unwrap_or(t.selected_idx);
-                let (nid, nidx) = match part {
-                    Some(p) => p.resolve_selection(id, cur_idx),
-                    None => t.resolve_selection(id, cur_idx),
-                };
-                out.push((*sid, nid, nidx));
-            }
-            out
-        };
-        for (sid, nid, nidx) in resolved {
-            if let Some(p) = self.sinks.states.get_mut(&sid) {
-                p.tree_selected.insert(tree_name.to_string(), nid);
-                p.tree_selected_idx.insert(tree_name.to_string(), nidx);
-            }
-        }
-        // 选中变化 → 逐端 View 刷新 + select 事件（active_key_source 同步归位该端）
-        let saved_active = self.sinks.active;
-        let saved_key_source = self.active_key_source;
-        for sid in &sids {
-            self.sinks.active = *sid;
-            self.active_key_source = *sid;
-            self.hydrate_tree_partitions();
-            self.broadcast_selection_changed(tree_name, term_width, term_height);
-            // 【修复】@select 定向路由刷新，传 false
-            self.emit_select_if_changed(term_width, term_height, false);
-            self.stash_tree_partitions();
-        }
-        self.sinks.active = saved_active;
-        self.active_key_source = saved_key_source;
-        self.mark_dirty(tree_name);
-        self.pending_selection_changed = Some(tree_name.to_string());
     }
 
     pub fn trigger_reload(&mut self) {

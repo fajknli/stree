@@ -244,7 +244,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref id) = cli.select {
         let focused_name = if let app::Focus::Component(name) = &engine.focus.current { name.clone() } else { String::new() };
         if !focused_name.is_empty() {
-            engine.select_id(&focused_name, id);
+            // operator 的启动选中意图：写蓝本种子（此刻还没有在线端），之后附着的端据此播种
+            engine.operator_select(
+                &focused_name,
+                id,
+                app::engine::write::BroadcastScope::All,
+                0,
+                0,
+            );
         }
     }
 

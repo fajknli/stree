@@ -218,15 +218,12 @@ impl Engine {
         }
     }
 
-    /// 【P8】本端选中写入（本端的键导航/点击/搜索）：只动本投影覆盖层，全局层与其它投影不动。
-    pub fn set_tree_selection(&mut self, name: &str, id: Option<String>, idx: usize) {
-        let p = self.pvs_mut();
-        p.tree_selected.insert(name.to_string(), id);
-        p.tree_selected_idx.insert(name.to_string(), idx);
-    }
-
-    /// 【P8】清该 Tree 的全端选中覆盖（数据集重建后由 revalidate 调用前的重置入口；
-    /// 各端无覆盖即自动跟随全局 operator 选中）。
+    /// 选中覆盖层的写入已收归动词代数（engine/write.rs 的 apply_selection）；
+    /// 这里不再提供按「当前活动端」写选中的 setter。
+    ///
+    /// 【P8】清该 Tree 的全端选中覆盖，使其重新跟随全局字段。
+    /// 动词代数里没有对应的原语（目标态里每端都有自己的一份选中，不存在「跟随」），
+    /// 目前只供特征测试使用。
     pub fn reset_tree_selection_all(&mut self, name: &str) {
         for p in self.sinks.states.values_mut() {
             p.tree_selected.remove(name);
@@ -234,32 +231,8 @@ impl Engine {
         }
     }
 
-    /// 【P8】数据集重建后：全端该 Tree 的选中覆盖按新数据集重新解析 —— 每端保留自己的
-    /// 选中（id 仍存在 → 原位/原地 idx；失效 → select_id 同款契约回退可见项）。
-    /// 无覆盖端不写（自动跟随调用方已解析好的全局选中）。与 reset_*_all 同款直写实现，
-    /// 不经 active_sink（@update 在 pass 外处理，改 active_sink 反而污染后续帧前状态）。
-    pub fn revalidate_tree_selection_all(&mut self, name: &str) {
-        let resolved: Vec<(u64, Option<String>, usize)> = {
-            let Some(Component::Tree(t)) = self.components.get(name) else { return };
-            let mut out = Vec::new();
-            for (sid, p) in &self.sinks.states {
-                let Some(ov) = p.tree_selected.get(name) else { continue };
-                let cur_idx = p.tree_selected_idx.get(name).copied().unwrap_or(0);
-                let (nid, nidx) = match ov {
-                    Some(id) => t.resolve_selection(id, cur_idx),
-                    None => (None, cur_idx),
-                };
-                out.push((*sid, nid, nidx));
-            }
-            out
-        };
-        for (sid, nid, nidx) in resolved {
-            if let Some(p) = self.sinks.states.get_mut(&sid) {
-                p.tree_selected.insert(name.to_string(), nid);
-                p.tree_selected_idx.insert(name.to_string(), nidx);
-            }
-        }
-    }
+    // 数据更新后的全端选中重校验已收归动词代数：SelectionIntent::Revalidate，
+    // 由事务 apply_data_update 编排（engine/transactions.rs）。
 
     /// 【S6】内容变更（reload / IPC 注入 / 异步回填）→ 所有投影的该 View 滚动归零。
     /// 旧行为即"唯一存储清零"；多投影下内容是共享逻辑态，任何投影看到新内容时
