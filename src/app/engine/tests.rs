@@ -24,8 +24,12 @@ use crate::app::engine::write::{ApplyResult, BroadcastScope, SelectionIntent};
 use crate::app::view::{ViewContent, ViewSlot};
 use crate::app::{Component, Engine, EngineConfig, InternalCommand, parse_component_prefixes, parse_view_tree_prefixes};
 use crate::config::BindConfig;
-use crate::layout::WindowSize;
-use crate::protocol::{Dataset, Entity};
+use crate::layout::{BorderStyle, WindowRect, WindowSize};
+use crate::protocol::{Dataset, Entity, Relation};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -52,10 +56,21 @@ fn dataset_of(ids: &[&str]) -> Dataset {
 /// ui_colors 传空串 —— 与 CLI `--ui-colors` 的默认值一致（见 main.rs default_value = ""），
 /// 走的是生产路径而非测试专用分支。
 fn make_engine(layouts: &[&str], trees: &[&str], views: &[&str], ds: Dataset) -> Engine {
+    make_engine_with_binds(layouts, trees, views, ds, &[])
+}
+
+/// 同上，另带按键绑定（如 "j=__DOWN__"），用于从按键事件一路走到写入的端到端测试。
+fn make_engine_with_binds(
+    layouts: &[&str],
+    trees: &[&str],
+    views: &[&str],
+    ds: Dataset,
+    binds: &[&str],
+) -> Engine {
     Engine::new(EngineConfig {
         initial_dataset: ds,
         layout_strings: layouts.iter().map(|s| s.to_string()).collect(),
-        key_bindings: BindConfig::parse(&[]),
+        key_bindings: BindConfig::parse(&binds.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
         mouse_enabled: false,
         border_chars: Vec::new(),
         trees: trees.iter().map(|s| s.to_string()).collect(),
@@ -357,9 +372,11 @@ fn give_partition(engine: &mut Engine, tree: &str, key: &str, ids: &[&str]) {
     t.sink_partitions.insert(key.to_string(), part);
 }
 
-/// 指定端的生效选中（覆盖层优先，无覆盖层跟随蓝本种子）。
+/// 指定端的生效选中（覆盖层优先，无覆盖层跟随蓝本种子；端尚无投影态时同样跟随种子）。
 fn selection_of_sink(engine: &Engine, tree: &str, sink: u64) -> (Option<String>, usize) {
-    let p = &engine.sinks.states[&sink];
+    let Some(p) = engine.sinks.states.get(&sink) else {
+        return seed_of(engine, tree);
+    };
     match p.tree_selected.get(tree) {
         Some(id) => (id.clone(), p.tree_selected_idx[tree]),
         None => seed_of(engine, tree),
@@ -568,4 +585,253 @@ fn apply_selection_write_creates_projection_state_on_demand() {
     let r = engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: Some("b".into()) });
     assert_eq!(r.applied, 1);
     assert_eq!(engine.tree_selection_of("T"), (Some("b".to_string()), 1));
+}
+
+// ---------------------------------------------------------------------------
+// R3 用户路径：事件 origin 参数链 + 选中经 Write 落地
+// （附录 B 的 S1–S14 与鼠标点选；operator 路径 S15–S26 不在本组）
+// ---------------------------------------------------------------------------
+
+/// 直接替换某树的数据面（测试夹具；Engine::new 会用空 relations 覆盖传入数据集的
+/// 父子关系，所以带子节点的数据集要在构造之后写入）。
+fn set_tree_data(engine: &mut Engine, tree: &str, ds: Dataset) {
+    let Component::Tree(t) = engine.components.get_mut(tree).expect("应是 Tree 组件") else {
+        panic!("{} 不是 Tree 组件", tree);
+    };
+    t.dataset = ds;
+    t.root_tree = crate::tree::build_tree(&t.dataset);
+    t.rebuild_visible_ids();
+}
+
+/// 含父子关系的最小数据集：P → C1, C2。
+fn dataset_with_children() -> Dataset {
+    let mut ds = dataset_of(&["P", "C1", "C2"]);
+    ds.relations = vec![
+        Relation { parent_id: "P".into(), child_id: "C1".into() },
+        Relation { parent_id: "P".into(), child_id: "C2".into() },
+    ];
+    ds.child_index = crate::protocol::build_child_index(&ds.relations);
+    ds
+}
+
+/// 单窗格矩形：无边框，(0,0) 起 10×5。
+fn single_rect(name: &str) -> Vec<(WindowRect, String, BorderStyle, usize)> {
+    vec![(
+        WindowRect { start_col: 0, start_row: 0, width: 10, height: 5 },
+        name.to_string(),
+        BorderStyle::None,
+        0,
+    )]
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    }
+}
+
+/// 【R3 / I8】用户路径的选中写到「事件 origin」，而不是「当前正在渲染的端」。
+#[test]
+fn user_path_selection_lands_on_the_event_origin_sink() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    // 正在给端 2 渲染，但事件来自端 1
+    engine.sinks.active = 2;
+
+    engine.move_down(1);
+
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+    // 端 2 没有被触碰：仍跟随蓝本种子，没有产生覆盖层
+    assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
+    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0));
+}
+
+/// 导航函数改走 Write 之后，各操作得到的 (选中 id, 行号) 与迁移前一致。
+#[test]
+fn navigation_functions_produce_the_same_selection_as_before() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    let rects = single_rect("T");
+    let s = |x: &str| Some(x.to_string());
+
+    macro_rules! sel {
+        ($id:expr, $idx:expr) => {
+            assert_eq!(selection_of_sink(&engine, "T", 0), (s($id), $idx));
+        };
+    }
+
+    sel!("a", 0);                                           // 起点：蓝本种子
+    engine.move_down(0);                                    sel!("b", 1);
+    engine.move_up(0);                                      sel!("a", 0);
+    engine.move_up(0);                                      sel!("a", 0); // 顶端：原样不动
+    engine.jump_to_bottom(0);                               sel!("c", 2);
+    engine.move_down(0);                                    sel!("c", 2); // 末行：原样不动
+    engine.jump_to_top(0);                                  sel!("a", 0);
+    engine.move_down_n(0, 5);                               sel!("c", 2); // n 步在末行截停
+    engine.move_up_n(0, 5);                                 sel!("a", 0); // n 步在顶端截停
+    engine.scroll_target_down(0, "T", 2);                   sel!("c", 2);
+    engine.scroll_target_up(0, "T", 1);                     sel!("b", 1);
+    engine.scroll_half_page(0, false, &rects);              sel!("c", 2); // 半屏 2 行，末行截停
+    engine.scroll_half_page(0, true, &rects);               sel!("a", 0);
+    engine.select_id_for_sink(0, "T", "c");                 sel!("c", 2);
+    // 目标不是树组件：不写选中，也不 panic
+    engine.select_id_for_sink(0, "nope", "c");              sel!("c", 2);
+}
+
+/// 展开 / 收起后选中仍停在被切换的节点上；叶子节点上无操作。
+#[test]
+fn toggle_expand_keeps_the_selection_on_the_toggled_node() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["P", "C1", "C2"]));
+    set_tree_data(&mut engine, "T", dataset_with_children());
+    let s = |x: &str| Some(x.to_string());
+
+    engine.select_id_for_sink(0, "T", "P");
+    engine.toggle_expand(0); // 展开 P：可见 P, C1, C2
+    assert_eq!(selection_of_sink(&engine, "T", 0), (s("P"), 0));
+    engine.move_down(0);
+    assert_eq!(selection_of_sink(&engine, "T", 0), (s("C1"), 1));
+    engine.toggle_expand(0); // 叶子节点：无操作
+    assert_eq!(selection_of_sink(&engine, "T", 0), (s("C1"), 1));
+
+    engine.select_id_for_sink(0, "T", "P");
+    engine.toggle_expand(0); // 收起 P
+    assert_eq!(selection_of_sink(&engine, "T", 0), (s("P"), 0));
+    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert_eq!(t.visible_ids, vec!["P".to_string()]);
+}
+
+/// 搜索后的选中跳到首条匹配项，落到 origin 端；无匹配 = 显式空选。
+#[test]
+fn search_moves_the_selection_to_the_first_match_on_the_origin_sink() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 1;
+
+    engine.apply_search(1, "b", 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 0));
+    assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
+
+    engine.apply_search(1, "zzz", 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1).0, None);
+
+    engine.apply_search(1, "", 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+}
+
+/// 端到端：按键事件 → 绑定 → 内部指令 → 导航函数 → Write，落到事件 origin 端。
+#[test]
+fn key_event_selection_lands_on_the_origin_sink_end_to_end() {
+    let mut engine = make_engine_with_binds(
+        &["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]),
+        &["j=__DOWN__", "k=__UP__", "esc=__ESC__"],
+    );
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 2; // 正在给端 2 渲染，按键来自端 1
+    let rects = single_rect("T");
+
+    engine.handle_key_event(1, &key(KeyCode::Char('j')), &rects, 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+    engine.handle_key_event(1, &key(KeyCode::Char('k')), &rects, 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+    assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
+
+    // Esc 清搜索后的「选中跳首」同样落到 origin 端
+    engine.sinks.active = 1;
+    engine.apply_search(1, "c", 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("c".to_string()), 0));
+    engine.sinks.active = 2;
+    engine.handle_key_event(1, &key(KeyCode::Esc), &rects, 80, 24);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+}
+
+/// 端到端：鼠标事件 → 内容区点击 → Write，落到事件 origin 端。
+#[test]
+fn mouse_click_selection_lands_on_the_origin_sink_end_to_end() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    engine.mouse.enabled = true;
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 2; // 正在给端 2 渲染，点击来自端 1
+    let rects = single_rect("T");
+
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 2, // 无边框、无滚动：第 3 行 = c
+        modifiers: KeyModifiers::NONE,
+    };
+    engine.handle_mouse_event(1, &click, &rects, 80, 24, 3, false);
+
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("c".to_string()), 2));
+    assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
+}
+
+/// 带分区的端：导航按换入的分区数据面解析，写入落到 origin 端。
+#[test]
+fn navigation_on_a_partitioned_sink_resolves_in_its_partition() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    attach_sink(&mut engine, 1, Some("alice"));
+    give_partition(&mut engine, "T", "alice", &["x", "y", "z"]);
+    engine.sinks.active = 1;
+    engine.hydrate_tree_partitions();
+
+    engine.move_down(1);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1));
+    engine.jump_to_bottom(1);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("z".to_string()), 2));
+}
+
+/// 与迁移前唯一的行为差异（有意）：当前选中已不在该端数据面时，用户路径不再原样
+/// 重写失效值，而是按解析链回退。场景：带分区的端刚附着，读到的还是蓝本种子 a，
+/// 而 a 不在她的分区里；此时在顶端按「上」。
+#[test]
+fn user_path_falls_back_when_the_current_selection_is_not_in_the_sink_plane() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    attach_sink(&mut engine, 1, Some("alice"));
+    give_partition(&mut engine, "T", "alice", &["x", "y"]);
+    engine.sinks.active = 1;
+    engine.hydrate_tree_partitions();
+
+    engine.move_up(1);
+
+    // 种子 a 在 alice 的分区里不存在 → 原位回退到她分区的第一行
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+}
+
+/// 端到端：双击展开节点（内容区双击 = 选中 + 展开），落到事件 origin 端；单击只选中。
+#[test]
+fn double_click_expands_the_node_on_the_origin_sink() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["P", "C1", "C2"]));
+    engine.mouse.enabled = true;
+    set_tree_data(&mut engine, "T", dataset_with_children());
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, None);
+    engine.sinks.active = 1; // 正在给端 1 渲染，双击来自端 0
+    let rects = single_rect("T");
+    let visible = |e: &Engine| match &e.components["T"] {
+        Component::Tree(t) => t.visible_ids.clone(),
+        _ => Vec::new(),
+    };
+
+    let press = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 0, // 无边框、无滚动：第 1 行 = P
+        modifiers: KeyModifiers::NONE,
+    };
+    engine.handle_mouse_event(0, &press, &rects, 80, 24, 3, false);
+    assert_eq!(visible(&engine), vec!["P".to_string()]); // 单击：只选中
+    engine.handle_mouse_event(0, &press, &rects, 80, 24, 3, false); // 300ms 内再次点击 = 双击
+
+    assert_eq!(selection_of_sink(&engine, "T", 0), (Some("P".to_string()), 0));
+    assert_eq!(
+        visible(&engine),
+        vec!["P".to_string(), "C1".to_string(), "C2".to_string()]
+    );
+    assert!(!engine.sinks.states[&1].tree_selected.contains_key("T"));
 }

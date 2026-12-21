@@ -1,4 +1,5 @@
 // src/app/event_handler.rs
+use crate::app::engine::write::SelectionIntent;
 use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
 use crate::layout::{WindowRect, BorderStyle};
@@ -7,8 +8,12 @@ use crate::app::data_loader::is_empty_command;
 
 impl Engine {
     /// 处理单个键盘事件，返回 true 表示请求退出程序
+    ///
+    /// 【R3】sink = 事件 origin（前台为本地 sink，daemon 为上报该按键的投影）。
+    /// 选中写入经动词代数落到这个端，不读 sinks.active。
     pub fn handle_key_event(
         &mut self,
+        sink: u64,
         key: &KeyEvent,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
         columns: u16,
@@ -60,22 +65,22 @@ impl Engine {
                         self.set_status_notice("__DAEMON_EXIT__ 仅限 daemon 使用；前台退出请用 __EXIT__");
                     }
                     InternalCommand::Esc => {
-                        self.handle_esc_action(all_rects, columns, rows);
+                        self.handle_esc_action(sink, all_rects, columns, rows);
                     }
                     InternalCommand::Tab => self.handle_tab(columns, rows),
-                    InternalCommand::Expand => self.toggle_expand(),
-                    InternalCommand::Up => self.move_up(),
-                    InternalCommand::Down => self.move_down(),
-                    InternalCommand::Top => self.jump_to_top(),
-                    InternalCommand::Bottom => self.jump_to_bottom(),
+                    InternalCommand::Expand => self.toggle_expand(sink),
+                    InternalCommand::Up => self.move_up(sink),
+                    InternalCommand::Down => self.move_down(sink),
+                    InternalCommand::Top => self.jump_to_top(sink),
+                    InternalCommand::Bottom => self.jump_to_bottom(sink),
                     InternalCommand::Enter => {
                         if let Some(_layer) = self.overlay_stack.last().cloned() {
                             if let Some((input_name, result)) = self.handle_input_key(*key) {
                                 // 【重构】调用提取的方法
-                                self.handle_input_key_result(&input_name, result, all_rects, columns, rows);
+                                self.handle_input_key_result(sink, &input_name, result, all_rects, columns, rows);
                             }
                         } else {
-                            self.toggle_expand();
+                            self.toggle_expand(sink);
                             self.emit("confirm", columns, rows, false);
                         }
                     }
@@ -87,8 +92,8 @@ impl Engine {
                     InternalCommand::HideLayout(name) => self.set_layout_visible(&name, false),
                     InternalCommand::ScrollLeft => self.scroll_left(),
                     InternalCommand::ScrollRight => self.scroll_right(),
-                    InternalCommand::ScrollHalfUp => self.scroll_half_page(true, all_rects),
-                    InternalCommand::ScrollHalfDown => self.scroll_half_page(false, all_rects),
+                    InternalCommand::ScrollHalfUp => self.scroll_half_page(sink, true, all_rects),
+                    InternalCommand::ScrollHalfDown => self.scroll_half_page(sink, false, all_rects),
                     InternalCommand::CycleLayer => self.cycle_layer(all_rects),
                     InternalCommand::FocusLeft => self.focus_direction("left", all_rects),
                     InternalCommand::FocusRight => self.focus_direction("right", all_rects),
@@ -116,7 +121,7 @@ impl Engine {
             if let Some(_layer) = self.overlay_stack.last().cloned() {
                 if let Some((input_name, result)) = self.handle_input_key(*key) {
                     // 【重构】调用提取的方法
-                    self.handle_input_key_result(&input_name, result, all_rects, columns, rows);
+                    self.handle_input_key_result(sink, &input_name, result, all_rects, columns, rows);
                 }
             }
         }
@@ -124,8 +129,11 @@ impl Engine {
     }
 
     /// 处理单个鼠标事件（S3 拆分：原主体挪入 _inner，所有 return 路径统一经过末尾的 v_scroll 重算）
+    ///
+    /// 【R3】sink = 事件 origin，同 [`Engine::handle_key_event`]。
     pub fn handle_mouse_event(
         &mut self,
+        sink: u64,
         mouse_event: &MouseEvent,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
         columns: u16,
@@ -135,7 +143,7 @@ impl Engine {
     ) {
         if !self.mouse.enabled { return; }
 
-        self.handle_mouse_event_inner(mouse_event, all_rects, columns, rows, scroll_step, layout_changed);
+        self.handle_mouse_event_inner(sink, mouse_event, all_rects, columns, rows, scroll_step, layout_changed);
 
         // 【S3】鼠标点击/滚轮可能改变 selected_idx/v_scroll，统一重算焦点 Tree。
         // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
@@ -152,6 +160,7 @@ impl Engine {
     /// handle_mouse_event 的原主体（S3 拆分，逻辑未动）
     fn handle_mouse_event_inner(
         &mut self,
+        sink: u64,
         mouse_event: &MouseEvent,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
         columns: u16,
@@ -282,7 +291,7 @@ impl Engine {
         }
 
         // 5. 窗口内容区命中逻辑
-        self.handle_content_click(mouse_event, &sorted_rects, columns, rows, scroll_step);
+        self.handle_content_click(sink, mouse_event, &sorted_rects, columns, rows, scroll_step);
     }
     // 【新增】判断是否为搜索输入框
     fn is_search_input(&self, name: &str) -> bool {
@@ -292,12 +301,12 @@ impl Engine {
     }
 
     // 【新增】提取输入结果处理逻辑
-    fn handle_input_key_result(&mut self, input_name: &str, result: crate::app::input::InputKeyResult, all_rects: &[(WindowRect, String, BorderStyle, usize)], columns: u16, rows: u16) {
+    fn handle_input_key_result(&mut self, sink: u64, input_name: &str, result: crate::app::input::InputKeyResult, all_rects: &[(WindowRect, String, BorderStyle, usize)], columns: u16, rows: u16) {
         match result {
             crate::app::input::InputKeyResult::Submitted(text) => {
                 // 移除多余的 & 符号
                 if self.is_search_input(input_name) {
-                    self.apply_search(&text, columns, rows);
+                    self.apply_search(sink, &text, columns, rows);
                 } else {
                     self.submit_input(input_name, &text, columns, rows);
                 }
@@ -323,7 +332,10 @@ impl Engine {
                             }
                         }
                         if let Some(fid) = first_id {
-                            self.set_tree_selection(&focused_name, Some(fid), 0);
+                            // 【S13】清搜索后的选中跳首：写事件 origin 端（Write）
+                            self.apply_selection(SelectionIntent::Write {
+                                sink, tree: focused_name.clone(), id: Some(fid),
+                            });
                         }
                         self.pending_selection_changed = Some(focused_name);
                     }
@@ -341,7 +353,7 @@ impl Engine {
                 if self.is_search_input(input_name) {
                     // 移除多余的 & 符号
                     if let Some(buffer) = self.components.get(input_name).map(|c| if let Component::Input(i) = c { i.buffer.clone() } else { String::new() }) {
-                        self.apply_search(&buffer, columns, rows);
+                        self.apply_search(sink, &buffer, columns, rows);
                     }
                 }
                 // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
@@ -385,6 +397,7 @@ impl Engine {
     /// 提取 Esc 键的处理逻辑，降低 handle_key_event 圈复杂度
     fn handle_esc_action(
         &mut self,
+        sink: u64,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
         columns: u16,
         rows: u16,
@@ -418,7 +431,10 @@ impl Engine {
                     }
                 }
                 for (name, first) in cleared_sels {
-                    self.set_tree_selection(&name, Some(first), 0);
+                    // 【S14】Esc 清搜索后的选中跳首：写事件 origin 端（Write）
+                    self.apply_selection(SelectionIntent::Write {
+                        sink, tree: name, id: Some(first),
+                    });
                 }
                 if cleared_search {
                     self.mark_all_dirty();
@@ -539,8 +555,10 @@ impl Engine {
     }
 
     /// 处理窗口内容区的点击、滚动与标记逻辑
+    /// 【R3】sink = 事件 origin：点选与滚轮驱动的选中写落到这个端。
     fn handle_content_click(
         &mut self,
+        sink: u64,
         mouse_event: &MouseEvent,
         sorted_rects: &[&(WindowRect, String, BorderStyle, usize)],
         columns: u16,
@@ -633,12 +651,12 @@ impl Engine {
                                 self.mouse.last_click_time = Some(now);
 
                                 if is_double_click {
-                                    self.select_id(&tree_name, cid);
-                                    self.toggle_expand();
+                                    self.select_id_for_sink(sink, &tree_name, cid);
+                                    self.toggle_expand(sink);
                                     self.emit("confirm", columns, rows, false);
                                     self.mouse.last_click_time = None;
                                 } else {
-                                    self.select_id(&tree_name, cid);
+                                    self.select_id_for_sink(sink, &tree_name, cid);
                                     self.mouse.last_click_time = Some(now);
                                     self.mouse.last_clicked_id = Some(cid.clone());
                                     if click_to_fire {
@@ -651,14 +669,14 @@ impl Engine {
                             if let Some(ref cid) = clicked_id {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
-                                        self.select_id(&tree_name, cid);
+                                        self.select_id_for_sink(sink, &tree_name, cid);
                                         self.emit("right_click", columns, rows, false);
                                     }
                                 }
                             }
                         }
-                        MouseEventKind::ScrollUp => { self.scroll_target_up(name, scroll_step as usize); }
-                        MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usize); }
+                        MouseEventKind::ScrollUp => { self.scroll_target_up(sink, name, scroll_step as usize); }
+                        MouseEventKind::ScrollDown => { self.scroll_target_down(sink, name, scroll_step as usize); }
                         MouseEventKind::Up(_) => {
                             self.drag.resize_target = None;
                             self.mark_dirty(&tree_name);
@@ -667,7 +685,7 @@ impl Engine {
                             if let Some(ref cid) = clicked_id {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
-                                        self.select_id(&tree_name, cid);
+                                        self.select_id_for_sink(sink, &tree_name, cid);
                                         self.emit("right_click", columns, rows, false);
                                     }
                                 }
@@ -681,8 +699,8 @@ impl Engine {
                 Some(Component::View(_)) => {
                     match mouse_event.kind {
                         // 【修改】直接滚动鼠标当前悬停的组件，而不是键盘焦点组件
-                        MouseEventKind::ScrollUp => { self.scroll_target_up(name, scroll_step as usize); }
-                        MouseEventKind::ScrollDown => { self.scroll_target_down(name, scroll_step as usize); }
+                        MouseEventKind::ScrollUp => { self.scroll_target_up(sink, name, scroll_step as usize); }
+                        MouseEventKind::ScrollDown => { self.scroll_target_down(sink, name, scroll_step as usize); }
                         _ => {}
                     }
                 }

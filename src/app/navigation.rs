@@ -1,3 +1,4 @@
+use crate::app::engine::write::SelectionIntent;
 use crate::app::{Engine, Component, Focus};
 use crate::layout::{WindowRect, BorderStyle, LayoutNode};
 use std::collections::HashSet;
@@ -272,45 +273,48 @@ impl Engine {
         }
     }
 
-    pub fn toggle_expand(&mut self) {
+    /// 【R3】sink = 事件 origin（调用链：handle_key_event / handle_mouse_event → 本函数）。
+    /// 选中经动词代数写入（Write），不读 sinks.active。
+    pub fn toggle_expand(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】生效焦点 + 本端选中；展开/收起是共享逻辑态（动组件 expanded_ids），
         // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
         let Some(focused_name) = self.effective_focused_view() else { return };
         if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) { return; }
-        let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-        let Some(target_id) = sel_id.clone() else { return }; // 旧语义：无选中 = 无操作
+        let (sel_id, _) = self.tree_selection_of(&focused_name);
+        let Some(target_id) = sel_id else { return }; // 旧语义：无选中 = 无操作
         let toggled = match self.components.get_mut(&focused_name) {
             Some(Component::Tree(t)) => t.toggle_expanded(&target_id),
             _ => false,
         };
         if toggled {
-            // 旧 t.toggle_expand 尾部的 select_id(&id)：展开后选中保持该节点（Bug #12 契约）
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) => t.resolve_selection(&target_id, sel_idx),
-                _ => (sel_id, sel_idx),
-            };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            // 旧 t.toggle_expand 尾部的 select_id(&id)：展开后选中保持该节点（Bug #12 契约）。
+            // Write 按本端数据面解析：id 存在 → 选中它，可见则 idx 跟到所在行。
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: Some(target_id),
+            });
         }
         self.mark_dirty(&focused_name);
     }
 
-    pub fn move_up(&mut self) {
+    pub fn move_up(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】生效焦点 + 选中随投影：Tree 选中写本端覆盖层（无覆盖端读全局字段，
         // 逐位等价旧行为）；View 滚动分支为 P6 已迁的 per-sink 演示态（不动）。
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
-                // 旧 t.move_up 契约：idx==0 或空可见集 = 原样不动（id 不重取）
+            // 旧 t.move_up 契约：idx==0 或空可见集 = 原样不动（id 不重取）。
+            // 只换算绝对 id；idx 是派生缓存，由 Write 按可见行维护。
+            let new_id = match self.components.get(&focused_name) {
                 Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
-                    let ni = sel_idx - 1;
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(sel_idx - 1).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             // move 转移所有权，消灭第二次 clone
             self.pending_selection_changed = Some(focused_name);
@@ -322,21 +326,22 @@ impl Engine {
         }
     }
 
-    pub fn move_down(&mut self) {
+    pub fn move_down(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
-                // 旧 t.move_down 契约：已到末行或空可见集 = 原样不动
+            // 旧 t.move_down 契约：已到末行或空可见集 = 原样不动
+            let new_id = match self.components.get(&focused_name) {
                 Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
-                    let ni = sel_idx + 1;
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(sel_idx + 1).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -349,19 +354,19 @@ impl Engine {
         }
     }
 
-    pub fn jump_to_top(&mut self) {
+    pub fn jump_to_top(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影（空可见集 = 原样不动，旧 t.jump_to_top 契约）
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
-                    (Some(t.visible_ids[0].clone()), 0)
-                }
-                _ => (sel_id, sel_idx),
+            let (sel_id, _) = self.tree_selection_of(&focused_name);
+            let new_id = match self.components.get(&focused_name) {
+                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => Some(t.visible_ids[0].clone()),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -371,20 +376,21 @@ impl Engine {
         }
     }
 
-    pub fn jump_to_bottom(&mut self) {
+    pub fn jump_to_bottom(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
+            let (sel_id, _) = self.tree_selection_of(&focused_name);
+            let new_id = match self.components.get(&focused_name) {
                 Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
-                    let last = t.visible_ids.len() - 1;
-                    (Some(t.visible_ids[last].clone()), last)
+                    Some(t.visible_ids[t.visible_ids.len() - 1].clone())
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -395,6 +401,10 @@ impl Engine {
         }
     }
 
+    /// operator 路径的选中（`@select <Tree> <id>`、启动参数 `--select`）。
+    /// 用户路径（鼠标点选）不走这里，走 [`Engine::select_id_for_sink`]。
+    /// 【待收编】本函数仍写「当前活动端」的覆盖层；按设计文档附录 B 的 S6，
+    /// 它将在事务层（R5）落地时改为 Broadcast { scope: All }。
     pub fn select_id(&mut self, tree_name: &str, id: &str) {
         self.last_error = None;
         // 【P8】选中随投影：解析走 resolve_selection（Bug #12 契约），写入本端覆盖层；
@@ -413,20 +423,32 @@ impl Engine {
         self.mark_dirty(tree_name);
     }
 
-    pub fn move_up_n(&mut self, n: usize) {
+    /// 【R3】用户路径的选中（鼠标单击 / 双击 / 右键）：写入事件 origin 端，
+    /// 经动词代数 Write 按该端自己的数据面解析；树不存在时不写（旧行为）。
+    pub fn select_id_for_sink(&mut self, sink: u64, tree_name: &str, id: &str) {
+        self.last_error = None;
+        self.apply_selection(SelectionIntent::Write {
+            sink, tree: tree_name.to_string(), id: Some(id.to_string()),
+        });
+        self.pending_selection_changed = Some(tree_name.to_string());
+        self.mark_dirty(tree_name);
+    }
+
+    pub fn move_up_n(&mut self, sink: u64, n: usize) {
         self.last_error = None;
         // 【P8】同 move_up；n 步循环在 idx==0 处截停 = saturating_sub 同值
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
+            let new_id = match self.components.get(&focused_name) {
                 Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
-                    let ni = sel_idx.saturating_sub(n);
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(sel_idx.saturating_sub(n)).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -437,20 +459,22 @@ impl Engine {
         }
     }
 
-    pub fn move_down_n(&mut self, n: usize) {
+    pub fn move_down_n(&mut self, sink: u64, n: usize) {
         self.last_error = None;
         // 【P8】同 move_down；n 步循环在末行截停 = min(len-1) 同值
         let Some(focused_name) = self.effective_focused_view() else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let (new_id, new_idx) = match self.components.get(&focused_name) {
+            let new_id = match self.components.get(&focused_name) {
                 Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
                     let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(ni).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(&focused_name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: new_id,
+            });
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -462,11 +486,12 @@ impl Engine {
         }
     }
 
-    pub fn apply_search(&mut self, query: &str, term_width: u16, term_height: u16) {
+    pub fn apply_search(&mut self, sink: u64, query: &str, term_width: u16, term_height: u16) {
         // 【P8】生效焦点；search_query 沿用旧共享语义（组件字段，本步不动），
         // 搜索后的选中落本端覆盖层（打字的这端选中跳到首条可见项，他端选中保持）。
         let Some(focused_name) = self.effective_focused_view() else { return };
-        let sel: Option<(Option<String>, usize)> = match self.components.get_mut(&focused_name) {
+        // 搜索后的选中 = 首条可见项；无可见项 = 显式空选
+        let first: Option<Option<String>> = match self.components.get_mut(&focused_name) {
             Some(Component::Tree(t)) => {
                 if query.is_empty() {
                     t.search_query = None;
@@ -474,17 +499,14 @@ impl Engine {
                     t.search_query = Some(query.to_string());
                 }
                 t.rebuild_visible_ids();
-
-                if !t.visible_ids.is_empty() {
-                    Some((Some(t.visible_ids[0].clone()), 0))
-                } else {
-                    Some((None, 0))
-                }
+                Some(t.visible_ids.first().cloned())
             }
             _ => None,
         };
-        if let Some((id, idx)) = sel {
-            self.set_tree_selection(&focused_name, id, idx);
+        if let Some(id) = first {
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id,
+            });
         }
 
         // NLL 会在 t 不再使用后自动释放 &mut self.components 的借用
@@ -495,18 +517,19 @@ impl Engine {
     }
     // 【新增】针对指定组件进行滚动，而非当前焦点组件
     // 【P8】鼠标滚轮在 pass 内处理（active_sink 正确）：Tree 分支的选中移动随投影落覆盖层
-    pub fn scroll_target_up(&mut self, name: &str, n: usize) {
+    pub fn scroll_target_up(&mut self, sink: u64, name: &str, n: usize) {
         self.last_error = None;
         if matches!(self.components.get(name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(name);
-            let (new_id, new_idx) = match self.components.get(name) {
+            let new_id = match self.components.get(name) {
                 Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
-                    let ni = sel_idx.saturating_sub(n);
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(sel_idx.saturating_sub(n)).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: name.to_string(), id: new_id,
+            });
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
@@ -517,18 +540,20 @@ impl Engine {
         }
     }
 
-    pub fn scroll_target_down(&mut self, name: &str, n: usize) {
+    pub fn scroll_target_down(&mut self, sink: u64, name: &str, n: usize) {
         self.last_error = None;
         if matches!(self.components.get(name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(name);
-            let (new_id, new_idx) = match self.components.get(name) {
+            let new_id = match self.components.get(name) {
                 Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
                     let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
-                    (t.visible_ids.get(ni).cloned().or(sel_id), ni)
+                    t.visible_ids.get(ni).cloned().or(sel_id)
                 }
-                _ => (sel_id, sel_idx),
+                _ => sel_id,
             };
-            self.set_tree_selection(name, new_id, new_idx);
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: name.to_string(), id: new_id,
+            });
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
@@ -547,6 +572,7 @@ impl Engine {
     /// content_h 来自本帧 all_rects（非存储），与旧语义同源。
     pub fn scroll_half_page(
         &mut self,
+        sink: u64,
         up: bool,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
     ) {
@@ -574,7 +600,7 @@ impl Engine {
 
         // 【P8】基准行取本端生效选中（components 借用前取，避免借用交叉）；选中随投影写覆盖层
         let (_, eff_sel_idx) = self.tree_selection_of(&focused_name);
-        let mut new_sel: Option<(Option<String>, usize)> = None;
+        let mut new_sel: Option<Option<String>> = None;
         let mut new_tree_v: Option<usize> = None;
         if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
             let len = t.visible_ids.len();
@@ -593,7 +619,7 @@ impl Engine {
                 old_tree_v.saturating_add(half).min(max_offset)
             };
 
-            new_sel = Some((Some(t.visible_ids[new_idx].clone()), new_idx));
+            new_sel = Some(Some(t.visible_ids[new_idx].clone()));
             // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
             new_tree_v = Some(crate::ui::calc_scroll_offset(new_idx, len, content_h, candidate));
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
@@ -608,8 +634,10 @@ impl Engine {
             return;
         }
 
-        if let Some((nid, nidx)) = new_sel {
-            self.set_tree_selection(&focused_name, nid, nidx);
+        if let Some(nid) = new_sel {
+            self.apply_selection(SelectionIntent::Write {
+                sink, tree: focused_name.clone(), id: nid,
+            });
         }
         if let Some(nv) = new_tree_v {
             self.set_tree_v_scroll(&focused_name, nv);

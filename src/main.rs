@@ -458,10 +458,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             for key_event in &key_events {
-                if engine.handle_key_event(key_event, &all_rects, columns, rows) { break 'main_loop; }
+                // 【R3】事件 origin = 本地 sink；选中写入按它落端，不依赖 sinks.active
+                if engine.handle_key_event(sink.sink_id(), key_event, &all_rects, columns, rows) { break 'main_loop; }
             }
             for mouse_event in &mouse_events {
-                engine.handle_mouse_event(mouse_event, &all_rects, columns, rows, scroll_step, layout_changed);
+                engine.handle_mouse_event(sink.sink_id(), mouse_event, &all_rects, columns, rows, scroll_step, layout_changed);
             }
         }
 
@@ -881,7 +882,8 @@ fn daemon_sink_pass(
     // 【P10/E】按键来源端记账：非静默绑定据此路由 RUN 帧（0 = 本地键盘/void）
     engine.active_key_source = sid;
     for k in pending_keys.drain(..) {
-        if engine.handle_key_event(&k, &all_rects, cols_x, rows_x) {
+        // 【R3】事件 origin = 该投影的 sid
+        if engine.handle_key_event(sid, &k, &all_rects, cols_x, rows_x) {
             // 【P12b】提前退出路径也要换回分区（配对纪律；下次 pass 的防御 stash 同样兜底）
             engine.stash_tree_partitions();
             return Ok(true);
@@ -898,7 +900,7 @@ fn daemon_sink_pass(
     } else {
         engine.active_key_source = sid; // 【P10/E】鼠标来源端记账（click_to_fire 等信号绑定同路由）
         for m in pending_mice.drain(..) {
-            engine.handle_mouse_event(&m, &all_rects, cols_x, rows_x, scroll_step, false);
+            engine.handle_mouse_event(sid, &m, &all_rects, cols_x, rows_x, scroll_step, false);
             if engine.drag.resize_target.is_some() && engine.drag.owner_sid.is_none() {
                 engine.drag.owner_sid = Some(sid); // 【P4】首个 Down 落地 = drag 归属端
             }

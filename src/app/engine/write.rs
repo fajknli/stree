@@ -41,10 +41,14 @@
 // pending_selection_changed、不发信号、不触发 View 刷新。这些由调用点（用户
 // 路径）或事务编排函数（IPC 路径）按返回的 dirty 落地。
 //
-// 【临时】骨架尚无生产调用点（附录 B 的写入点收编是阶段 1 的后续切片），二进制
-// crate 里 pub 不豁免 dead_code。接入第一个生产调用点时删除下面这行。
+// 【用户路径已接入】附录 B 的 S1–S14 与鼠标点选经 Write 落地，sink 来自事件
+// origin 参数链（handle_key_event / handle_mouse_event → 导航函数）。operator
+// 路径（S15–S26）仍走 data_loader 的既有代码，待事务层（R5）收编。
+//
+// 【临时】Broadcast / Seed / Revalidate 与 BroadcastScope::ClientKey 由事务层构造，
+// 目前只有 Write 有生产调用点，所以这两个类型上各挂了一条 allow(dead_code)。
+// 事务层（R5）落地、这些变体有了生产调用点时，删除那两条。
 // ============================================================================
-#![allow(dead_code)]
 
 use crate::app::tree::{TreePartition, TreeState};
 use crate::app::{Component, Engine};
@@ -53,6 +57,7 @@ use crate::app::{Component, Engine};
 pub type ComponentKey = String;
 
 /// Broadcast 的作用域（R2）。
+#[allow(dead_code)] // 【临时】见文件头：事务层（R5）落地时删除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BroadcastScope {
     /// 全部在线端，并同步蓝本种子。
@@ -66,6 +71,7 @@ pub enum BroadcastScope {
 /// id / target 一律是绝对 id，不接受 idx：selected_idx 是 visible_ids 里的位置，
 /// 属派生缓存，由 apply 内部维护；相对操作（上移 / 下移）在调用点换算成绝对 id。
 /// None = 显式空选（沿用 P8 两态契约：覆盖层有键但值为 None = 本端明确不选）。
+#[allow(dead_code)] // 【临时】见文件头：事务层（R5）落地时删除
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionIntent {
     /// 本端交互态写入（user）。sink 来自事件 origin 参数链（R3）。
