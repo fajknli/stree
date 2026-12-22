@@ -20,9 +20,9 @@
 
 use std::collections::HashMap;
 
-use crate::app::engine::write::{ApplyResult, BroadcastScope, SelectionIntent};
+use crate::app::engine::write::{ApplyResult, BroadcastScope, FocusIntent, ScrollAxis, ScrollIntent, SelectionIntent};
 use crate::app::view::{ViewContent, ViewSlot};
-use crate::app::{Component, Engine, EngineConfig, InternalCommand, parse_component_prefixes, parse_view_tree_prefixes};
+use crate::app::{Component, Engine, EngineConfig, Focus, InternalCommand, parse_component_prefixes, parse_view_tree_prefixes};
 use crate::config::BindConfig;
 use crate::layout::{BorderStyle, WindowRect, WindowSize};
 use crate::protocol::{Dataset, Entity, Relation};
@@ -154,11 +154,11 @@ fn tree_scroll_isolated_per_sink() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], Dataset::new());
 
     assert_eq!(engine.tree_v_scroll_of("T"), 0); // 无记录 = 0（等价旧字段初值）
-    engine.set_tree_v_scroll("T", 5);
+    engine.apply_scroll(ScrollIntent::Write { sink: 0, target: "T".to_string(), axis: ScrollAxis::TreeV, position: 5 });
 
     engine.sinks.active = 1; // 切到另一端：演示态互不可见
     assert_eq!(engine.tree_v_scroll_of("T"), 0);
-    engine.set_tree_v_scroll("T", 7);
+    engine.apply_scroll(ScrollIntent::Write { sink: 1, target: "T".to_string(), axis: ScrollAxis::TreeV, position: 7 });
 
     engine.sinks.active = 0; // 切回：原端的滚动原样保留
     assert_eq!(engine.tree_v_scroll_of("T"), 5);
@@ -280,7 +280,7 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("line\n".repeat(100)), ..Default::default() },
     );
-    engine.set_view_scroll("V", 120);
+    engine.apply_scroll(ScrollIntent::Write { sink: 0, target: "V".to_string(), axis: ScrollAxis::ViewV, position: 120 });
     engine.update_view_rects(HashMap::from([("V".to_string(), (10, 80, 24))]));
     assert_eq!(engine.view_scroll_of("V"), 90);
 
@@ -290,7 +290,7 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("x\n".repeat(5)), ..Default::default() },
     );
-    engine.set_view_scroll("V", 120);
+    engine.apply_scroll(ScrollIntent::Write { sink: 1, target: "V".to_string(), axis: ScrollAxis::ViewV, position: 120 });
     engine.update_view_rects(HashMap::from([("V".to_string(), (10, 80, 24))]));
     assert_eq!(engine.view_scroll_of("V"), 0);
 
@@ -1102,4 +1102,182 @@ fn empty_data_plane_zeroes_the_row_and_navigation_resumes_after_refill() {
 
     engine.move_down(0);
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("b"), 1));
+}
+
+// ---------------------------------------------------------------------------
+// 焦点值域（FocusIntent，附录 B 的 F1–F6）与滚动值域（ScrollIntent，C1–C11）
+// ---------------------------------------------------------------------------
+
+/// 两窗格：A 是树，B 是视图。
+fn two_pane_engine() -> Engine {
+    make_engine(&["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a", "b", "c"]))
+}
+
+/// 指定端的焦点覆盖（None = 跟随全局焦点）。
+fn focus_of_sink(engine: &Engine, sink: u64) -> Option<String> {
+    engine.sinks.states.get(&sink).and_then(|p| p.focused.clone())
+}
+
+/// 【R3 / I8】本端焦点写到事件 origin 端；全局焦点与其他端不动。
+#[test]
+fn focus_write_lands_on_the_event_origin_sink() {
+    let mut engine = two_pane_engine();
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 2; // 正在给端 2 渲染，操作来自端 1
+
+    engine.set_focus_for_sink(1, "B");
+
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B"));
+    assert_eq!(focus_of_sink(&engine, 2), None);
+    assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
+    assert!(engine.dirty_components.contains("B"));
+
+    // 本端清空（Tab 找不到可聚焦项时的写入形态）
+    let r = engine.apply_focus(FocusIntent::Write { sink: 1, target: None });
+    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec![] });
+    assert_eq!(focus_of_sink(&engine, 1), None);
+}
+
+/// operator 焦点（F2 / F5）：写全局焦点，并让每一个在线端都指向目标；
+/// 焦点历史与 blur 挂起保留原行为。
+#[test]
+fn operator_focus_reaches_every_sink() {
+    let mut engine = two_pane_engine();
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, None);
+    engine.set_focus_for_sink(1, "B"); // 端 1 自己选了 B
+
+    engine.set_focus("A");
+
+    assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
+    assert_eq!(focus_of_sink(&engine, 0).as_deref(), Some("A"));
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("A")); // 不再只清「当前活动端」
+    assert_eq!(engine.focus_history, Vec::<String>::new());
+    assert_eq!(engine.pending_blur, None); // 全局焦点本来就是 A
+    assert!(engine.dirty_components.contains("A"));
+
+    engine.set_focus("B");
+    assert_eq!(engine.focus.current, Focus::Component("B".to_string()));
+    assert_eq!(engine.focus_history, vec!["A".to_string()]);
+    assert_eq!(engine.pending_blur.as_deref(), Some("A"));
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B"));
+
+    engine.set_focus("A"); // 聚焦的是树：挂起一次选中变化广播
+    assert_eq!(engine.pending_selection_changed.as_deref(), Some("A"));
+    assert_eq!(engine.focus_history, vec!["A".to_string(), "B".to_string()]);
+}
+
+/// 布局变化后的焦点校验（F6）：指向已隐藏层的覆盖回到全局焦点，其余保持。
+#[test]
+fn focus_revalidate_returns_overlays_in_hidden_layers_to_the_global_focus() {
+    let mut engine = make_engine(
+        &["horizontal(area(50%):A, area(50%):B)", "@(10,5) area(20,10):Popup"],
+        &["A"],
+        &["B", "Popup"],
+        dataset_of(&["a", "b", "c"]),
+    );
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.set_layout_visible("Popup", false); // 全局焦点不在这一层：没有恢复动作
+    engine.apply_focus(FocusIntent::Write { sink: 1, target: Some("Popup".to_string()) });
+    engine.apply_focus(FocusIntent::Write { sink: 2, target: Some("B".to_string()) });
+
+    let r = engine.apply_focus(FocusIntent::Revalidate);
+
+    assert_eq!(r, ApplyResult { applied: 0, revalidated: 1, seeded: 1, dirty: vec!["Popup".to_string()] });
+    assert_eq!(focus_of_sink(&engine, 1), None); // 回到全局焦点 A
+    assert_eq!(focus_of_sink(&engine, 2).as_deref(), Some("B"));
+    assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
+}
+
+/// 经图层显隐事务：全局焦点不在被隐藏的层里时，其他端指向该层的覆盖由校验收回。
+#[test]
+fn hiding_a_layer_clears_other_sinks_focus_inside_it() {
+    let mut engine = make_engine(
+        &["horizontal(area(50%):A, area(50%):B)", "@(10,5) area(20,10):Popup"],
+        &["A"],
+        &["B", "Popup"],
+        dataset_of(&["a", "b", "c"]),
+    );
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.set_focus_for_sink(1, "Popup"); // 端 1 自己进了浮层
+
+    engine.set_layout_visible("Popup", false);
+
+    assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
+    assert_eq!(focus_of_sink(&engine, 1), None);
+}
+
+/// 【R3 / I8】滚动写到 sink 参数指定的端、target 组件、axis 轴对应的槽。
+#[test]
+fn scroll_write_lands_in_the_named_sinks_slot() {
+    let mut engine = two_pane_engine();
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 2; // 正在给端 2 渲染，操作来自端 1
+
+    let write = |engine: &mut Engine, target: &str, axis: ScrollAxis, position: usize| {
+        engine.apply_scroll(ScrollIntent::Write { sink: 1, target: target.to_string(), axis, position })
+    };
+    assert_eq!(
+        write(&mut engine, "A", ScrollAxis::TreeV, 3),
+        ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec!["A".to_string()] }
+    );
+    write(&mut engine, "B", ScrollAxis::ViewV, 4);
+    write(&mut engine, "A", ScrollAxis::TreeH, 5);
+    write(&mut engine, "B", ScrollAxis::ViewH, 6);
+
+    let p = &engine.sinks.states[&1];
+    assert_eq!(p.tree_v_scroll["A"], 3);
+    assert_eq!(p.view_scroll["B"], 4);
+    assert_eq!(p.tree_h_scroll["A"], 5);
+    assert_eq!(p.view_h_scroll["B"], 6);
+    let q = &engine.sinks.states[&2];
+    assert!(q.tree_v_scroll.is_empty() && q.view_scroll.is_empty() && q.tree_h_scroll.is_empty() && q.view_h_scroll.is_empty());
+    assert_eq!(engine.tree_v_scroll_of("A"), 0); // 当前活动端（端 2）不受影响
+}
+
+/// 视图滚动：写入事件 origin 端的视口，另一端的视口不动。
+#[test]
+fn view_scroll_moves_only_the_origin_sinks_viewport() {
+    let mut engine = two_pane_engine();
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    for sid in [1u64, 2] {
+        let p = engine.sinks.states.entry(sid).or_default();
+        p.view_data.insert("B".to_string(), ViewSlot { content: ViewContent::Text("l\n".repeat(100)), ..Default::default() });
+        p.view_rect.insert("B".to_string(), (40, 10));
+    }
+    engine.set_focus_for_sink(1, "B");
+    engine.sinks.active = 1; // 读端 1 的焦点与内容，写端 2 的视口
+
+    engine.move_down(2);
+    assert_eq!(engine.sinks.states[&2].view_scroll["B"], 1);
+    engine.jump_to_bottom(2);
+    assert_eq!(engine.sinks.states[&2].view_scroll["B"], 90);
+    assert!(!engine.sinks.states[&1].view_scroll.contains_key("B"));
+}
+
+/// 端到端：Tab 键把事件 origin 端的焦点移到下一个可聚焦组件，其他端不动。
+#[test]
+fn tab_key_moves_focus_on_the_origin_sink() {
+    let mut engine = make_engine_with_binds(
+        &["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a"]), &["tab=__TAB__"],
+    );
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.sinks.active = 2; // 正在给端 2 渲染，按键来自端 1
+    let rects = Vec::new();
+
+    engine.handle_key_event(1, &key(KeyCode::Tab), &rects, 80, 24);
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B")); // 全局焦点 A 的下一个
+    assert_eq!(focus_of_sink(&engine, 2), None);
+    assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
+
+    engine.sinks.active = 1; // 现在轮到端 2 按键：从端 1 的生效焦点 B 继续
+    engine.handle_key_event(2, &key(KeyCode::Tab), &rects, 80, 24);
+    assert_eq!(focus_of_sink(&engine, 2).as_deref(), Some("A"));
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B"));
 }

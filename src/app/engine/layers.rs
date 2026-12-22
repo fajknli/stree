@@ -21,6 +21,7 @@
 
 use crate::app::{Engine, Focus};
 use crate::app::engine::layout::LayoutEngine;
+use crate::app::engine::write::FocusIntent;
 
 impl Engine {
     // 【新增】提取的统一图层应用逻辑
@@ -78,6 +79,10 @@ impl Engine {
                 }
             }
         }
+
+        // 【附录 B 的 F6】布局变化后的焦点校验：各端覆盖若已不在任何可见层里，回到全局焦点。
+        // 上面的恢复逻辑只处理全局焦点；其他端的覆盖可能仍指向刚被隐藏的层。
+        self.apply_focus(FocusIntent::Revalidate);
 
         self.mark_all_dirty();
         self.needs_relayout = true;

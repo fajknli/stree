@@ -1,5 +1,5 @@
 // src/app/event_handler.rs
-use crate::app::engine::write::SelectionIntent;
+use crate::app::engine::write::{FocusIntent, SelectionIntent};
 use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
 use crate::layout::{WindowRect, BorderStyle};
@@ -67,7 +67,7 @@ impl Engine {
                     InternalCommand::Esc => {
                         self.handle_esc_action(sink, all_rects, columns, rows);
                     }
-                    InternalCommand::Tab => self.handle_tab(columns, rows),
+                    InternalCommand::Tab => self.handle_tab(sink, columns, rows),
                     InternalCommand::Expand => self.toggle_expand(sink),
                     InternalCommand::Up => self.move_up(sink),
                     InternalCommand::Down => self.move_down(sink),
@@ -90,15 +90,15 @@ impl Engine {
                     InternalCommand::ToggleLayout(name) => self.toggle_layout_visible(&name),
                     InternalCommand::ShowLayout(name) => self.set_layout_visible(&name, true),
                     InternalCommand::HideLayout(name) => self.set_layout_visible(&name, false),
-                    InternalCommand::ScrollLeft => self.scroll_left(),
-                    InternalCommand::ScrollRight => self.scroll_right(),
+                    InternalCommand::ScrollLeft => self.scroll_left(sink),
+                    InternalCommand::ScrollRight => self.scroll_right(sink),
                     InternalCommand::ScrollHalfUp => self.scroll_half_page(sink, true, all_rects),
                     InternalCommand::ScrollHalfDown => self.scroll_half_page(sink, false, all_rects),
-                    InternalCommand::CycleLayer => self.cycle_layer(all_rects),
-                    InternalCommand::FocusLeft => self.focus_direction("left", all_rects),
-                    InternalCommand::FocusRight => self.focus_direction("right", all_rects),
-                    InternalCommand::FocusUp => self.focus_direction("up", all_rects),
-                    InternalCommand::FocusDown => self.focus_direction("down", all_rects),
+                    InternalCommand::CycleLayer => self.cycle_layer(sink, all_rects),
+                    InternalCommand::FocusLeft => self.focus_direction(sink, "left", all_rects),
+                    InternalCommand::FocusRight => self.focus_direction(sink, "right", all_rects),
+                    InternalCommand::FocusUp => self.focus_direction(sink, "up", all_rects),
+                    InternalCommand::FocusDown => self.focus_direction(sink, "down", all_rects),
                     InternalCommand::CloseOverlay(name) => self.close_overlay(&name),
                     InternalCommand::CloseTopOverlay => self.close_top_overlay(),
                     InternalCommand::Noop => { /* 什么都不做，成功吞掉按键！ */ }
@@ -176,7 +176,7 @@ impl Engine {
 
         // 1. 悬停获取焦点
         if matches!(mouse_event.kind, MouseEventKind::Moved) {
-            if self.handle_mouse_hover(mouse_event, &sorted_rects, layout_changed, columns, rows) {
+            if self.handle_mouse_hover(sink, mouse_event, &sorted_rects, layout_changed, columns, rows) {
                 return;
             }
         }
@@ -220,8 +220,8 @@ impl Engine {
             hit_floating_inside = inside;
 
             if let Some((win_name, edge_mask, init_x, init_y, w, h)) = edge_hit {
-                // 【P7】点击归属本端：焦点写入本投影覆盖层（原直写全局 focus.current）
-                self.pvs_mut().focused = Some(win_name.clone());
+                // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
+                self.apply_focus(FocusIntent::Write { sink, target: Some(win_name.clone()) });
                 self.mark_dirty(&win_name);
 
                 self.drag.resize_target = Some(crate::app::DragTarget::ResizeFloating(win_name.clone(), edge_mask));
@@ -270,8 +270,8 @@ impl Engine {
                     let neighbor_id = edge.neighbor_id.clone();
                     let dir = edge.direction;
 
-                    // 【P7】点击归属本端：焦点写入本投影覆盖层（原直写全局 focus.current）
-                    self.pvs_mut().focused = Some(primary_id.clone());
+                    // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
+                    self.apply_focus(FocusIntent::Write { sink, target: Some(primary_id.clone()) });
                     self.mark_dirty(&primary_id);
 
                     let r1 = self.layout.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
@@ -586,7 +586,7 @@ impl Engine {
                     // 各写一层，出现"TAB 视觉切了数据面不切 / 点击数据面切了视觉不切"的双源倒挂。
                     // 变化判定改读本端生效焦点（覆盖层存在时旧的全局比较会漏判变化）。
                     let old_eff = self.effective_focused_view();
-                    self.set_focus_for_active_sink(name);
+                    self.set_focus_for_sink(sink, name);
 
                     if old_eff.as_deref() != Some(name.as_str()) {
                         if let Some(old_name) = &old_eff {
@@ -713,6 +713,7 @@ impl Engine {
     /// 处理鼠标悬停获取焦点的逻辑
     fn handle_mouse_hover(
         &mut self,
+        sink: u64,
         mouse_event: &MouseEvent,
         sorted_rects: &[&(WindowRect, String, BorderStyle, usize)],
         layout_changed: bool,
@@ -732,7 +733,7 @@ impl Engine {
                 // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）
                 if self.effective_focused_view().as_deref() != Some(name.as_str()) {
                     let old_eff = self.effective_focused_view();
-                    self.set_focus_for_active_sink(name);
+                    self.set_focus_for_sink(sink, name);
 
                     if let Some(old_name) = &old_eff {
                         self.mark_dirty(old_name);

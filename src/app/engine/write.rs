@@ -52,8 +52,9 @@
 // 现在任何一次重校验都会补上，带分区的端刚附着时不再读到一个不在其分区里的选中。
 // ============================================================================
 
+use crate::app::engine::layout::LayoutEngine;
 use crate::app::tree::{TreePartition, TreeState};
-use crate::app::{Component, Engine};
+use crate::app::{Component, Engine, Focus};
 
 /// ApplyResult.dirty 的元素类型：组件名。
 pub type ComponentKey = String;
@@ -61,9 +62,9 @@ pub type ComponentKey = String;
 /// Broadcast 的作用域（R2）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BroadcastScope {
-    /// 全部在线端，并同步蓝本种子。
+    /// 全部在线端；该值域若有全局层（选中的蓝本种子、焦点的全局焦点），一并同步。
     All,
-    /// 仅该 client_key 的在线端：不触碰无关端，也不触碰蓝本种子。
+    /// 仅该 client_key 的在线端：不触碰无关端，也不触碰全局层。
     ClientKey(String),
 }
 
@@ -87,6 +88,37 @@ pub enum SelectionIntent {
     /// 不触碰种子本身。数据更新后调用前，事务须已按新蓝本重解析种子
     /// （apply_data_update 的固定次序）。
     Revalidate { tree: String },
+}
+
+/// 焦点值域的意图（§3.4 裁剪表：Write / Broadcast / Revalidate，无 Seed）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusIntent {
+    /// 本端焦点写入（Tab / 方向键 / 图层循环 / 鼠标）：写事件 origin 端的覆盖层，
+    /// 全局焦点与其他端不动。不做可聚焦性校验，由调用方把关。
+    Write { sink: u64, target: Option<String> },
+    /// operator 的焦点意图（图层显隐后的聚焦与恢复）：scope: All 时写全局焦点，并让
+    /// 作用域内每个端都指向目标（原实现只清「当前活动端」的覆盖，附录 B 的 F2 判为 bug）；
+    /// ClientKey 只写该 client_key 的端，不动全局焦点。
+    /// 焦点历史与 blur 挂起不属于值写入，由调用方（set_focus）处理。
+    Broadcast { target: String, scope: BroadcastScope },
+    /// 布局变化后的焦点校验：各端的焦点若已不在任何可见层里，回到全局焦点。
+    /// 跟随全局焦点的端不在此处理（全局焦点由图层显隐的恢复逻辑负责）。
+    Revalidate,
+}
+
+/// 滚动轴。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAxis {
+    TreeV,
+    ViewV,
+    TreeH,
+    ViewH,
+}
+
+/// 滚动值域的意图（§3.4 裁剪表：只有 Write —— 滚动纯 per-sink，无全局层）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScrollIntent {
+    Write { sink: u64, target: String, axis: ScrollAxis, position: usize },
 }
 
 /// 一次 apply 的正向验收面。三个计数是解析链三个出口各走了多少端（只计端，
@@ -376,5 +408,75 @@ impl Engine {
             result.dirty.push(tree.to_string());
         }
         result
+    }
+    // ================= 焦点值域 =================
+
+    /// 焦点值域的写入入口。
+    pub fn apply_focus(&mut self, intent: FocusIntent) -> ApplyResult {
+        match intent {
+            FocusIntent::Write { sink, target } => {
+                self.sinks.states.entry(sink).or_default().focused = target.clone();
+                let mut result = ApplyResult { applied: 1, ..Default::default() };
+                if let Some(name) = target {
+                    result.dirty.push(name);
+                }
+                result
+            }
+            FocusIntent::Broadcast { target, scope } => {
+                let mut result = ApplyResult::default();
+                // 与原 set_focus 同款防线：绝不聚焦 StatusBar / nofocus
+                if self.is_unfocusable(&target) {
+                    return result;
+                }
+                if scope == BroadcastScope::All {
+                    self.focus.current = Focus::Component(target.clone());
+                }
+                let sids = self.sinks_in_scope(&scope);
+                for sid in &sids {
+                    self.sinks.states.get_mut(sid).expect("作用域内的端必有投影态").focused = Some(target.clone());
+                }
+                result.applied = sids.len();
+                result.dirty.push(target);
+                result
+            }
+            FocusIntent::Revalidate => {
+                let mut result = ApplyResult::default();
+                let sids = self.sinks_in_scope(&BroadcastScope::All);
+                for sid in sids {
+                    let Some(name) = self.sinks.states.get(&sid).and_then(|p| p.focused.clone()) else {
+                        continue;
+                    };
+                    if self.focus_target_visible(&name) {
+                        result.revalidated += 1;
+                    } else {
+                        self.sinks.states.get_mut(&sid).expect("作用域内的端必有投影态").focused = None;
+                        result.seeded += 1;
+                        result.dirty.push(name);
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /// 焦点目标当前是否可见：位于某个可见层里。
+    fn focus_target_visible(&self, name: &str) -> bool {
+        self.layout.layout_layers.iter()
+            .any(|l| l.visible && LayoutEngine::layout_contains_window(l, name))
+    }
+
+    // ================= 滚动值域 =================
+
+    /// 滚动值域的写入入口：position 落到 sink 端、target 组件、axis 轴对应的槽。
+    pub fn apply_scroll(&mut self, intent: ScrollIntent) -> ApplyResult {
+        let ScrollIntent::Write { sink, target, axis, position } = intent;
+        let p = self.sinks.states.entry(sink).or_default();
+        match axis {
+            ScrollAxis::TreeV => { p.tree_v_scroll.insert(target.clone(), position); }
+            ScrollAxis::ViewV => { p.view_scroll.insert(target.clone(), position); }
+            ScrollAxis::TreeH => { p.tree_h_scroll.insert(target.clone(), position); }
+            ScrollAxis::ViewH => { p.view_h_scroll.insert(target.clone(), position); }
+        }
+        ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec![target] }
     }
 }

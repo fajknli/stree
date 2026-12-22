@@ -1,4 +1,4 @@
-use crate::app::engine::write::SelectionIntent;
+use crate::app::engine::write::{BroadcastScope, FocusIntent, ScrollAxis, ScrollIntent, SelectionIntent};
 use crate::app::{Engine, Component, Focus};
 use crate::layout::{WindowRect, BorderStyle, LayoutNode};
 use std::collections::HashSet;
@@ -34,15 +34,14 @@ impl Engine {
                 self.pending_blur = Some(old.clone());
             }
         }
-        self.focus.current = Focus::Component(name.to_string());
-        // 【P7→P11】operator 覆盖生效（@focus / 图层显隐自动聚焦 / 焦点恢复）：只清"当前
-        // 操作端"（active_sink）的本地焦点覆盖。原实现清所有投影 —— 共享会话（screen -x
-        // 模型）里 A 端刚 TAB/点击选好的焦点，会被 B 端按 f/z/' 开关浮层时的 set_focus
-        // 一并抹掉（跨端焦点抢夺）。前台单端行为逐位不变：唯一端覆盖被清 → 回到全局焦点，
-        // 与旧语义一致。
-        if let Some(p) = self.sinks.states.get_mut(&self.sinks.active) {
-            p.focused = None;
-        }
+        // 【R5 / 附录 B 的 F2】operator 焦点经动词代数广播：写全局焦点，并让全部在线端
+        // 都指向目标。原实现只清「当前活动端」的本地焦点覆盖（P11：避免跨端焦点抢夺），
+        // 设计文档将其判为 bug 并要求改为 scope: All —— 其他端的覆盖若不被更新，会继续
+        // 指向已被全局焦点变化甩下的组件。
+        self.apply_focus(FocusIntent::Broadcast {
+            target: name.to_string(),
+            scope: BroadcastScope::All,
+        });
         self.mark_dirty(name);
 
         // 【防线】如果聚焦的是 Tree，挂起一次选中变化广播，刷新 View
@@ -73,14 +72,14 @@ impl Engine {
         }
     }
 
-    /// 【P7】本端焦点写入（本端的 Tab/方向键/图层循环）：只动本投影的覆盖层，
-    /// 全局层与其它投影不动 —— 双端各自聚焦各自窗格，互不抢焦点框。
+    /// 【P7 / R3】本端焦点写入（本端的 Tab/方向键/图层循环/鼠标）：只动事件 origin 端的
+    /// 覆盖层，全局层与其它投影不动 —— 双端各自聚焦各自窗格，互不抢焦点框。
     /// 保留 set_focus 的可见副作用（脏标记/状态栏/树选广播），跳过全局历史与 blur。
-    pub fn set_focus_for_active_sink(&mut self, name: &str) {
+    pub fn set_focus_for_sink(&mut self, sink: u64, name: &str) {
         // 与 set_focus 同款防线：绝不聚焦 StatusBar / nofocus
         if self.is_unfocusable(name) { return; }
 
-        self.pvs_mut().focused = Some(name.to_string());
+        self.apply_focus(FocusIntent::Write { sink, target: Some(name.to_string()) });
         self.mark_dirty(name);
 
         // 【P10】不再挂起选中变化广播（原与 set_focus 同款）：本端焦点切换（TAB/图层循环）
@@ -94,7 +93,7 @@ impl Engine {
         }
     }
 
-    pub fn handle_tab(&mut self, term_width: u16, term_height: u16) {
+    pub fn handle_tab(&mut self, sink: u64, term_width: u16, term_height: u16) {
         self.last_error = None;
 
         let mut visible_names = HashSet::new();
@@ -111,7 +110,7 @@ impl Engine {
 
         names.sort();
 
-        if names.is_empty() { self.pvs_mut().focused = None; return; }
+        if names.is_empty() { self.apply_focus(FocusIntent::Write { sink, target: None }); return; }
         // 【P7】Tab 是本端导航：从本端生效焦点起循环，写入本投影覆盖层
         let current_idx = match self.effective_focused_view() {
             Some(name) => names.iter().position(|n| n == &name).unwrap_or(0),
@@ -119,7 +118,7 @@ impl Engine {
         };
         let next_idx = (current_idx + 1) % names.len();
         let next_name = names[next_idx].clone();
-        self.set_focus_for_active_sink(&next_name);
+        self.set_focus_for_sink(sink, &next_name);
 
         let should_emit_focus = if let Some(Component::Tree(t)) = self.components.get(&next_name) {
             t.focus_to_fire
@@ -133,7 +132,7 @@ impl Engine {
     }
 
     // Z 轴图层切换
-    pub fn cycle_layer(&mut self, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
+    pub fn cycle_layer(&mut self, sink: u64, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
         let visible_layers: Vec<usize> = self.layout.layout_layers.iter()
             .filter(|l| l.visible)
             .map(|l| l.z_index)
@@ -168,12 +167,12 @@ impl Engine {
         }
 
         if let Some(name) = next_name {
-            self.set_focus_for_active_sink(&name); // set_focus_for_active_sink 内部会拦截 StatusBar
+            self.set_focus_for_sink(sink, &name); // set_focus_for_sink 内部会拦截 StatusBar
         }
     }
 
     // 带空间记忆的方向切换
-    pub fn focus_direction(&mut self, dir: &str, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
+    pub fn focus_direction(&mut self, sink: u64, dir: &str, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
         // 【P7】方向切换是本端导航：读本端生效焦点；无焦点时 recover 走全局历史（operator 层恢复）
         let current_name = match self.effective_focused_view() {
             Some(n) => n,
@@ -245,7 +244,7 @@ impl Engine {
         });
 
         let next_name = candidates[0].0.clone();
-        self.set_focus_for_active_sink(&next_name);
+        self.set_focus_for_sink(sink, &next_name);
     }
 
     fn recover_focus(&mut self, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
@@ -321,7 +320,7 @@ impl Engine {
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】视图滚动随投影（per-sink 演示态，原 ViewState.scroll_offset）
             let cur = self.view_scroll_of(&focused_name);
-            self.set_view_scroll(&focused_name, cur.saturating_sub(1));
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: cur.saturating_sub(1) });
             self.mark_dirty(&focused_name);
         }
     }
@@ -349,7 +348,7 @@ impl Engine {
             let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
             let cur = self.view_scroll_of(&focused_name);
-            self.set_view_scroll(&focused_name, (cur + 1).min(total.saturating_sub(rect_h as usize)));
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: (cur + 1).min(total.saturating_sub(rect_h as usize)) });
             self.mark_dirty(&focused_name);
         }
     }
@@ -371,7 +370,7 @@ impl Engine {
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
-            self.set_view_scroll(&focused_name, 0);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: 0 });
             self.mark_dirty(&focused_name);
         }
     }
@@ -396,7 +395,7 @@ impl Engine {
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
-            self.set_view_scroll(&focused_name, total.saturating_sub(rect_h as usize));
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: total.saturating_sub(rect_h as usize) });
             self.mark_dirty(&focused_name);
         }
     }
@@ -433,7 +432,7 @@ impl Engine {
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
             let cur = self.view_scroll_of(&focused_name);
-            self.set_view_scroll(&focused_name, cur.saturating_sub(n));
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: cur.saturating_sub(n) });
             self.mark_dirty(&focused_name);
         }
     }
@@ -460,7 +459,7 @@ impl Engine {
             let total = self.view_content_lines(&focused_name);
             let (_, rect_h) = self.view_rect_of(&focused_name);
             let cur = self.view_scroll_of(&focused_name);
-            self.set_view_scroll(&focused_name, (cur + n).min(total.saturating_sub(rect_h as usize)));
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: (cur + n).min(total.saturating_sub(rect_h as usize)) });
             self.mark_dirty(&focused_name);
         }
     }
@@ -514,7 +513,7 @@ impl Engine {
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
             let cur = self.view_scroll_of(name);
-            self.set_view_scroll(name, cur.saturating_sub(n));
+            self.apply_scroll(ScrollIntent::Write { sink, target: name.to_string(), axis: ScrollAxis::ViewV, position: cur.saturating_sub(n) });
             self.mark_dirty(name);
         }
     }
@@ -539,7 +538,7 @@ impl Engine {
             let total = self.view_content_lines(name);
             let (_, rect_h) = self.view_rect_of(name);
             let cur = self.view_scroll_of(name);
-            self.set_view_scroll(name, (cur + n).min(total.saturating_sub(rect_h as usize)));
+            self.apply_scroll(ScrollIntent::Write { sink, target: name.to_string(), axis: ScrollAxis::ViewV, position: (cur + n).min(total.saturating_sub(rect_h as usize)) });
             self.mark_dirty(name);
         }
     }
@@ -608,7 +607,7 @@ impl Engine {
                 // 与旧 v.max_offset_for(content_h) 同值：总行数 - content_h（饱和）
                 old_view_v.saturating_add(half).min(view_total.saturating_sub(content_h))
             };
-            self.set_view_scroll(&focused_name, new_v);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewV, position: new_v });
         } else {
             return;
         }
@@ -619,7 +618,7 @@ impl Engine {
             });
         }
         if let Some(nv) = new_tree_v {
-            self.set_tree_v_scroll(&focused_name, nv);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::TreeV, position: nv });
         }
 
         self.mark_dirty(&focused_name);

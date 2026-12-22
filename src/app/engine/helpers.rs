@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use crate::app::{Component, Engine, Focus, InternalCommand};
 use crate::app::tree::TreeState;
+use crate::app::engine::write::{ScrollAxis, ScrollIntent};
 use crate::app::quote_if_needed;
 
 impl Engine {
@@ -58,27 +59,26 @@ impl Engine {
         }
     }
 
-    pub fn scroll_left(&mut self) {
-        // 【P7】焦点读本端生效焦点（本地覆盖 || 全局）；h_scroll 写 per-sink 演示态
+    /// 【R3】水平滚动写事件 origin 端；焦点读本端生效焦点（本地覆盖 || 全局）。
+    pub fn scroll_left(&mut self, sink: u64) {
         let Some(focused_name) = self.effective_focused_view() else { return; };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             let v = self.view_h_scroll_of(&focused_name).saturating_sub(5);
-            self.set_view_h_scroll(&focused_name, v);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });
         } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let v = self.tree_h_scroll_of(&focused_name).saturating_sub(5);
-            self.set_tree_h_scroll(&focused_name, v);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::TreeH, position: v });
         }
     }
 
-    pub fn scroll_right(&mut self) {
-        // 【P7】同 scroll_left：生效焦点 + per-sink 写入
+    pub fn scroll_right(&mut self, sink: u64) {
         let Some(focused_name) = self.effective_focused_view() else { return; };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             let v = self.view_h_scroll_of(&focused_name).saturating_add(5);
-            self.set_view_h_scroll(&focused_name, v);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });
         } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let v = self.tree_h_scroll_of(&focused_name).saturating_add(5);
-            self.set_tree_h_scroll(&focused_name, v);
+            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::TreeH, position: v });
         }
     }
 

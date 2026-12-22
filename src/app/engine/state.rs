@@ -22,19 +22,14 @@
 
 use std::collections::HashMap;
 
-use crate::app::{Component, Engine, ProjectionViewState};
+use crate::app::engine::write::{ScrollAxis, ScrollIntent};
+use crate::app::{Component, Engine};
 
 impl Engine {
     // ================= 【S6】per-sink 演示态存取 =================
-    // 纪律：凡滚动 / 视图矩形读写都走下面几个入口，按 active_sink 落到对应投影。
+    // 纪律：凡视图矩形 / 选中覆盖 / 内容槽的读写都走下面的入口，按 active_sink 落到对应投影。
+    // 滚动值的写入走动词代数（engine/write.rs 的 apply_scroll），本文件只留读取与整批归零。
     // 混合借用时先短借用 components 读逻辑态（total_lines 等），再用 &mut self 辅助方法写 context。
-
-    /// 当前活动投影的可变借用（无条目按默认值建）。
-    /// 【可见性说明】原为 app 模块私有 fn；搬到子模块后标 `pub(in crate::app)`
-    /// 保持"app 模块树内可见"的旧范围 —— data_loader 等兄弟模块如有调用不受影响。
-    pub(in crate::app) fn pvs_mut(&mut self) -> &mut ProjectionViewState {
-        self.sinks.active_pvs_mut()
-    }
 
     /// 【P12a】当前按键来源端的 client_key（attach HELLO 登记；前台/void/旧客户端 → None）。
     /// 静默绑定脚本与信号绑定据此决定持久状态与 IPC 推送落在哪个 per-sink 分区。
@@ -166,13 +161,13 @@ impl Engine {
         }
     }
 
-    pub fn set_tree_v_scroll(&mut self, name: &str, v: usize) {
-        self.pvs_mut().tree_v_scroll.insert(name.to_string(), v);
-    }
-
-    pub fn set_view_scroll(&mut self, name: &str, v: usize) {
-        self.pvs_mut().view_scroll.insert(name.to_string(), v);
-    }
+    // 滚动值的写入已收归动词代数（engine/write.rs 的 apply_scroll）：事件路径按事件
+    // origin 端写，渲染前的滚动重算按当前活动端写（recalc_tree_scroll）。这里不再
+    // 提供按「当前活动端」写滚动的 setter。
+    //
+    // 仍在本文件直接写滚动槽的只有两类，都不是「某个端的意图」：
+    //   * 内容变更后的整批归零（reset_view_scroll_active / _all、reset_view_h_scroll_all）；
+    //   * 派生修正（update_view_rects 按本端槽内容钳制）。
 
     /// 【P7】指定 Tree 在当前活动投影下的 h_scroll（无记录 = 0，等价旧字段初值）
     pub fn tree_h_scroll_of(&self, name: &str) -> usize {
@@ -184,14 +179,6 @@ impl Engine {
     pub fn view_h_scroll_of(&self, name: &str) -> usize {
         self.sinks.get_active()
             .and_then(|p| p.view_h_scroll.get(name)).copied().unwrap_or(0)
-    }
-
-    pub fn set_tree_h_scroll(&mut self, name: &str, v: usize) {
-        self.pvs_mut().tree_h_scroll.insert(name.to_string(), v);
-    }
-
-    pub fn set_view_h_scroll(&mut self, name: &str, v: usize) {
-        self.pvs_mut().view_h_scroll.insert(name.to_string(), v);
     }
 
     /// 【P8】内容变更 → 所有投影该 View 的 h_scroll 归零（与 reset_view_scroll_all 同语义）。
@@ -269,7 +256,13 @@ impl Engine {
             _ => None,
         };
         if let Some(nv) = new_v {
-            self.set_tree_v_scroll(tree_name, nv);
+            // 基准与回写是同一个端（当前活动投影），经动词代数的 Write 落槽。
+            self.apply_scroll(ScrollIntent::Write {
+                sink: self.sinks.active,
+                target: tree_name.to_string(),
+                axis: ScrollAxis::TreeV,
+                position: nv,
+            });
         }
     }
 
