@@ -32,9 +32,8 @@
 // 的存储归属（全局单槽，还是按端）尚待裁定，裁定前不引入 TitleIntent。
 // ============================================================================
 
-use std::collections::HashSet;
 
-use crate::app::engine::write::{ApplyResult, BroadcastScope, SelectionIntent};
+use crate::app::engine::write::{ApplyResult, BroadcastScope, ExpandIntent, SelectionIntent};
 use crate::app::{Component, Engine};
 use crate::ipc::FrameMeta;
 use crate::protocol::Dataset;
@@ -128,22 +127,21 @@ impl Engine {
         Some(dataset)
     }
 
-    /// 蓝本换代（第 1 步）：数据面换入新数据，展开态剔除已不存在的 id（E2），
-    /// 清搜索，重建可见集。选中字段不动，由随后的 Seed 重解析。
+    /// 蓝本换代（第 1 步）：数据面换入新数据；展开态重校验（E2）与清搜索经动词代数
+    /// 的入口落地，重建可见集。选中字段不动，由随后的 Seed 重解析。
     fn swap_blueprint(&mut self, tree: &str, dataset: Dataset) {
         let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
             return;
         };
-        let valid_ids: HashSet<String> = dataset.entity_map.keys().cloned().collect();
         t.dataset = dataset;
         t.root_tree = crate::tree::build_tree(&t.dataset);
-        t.expanded_ids.retain(|id| valid_ids.contains(id));
-        t.search_query = None;
-        t.rebuild_visible_ids();
+        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string() });
+        self.clear_search_after_data_update(tree, None);
     }
 
     /// 分区换代（第 1 步）：首次写入时以当前蓝本播种（数据 + 展开态克隆），
-    /// 此后整体替换该分区的数据面；展开态剔除已不存在的 id（E3）。全局数据面不动。
+    /// 此后整体替换该分区的数据面；展开态重校验（E3）与清搜索经动词代数的入口落地。
+    /// 全局数据面不动。
     fn swap_partition(&mut self, tree: &str, key: &str, dataset: Dataset) {
         let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
             return;
@@ -153,11 +151,10 @@ impl Engine {
             t.sink_partitions.insert(key.to_string(), seed);
         }
         let part = t.sink_partitions.get_mut(key).expect("分区条目刚插入");
-        let valid_ids: HashSet<String> = dataset.entity_map.keys().cloned().collect();
         part.dataset = dataset;
         part.root_tree = crate::tree::build_tree(&part.dataset);
-        part.expanded_ids.retain(|id| valid_ids.contains(id));
-        part.rebuild_visible_ids();
+        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string() });
+        self.clear_search_after_data_update(tree, Some(key));
     }
 
     /// 标题直写（T1 / T2 / T3 共用）：全局单槽 title_override。

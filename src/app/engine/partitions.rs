@@ -10,7 +10,8 @@
 // 渲染/导航/状态栏/emit 载荷照旧读 TreeState 字段 —— 全部自动按分区取数，
 // 代码零改动；无分区端 swap 不发生，逐位走全局旧管线。
 //
-// swap 集合 = 内容可见状态五字段（dataset/root_tree/expanded/visible_ids/depths）；
+// swap 集合 = 内容可见状态六字段（dataset/root_tree/expanded/search_query/visible_ids/depths）；
+// 展开态与搜索词按数据面存放，随分区一起换入换出（写入经动词代数按 origin 端定位数据面）；
 // 选中不进 swap（选中是 per-sid overlay + 全局层，P8 结构，与分区正交）。
 //
 // 配对性纪律（为什么两个方法都必须无条件幂等）：
@@ -34,10 +35,11 @@ impl Engine {
         for (name, comp) in self.components.iter_mut() {
             if let Component::Tree(t) = comp {
                 if let Some(mut part) = t.sink_partitions.remove(&key) {
-                    // 五字段对换：TreeState 拿到分区，part 容器暂存全局内容
+                    // 六字段对换：TreeState 拿到分区，part 容器暂存全局内容
                     std::mem::swap(&mut t.dataset, &mut part.dataset);
                     std::mem::swap(&mut t.root_tree, &mut part.root_tree);
                     std::mem::swap(&mut t.expanded_ids, &mut part.expanded_ids);
+                    std::mem::swap(&mut t.search_query, &mut part.search_query);
                     std::mem::swap(&mut t.visible_ids, &mut part.visible_ids);
                     std::mem::swap(&mut t.visible_depths, &mut part.visible_depths);
                     scratch.insert(name.clone(), part);
@@ -59,6 +61,7 @@ impl Engine {
                 std::mem::swap(&mut t.dataset, &mut part.dataset);
                 std::mem::swap(&mut t.root_tree, &mut part.root_tree);
                 std::mem::swap(&mut t.expanded_ids, &mut part.expanded_ids);
+                std::mem::swap(&mut t.search_query, &mut part.search_query);
                 std::mem::swap(&mut t.visible_ids, &mut part.visible_ids);
                 std::mem::swap(&mut t.visible_depths, &mut part.visible_depths);
                 t.sink_partitions.insert(key.clone(), part);

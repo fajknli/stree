@@ -1,5 +1,5 @@
 // src/app/event_handler.rs
-use crate::app::engine::write::{FocusIntent, SelectionIntent};
+use crate::app::engine::write::{FocusIntent, SearchIntent};
 use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
 use crate::layout::{WindowRect, BorderStyle};
@@ -306,7 +306,7 @@ impl Engine {
             crate::app::input::InputKeyResult::Submitted(text) => {
                 // 移除多余的 & 符号
                 if self.is_search_input(input_name) {
-                    self.apply_search(sink, &text, columns, rows);
+                    self.search_focused_tree(sink, &text, columns, rows);
                 } else {
                     self.submit_input(input_name, &text, columns, rows);
                 }
@@ -322,22 +322,16 @@ impl Engine {
             crate::app::input::InputKeyResult::Cancelled => {
                 self.close_overlay(input_name);
                 if self.is_search_input(input_name) {
-                    // 【P8】生效焦点（P7c 双层）；选中落本端覆盖层（原直写组件全局字段）
+                    // 【P8】生效焦点（P7c 双层）。清搜索写事件 origin 端的数据面
+                    // （SearchIntent::Write），「选中跳到首项」是它的派生步骤（S13）；
+                    // 本来就没有搜索时什么都不动。
                     if let Some(focused_name) = self.effective_focused_view() {
-                        let mut first_id: Option<String> = None;
-                        if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
-                            if t.search_query.take().is_some() {
-                                t.rebuild_visible_ids();
-                                first_id = t.visible_ids.first().cloned();
-                            }
+                        let result = self.apply_search(SearchIntent::Write {
+                            sink, tree: focused_name.clone(), query: String::new(),
+                        });
+                        if result.applied > 0 {
+                            self.pending_selection_changed = Some(focused_name);
                         }
-                        if let Some(fid) = first_id {
-                            // 【S13】清搜索后的选中跳首：写事件 origin 端（Write）
-                            self.apply_selection(SelectionIntent::Write {
-                                sink, tree: focused_name.clone(), id: Some(fid),
-                            });
-                        }
-                        self.pending_selection_changed = Some(focused_name);
                     }
                     self.mark_all_dirty();
                 }
@@ -353,7 +347,7 @@ impl Engine {
                 if self.is_search_input(input_name) {
                     // 移除多余的 & 符号
                     if let Some(buffer) = self.components.get(input_name).map(|c| if let Component::Input(i) = c { i.buffer.clone() } else { String::new() }) {
-                        self.apply_search(sink, &buffer, columns, rows);
+                        self.search_focused_tree(sink, &buffer, columns, rows);
                     }
                 }
                 // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
@@ -417,24 +411,20 @@ impl Engine {
             }
             if !hid_layer {
                 let mut cleared_search = false;
-                let mut cleared_sels: Vec<(String, String)> = Vec::new(); // 【P8】清搜索后的选中跳首（本端覆盖层，循环后统一写）
-                for (name, comp) in self.components.iter_mut() {
-                    if let Component::Tree(t) = comp {
-                        if t.search_query.take().is_some() {
-                            t.rebuild_visible_ids();
-                            if let Some(first) = t.visible_ids.first().cloned() {
-                                cleared_sels.push((name.clone(), first));
-                            }
-                            self.pending_selection_changed = Some(name.clone());
-                            cleared_search = true;
-                        }
-                    }
-                }
-                for (name, first) in cleared_sels {
-                    // 【S14】Esc 清搜索后的选中跳首：写事件 origin 端（Write）
-                    self.apply_selection(SelectionIntent::Write {
-                        sink, tree: name, id: Some(first),
+                let tree_names: Vec<String> = self.components.iter()
+                    .filter(|(_, c)| matches!(c, Component::Tree(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in tree_names {
+                    // Esc 清搜索：写事件 origin 端的数据面（SearchIntent::Write），
+                    // 「选中跳到首项」是它的派生步骤（S14）；没有搜索可清的树什么都不动。
+                    let result = self.apply_search(SearchIntent::Write {
+                        sink, tree: name.clone(), query: String::new(),
                     });
+                    if result.applied > 0 {
+                        self.pending_selection_changed = Some(name);
+                        cleared_search = true;
+                    }
                 }
                 if cleared_search {
                     self.mark_all_dirty();

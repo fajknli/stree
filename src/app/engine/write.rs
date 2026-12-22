@@ -1,10 +1,10 @@
 // src/app/engine/write.rs
 // ============================================================================
-// 【设计文档 v1.2.2 §3】动词代数：值域写入的唯一入口（阶段 1 骨架）
+// 【设计文档 v1.2.2 §3】动词代数：值域写入的唯一入口（阶段 1）
 // ----------------------------------------------------------------------------
-// I1「每值单存储；所有写入走动词代数（原语或事务）」的落点。本文件先落选中值域
-// （SelectionIntent + apply_selection）；焦点 / 滚动 / 展开 / 搜索 / 标题按 §3.4
-// 裁剪表逐值域追加，形态与此同构。
+// I1「每值单存储；所有写入走动词代数（原语或事务）」的落点。已按 §3.4 裁剪表落地的
+// 值域：选中（SelectionIntent）、焦点（FocusIntent）、滚动（ScrollIntent）、展开
+// （ExpandIntent）、搜索（SearchIntent）；标题的存储方式待定，暂未设 Intent。
 //
 // 四原语（§3.1）：
 //   Write       user      本端交互态写入：目标按该端自己的数据面解析。
@@ -25,7 +25,8 @@
 // pass 内水合期间（partitions.rs 的 swap 水合）坐标会变：
 //   * TreeState 此时装的是活动端的分区，蓝本被换到 tree_partition_scratch；
 //   * t.sink_partitions 里此刻没有活动端 key 的条目（它就是 TreeState 本身）。
-// 所以「某端的数据面」不能直接读 t，统一由 plane_of 判定。阶段 3 代际化
+// 所以「某端的数据面」不能直接读 t：读取统一由 plane_of 判定，写入统一由
+// locate_plane_mut 定位（两者同一套判定）。阶段 3 代际化
 // （Rc<TreeData>，按 sink_client_keys[sid] 直取）后，本判定收敛为一次查表。
 //
 // 【种子在写入集里的位置】scope: All 的 Broadcast 与 Seed 会写蓝本种子：种子是
@@ -39,7 +40,9 @@
 //
 // 【副作用边界】apply_* 只写值域并返回 ApplyResult；不标脏、不挂起
 // pending_selection_changed、不发信号、不触发 View 刷新。这些由调用点（用户
-// 路径）或事务编排函数（IPC 路径）按返回的 dirty 落地。
+// 路径）或事务编排函数（IPC 路径）按返回的 dirty 落地。唯一的例外是搜索：
+// 「搜索词变化后选中落到首条可见项」是文档规定的 apply 内部派生步骤，经
+// apply_selection(Write) 落地。
 //
 // 【调用点】用户路径（附录 B 的 S1–S14、鼠标点选）经 Write 落地，sink 来自事件
 // origin 参数链（handle_key_event / handle_mouse_event → 导航函数）。operator 路径
@@ -55,6 +58,7 @@
 use crate::app::engine::layout::LayoutEngine;
 use crate::app::tree::{TreePartition, TreeState};
 use crate::app::{Component, Engine, Focus};
+use std::collections::HashMap;
 
 /// ApplyResult.dirty 的元素类型：组件名。
 pub type ComponentKey = String;
@@ -119,6 +123,30 @@ pub enum ScrollAxis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrollIntent {
     Write { sink: u64, target: String, axis: ScrollAxis, position: usize },
+}
+
+/// 展开值域的意图（§3.4 裁剪表：Write / Revalidate，无 Broadcast ——
+/// 祖先展开是 selection Broadcast 的解析步骤）。
+///
+/// 阶段 1 展开态仍按数据面存放：蓝本一份，每个 client_key 分区一份。Write 按事件 origin 端
+/// 定位到它自己的数据面；Revalidate 的实例因此是数据面而不是端（蓝本 + 各分区），
+/// 阶段 2 把展开态搬到每端的投影状态后改为逐端。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpandIntent {
+    /// 本端切换一个节点的展开 / 收起（E1）。无子节点的 id 是无操作。
+    Write { sink: u64, tree: String, id: String },
+    /// 数据换代后的保持性重校验（E2 / E3）：每个数据面剔除自己数据里已不存在的 id。
+    Revalidate { tree: String },
+}
+
+/// 搜索值域的意图（§3.4 裁剪表：单变体）。
+///
+/// 搜索词与展开态一样按数据面存放。搜索引起的选中调整是 apply 内部的派生步骤：
+/// 搜索词变化后，该端的选中落到重建后可见集的首项（无可见项 = 显式空选）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchIntent {
+    /// 本端搜索写入：query 写入事件 origin 端的数据面并重建可见集；空串 = 清除搜索。
+    Write { sink: u64, tree: String, query: String },
 }
 
 /// 一次 apply 的正向验收面。三个计数是解析链三个出口各走了多少端（只计端，
@@ -218,6 +246,45 @@ impl Plane<'_> {
     fn empty() -> (Option<String>, usize) {
         (None, 0)
     }
+}
+
+/// 某端数据面的可变定位（写入展开态 / 搜索词用）。判定与只读的 plane_of 同构，
+/// 所以写入落到的数据面，就是该端读取时解析所依据的那个数据面。
+enum PlaneMut<'a> {
+    /// TreeState 的当前内容：无水合时是蓝本；水合期间是活动端自己的分区。
+    Tree(&'a mut TreeState),
+    /// 未被换入的分区，或水合期间被换出的蓝本。
+    Partition(&'a mut TreePartition),
+}
+
+/// parked = 取出后的 tree_partition_scratch（水合期停放着被换出的蓝本）。
+fn locate_plane_mut<'a>(
+    t: &'a mut TreeState,
+    parked: &'a mut Option<(String, HashMap<String, TreePartition>)>,
+    keys: &HashMap<u64, String>,
+    tree: &str,
+    sink: u64,
+) -> PlaneMut<'a> {
+    let key = keys.get(&sink);
+    let has_partition = |t: &TreeState| key.is_some_and(|k| t.sink_partitions.contains_key(k));
+    if let Some((hydrated_key, scratch)) = parked {
+        if let Some(blueprint) = scratch.get_mut(tree) {
+            // 水合期：TreeState 装的是 hydrated_key 那份分区，蓝本在 parked 里。
+            if key.map(String::as_str) == Some(hydrated_key.as_str()) {
+                return PlaneMut::Tree(t);
+            }
+            if has_partition(t) {
+                let k = key.expect("has_partition 已确认 key 存在");
+                return PlaneMut::Partition(t.sink_partitions.get_mut(k).expect("has_partition 已确认"));
+            }
+            return PlaneMut::Partition(blueprint);
+        }
+    }
+    if has_partition(t) {
+        let k = key.expect("has_partition 已确认 key 存在");
+        return PlaneMut::Partition(t.sink_partitions.get_mut(k).expect("has_partition 已确认"));
+    }
+    PlaneMut::Tree(t)
 }
 
 /// 单端解析结论。纯数据：解析阶段只持只读借用，全部算完后再落地。
@@ -478,5 +545,147 @@ impl Engine {
             ScrollAxis::ViewH => { p.view_h_scroll.insert(target.clone(), position); }
         }
         ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec![target] }
+    }
+
+    // ================= 展开值域 =================
+
+    /// 展开值域的写入入口。
+    pub fn apply_expand(&mut self, intent: ExpandIntent) -> ApplyResult {
+        match intent {
+            ExpandIntent::Write { sink, tree, id } => {
+                // 先把停放着的蓝本取出来：它可能正是这次写入的目标数据面。
+                let mut parked = std::mem::take(&mut self.tree_partition_scratch);
+                let toggled = match self.components.get_mut(&tree) {
+                    Some(Component::Tree(t)) => {
+                        let scope = t.search_scope.clone();
+                        match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink) {
+                            PlaneMut::Tree(t) => t.toggle_expanded(&id),
+                            PlaneMut::Partition(p) => p.toggle_expanded(&id, &scope),
+                        }
+                    }
+                    _ => false,
+                };
+                self.tree_partition_scratch = parked;
+                ApplyResult {
+                    applied: usize::from(toggled),
+                    dirty: if toggled { vec![tree] } else { Vec::new() },
+                    ..Default::default()
+                }
+            }
+            ExpandIntent::Revalidate { tree } => {
+                let mut parked = std::mem::take(&mut self.tree_partition_scratch);
+                let mut result = ApplyResult::default();
+                if let Some(Component::Tree(t)) = self.components.get_mut(&tree) {
+                    let scope = t.search_scope.clone();
+                    let mut checked = 0usize;
+                    let mut pruned = 0usize;
+                    // TreeState 当前装着的数据面（未水合 = 蓝本；水合期 = 活动端的分区）
+                    checked += 1;
+                    if t.retain_existing_expanded() {
+                        pruned += 1;
+                        t.rebuild_visible_ids();
+                    }
+                    // 其余分区
+                    for part in t.sink_partitions.values_mut() {
+                        checked += 1;
+                        if part.retain_existing_expanded() {
+                            pruned += 1;
+                            part.rebuild_visible_ids(&scope);
+                        }
+                    }
+                    // 水合期被换出的蓝本
+                    if let Some((_, scratch)) = &mut parked {
+                        if let Some(blueprint) = scratch.get_mut(&tree) {
+                            checked += 1;
+                            if blueprint.retain_existing_expanded() {
+                                pruned += 1;
+                                blueprint.rebuild_visible_ids(&scope);
+                            }
+                        }
+                    }
+                    result.applied = pruned;
+                    result.revalidated = checked - pruned;
+                    result.dirty.push(tree);
+                }
+                self.tree_partition_scratch = parked;
+                result
+            }
+        }
+    }
+
+    // ================= 搜索值域 =================
+
+    /// 搜索值域的写入入口。搜索词没有变化时（包括本来就没有搜索时再次清除）
+    /// 返回全零结果，也不触碰选中。
+    pub fn apply_search(&mut self, intent: SearchIntent) -> ApplyResult {
+        let SearchIntent::Write { sink, tree, query } = intent;
+        let query = if query.is_empty() { None } else { Some(query) };
+        let mut parked = std::mem::take(&mut self.tree_partition_scratch);
+        let outcome = match self.components.get_mut(&tree) {
+            Some(Component::Tree(t)) => {
+                let scope = t.search_scope.clone();
+                match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink) {
+                    PlaneMut::Tree(t) => {
+                        let changed = t.search_query != query;
+                        t.search_query = query;
+                        t.rebuild_visible_ids();
+                        Some((changed, t.visible_ids.first().cloned()))
+                    }
+                    PlaneMut::Partition(p) => {
+                        let changed = p.search_query != query;
+                        p.search_query = query;
+                        p.rebuild_visible_ids(&scope);
+                        Some((changed, p.visible_ids.first().cloned()))
+                    }
+                }
+            }
+            _ => None,
+        };
+        self.tree_partition_scratch = parked;
+        let Some((changed, first)) = outcome else {
+            return ApplyResult::default();
+        };
+        let mut result = ApplyResult::default();
+        if changed {
+            // 搜索引起的选中调整（派生步骤）：落到重建后可见集的首项；无可见项 = 显式空选。
+            // applied 只计搜索词这一次写入；派生的选中写入不并入计数（同一棵树，已在 dirty 里）。
+            result.applied = 1;
+            result.dirty.push(tree.clone());
+            self.apply_selection(SelectionIntent::Write { sink, tree, id: first });
+        }
+        result
+    }
+
+    /// 数据换代的派生步骤，只在事务 apply_data_update 内部调用：换代的那个数据面上
+    /// 搜索词清空、可见集按新数据重建（partition = Some(key) 指分区，None 指蓝本）。
+    ///
+    /// 这一步不带端，也不能触发 Write 的「选中落到首项」派生步骤 —— 数据更新后各端的选中
+    /// 由事务随后的 Seed / Revalidate 负责。SearchIntent 只有面向事件 origin 端的 Write
+    /// （§3.4），所以数据换代的清搜索作为事务的内部步骤放在这里，搜索词的写入不出本文件。
+    pub(in crate::app) fn clear_search_after_data_update(
+        &mut self,
+        tree: &str,
+        partition: Option<&str>,
+    ) -> ApplyResult {
+        let mut result = ApplyResult::default();
+        let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
+            return result;
+        };
+        match partition {
+            Some(key) => {
+                let scope = t.search_scope.clone();
+                if let Some(part) = t.sink_partitions.get_mut(key) {
+                    part.search_query = None;
+                    part.rebuild_visible_ids(&scope);
+                    result.dirty.push(tree.to_string());
+                }
+            }
+            None => {
+                t.search_query = None;
+                t.rebuild_visible_ids();
+                result.dirty.push(tree.to_string());
+            }
+        }
+        result
     }
 }

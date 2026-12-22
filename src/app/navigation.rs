@@ -1,4 +1,4 @@
-use crate::app::engine::write::{BroadcastScope, FocusIntent, ScrollAxis, ScrollIntent, SelectionIntent};
+use crate::app::engine::write::{BroadcastScope, ExpandIntent, FocusIntent, ScrollAxis, ScrollIntent, SearchIntent, SelectionIntent};
 use crate::app::{Engine, Component, Focus};
 use crate::layout::{WindowRect, BorderStyle, LayoutNode};
 use std::collections::HashSet;
@@ -273,20 +273,19 @@ impl Engine {
     }
 
     /// 【R3】sink = 事件 origin（调用链：handle_key_event / handle_mouse_event → 本函数）。
-    /// 选中经动词代数写入（Write），不读 sinks.active。
+    /// 展开态与选中都经动词代数写入（Write），按 origin 端定位数据面，不读 sinks.active。
     pub fn toggle_expand(&mut self, sink: u64) {
         self.last_error = None;
-        // 【P8】生效焦点 + 本端选中；展开/收起是共享逻辑态（动组件 expanded_ids），
+        // 【P8】生效焦点 + 本端选中；展开/收起按本端数据面写入（E1），
         // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
         let Some(focused_name) = self.effective_focused_view() else { return };
         if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) { return; }
         let (sel_id, _) = self.tree_selection_of(&focused_name);
         let Some(target_id) = sel_id else { return }; // 旧语义：无选中 = 无操作
-        let toggled = match self.components.get_mut(&focused_name) {
-            Some(Component::Tree(t)) => t.toggle_expanded(&target_id),
-            _ => false,
-        };
-        if toggled {
+        let result = self.apply_expand(ExpandIntent::Write {
+            sink, tree: focused_name.clone(), id: target_id.clone(),
+        });
+        if result.applied > 0 {
             // 旧 t.toggle_expand 尾部的 select_id(&id)：展开后选中保持该节点（Bug #12 契约）。
             // Write 按本端数据面解析：id 存在 → 选中它，可见则 idx 跟到所在行。
             self.apply_selection(SelectionIntent::Write {
@@ -464,30 +463,15 @@ impl Engine {
         }
     }
 
-    pub fn apply_search(&mut self, sink: u64, query: &str, term_width: u16, term_height: u16) {
-        // 【P8】生效焦点；search_query 沿用旧共享语义（组件字段，本步不动），
-        // 搜索后的选中落本端覆盖层（打字的这端选中跳到首条可见项，他端选中保持）。
+    /// 【R3】sink = 事件 origin。搜索词经动词代数写入事件 origin 端的数据面（SearchIntent::Write，
+    /// 选中落到首条可见项是它的派生步骤）；这里只负责键入搜索后的可见副作用。
+    pub fn search_focused_tree(&mut self, sink: u64, query: &str, term_width: u16, term_height: u16) {
         let Some(focused_name) = self.effective_focused_view() else { return };
-        // 搜索后的选中 = 首条可见项；无可见项 = 显式空选
-        let first: Option<Option<String>> = match self.components.get_mut(&focused_name) {
-            Some(Component::Tree(t)) => {
-                if query.is_empty() {
-                    t.search_query = None;
-                } else {
-                    t.search_query = Some(query.to_string());
-                }
-                t.rebuild_visible_ids();
-                Some(t.visible_ids.first().cloned())
-            }
-            _ => None,
-        };
-        if let Some(id) = first {
-            self.apply_selection(SelectionIntent::Write {
-                sink, tree: focused_name.clone(), id,
-            });
-        }
+        // 焦点不是 Tree 时写入是空操作，后面的可见副作用与迁移前一样照常执行。
+        self.apply_search(SearchIntent::Write {
+            sink, tree: focused_name.clone(), query: query.to_string(),
+        });
 
-        // NLL 会在 t 不再使用后自动释放 &mut self.components 的借用
         self.broadcast_selection_changed(&focused_name, term_width, term_height);
         // 【修复】常规键盘导航，传 false 保留 200ms 节流防抖
         self.emit_select_if_changed(term_width, term_height, false);
