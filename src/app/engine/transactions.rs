@@ -102,10 +102,16 @@ impl Engine {
                 target,
             }));
         }
-        // 逐端保持性重校验（S22–S24）。分区换代时作用域外的端数据面没有变化，
-        // 对它们是空操作。
+        // 逐端保持性重校验（S22，R13）：只处理解析时依据「被换代的那个数据面」的端。
+        // 蓝本换代 → 全部端（分区端按各自分区解析，数据没有变化的端保持原值）；
+        // 分区换代 → 只有该 client_key 的在线端，作用域外的端零触碰。
+        let scope = match partition {
+            None => BroadcastScope::All,
+            Some(key) => BroadcastScope::ClientKey(key.to_string()),
+        };
         result.merge(self.apply_selection(SelectionIntent::Revalidate {
             tree: tree.to_string(),
+            scope,
         }));
         Some(result)
     }
@@ -135,7 +141,7 @@ impl Engine {
         };
         t.dataset = dataset;
         t.root_tree = crate::tree::build_tree(&t.dataset);
-        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string() });
+        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string(), partition: None });
         self.clear_search_after_data_update(tree, None);
     }
 
@@ -153,7 +159,7 @@ impl Engine {
         let part = t.sink_partitions.get_mut(key).expect("分区条目刚插入");
         part.dataset = dataset;
         part.root_tree = crate::tree::build_tree(&part.dataset);
-        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string() });
+        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string(), partition: Some(key.to_string()) });
         self.clear_search_after_data_update(tree, Some(key));
     }
 

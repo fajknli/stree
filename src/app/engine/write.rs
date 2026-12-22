@@ -86,12 +86,14 @@ pub enum SelectionIntent {
     /// 写蓝本种子（seed）：目标按蓝本解析；目标失效时原值仍有效则保留原值，
     /// 否则原位回退。原无种子而需要默认值（首项）时，由事务算出首项后传入。
     Seed { tree: String, target: Option<String> },
-    /// 保持性重校验：全部在线端，原值仍有效则保留，否则种子回退；无覆盖层的分区端
-    /// 按种子在其分区的解析值写入（见文件头）。
+    /// 保持性重校验（R13）：只处理作用域内的在线端，原值仍有效则保留，否则种子回退；
+    /// 无覆盖层的分区端按种子在其分区的解析值写入（见文件头）。
     ///
+    /// 带作用域的原因：失败分支是一次写入，所以换了哪个数据面，就只重校验解析时依据
+    /// 该数据面的端。蓝本换代用 All，分区换代用 ClientKey(key)——作用域外的端零触碰。
     /// 不触碰种子本身。数据更新后调用前，事务须已按新蓝本重解析种子
     /// （apply_data_update 的固定次序）。
-    Revalidate { tree: String },
+    Revalidate { tree: String, scope: BroadcastScope },
 }
 
 /// 焦点值域的意图（§3.4 裁剪表：Write / Broadcast / Revalidate，无 Seed）。
@@ -105,9 +107,10 @@ pub enum FocusIntent {
     /// ClientKey 只写该 client_key 的端，不动全局焦点。
     /// 焦点历史与 blur 挂起不属于值写入，由调用方（set_focus）处理。
     Broadcast { target: String, scope: BroadcastScope },
-    /// 布局变化后的焦点校验：各端的焦点若已不在任何可见层里，回到全局焦点。
-    /// 跟随全局焦点的端不在此处理（全局焦点由图层显隐的恢复逻辑负责）。
-    Revalidate,
+    /// 布局变化后的焦点校验（R13：带作用域）：作用域内各端的焦点若已不在任何可见层里，
+    /// 回到全局焦点。跟随全局焦点的端不在此处理（全局焦点由图层显隐的恢复逻辑负责）。
+    /// 图层显隐是全局布局事件，调用点一律传 All。
+    Revalidate { scope: BroadcastScope },
 }
 
 /// 滚动轴。
@@ -129,14 +132,16 @@ pub enum ScrollIntent {
 /// 祖先展开是 selection Broadcast 的解析步骤）。
 ///
 /// 阶段 1 展开态仍按数据面存放：蓝本一份，每个 client_key 分区一份。Write 按事件 origin 端
-/// 定位到它自己的数据面；Revalidate 的实例因此是数据面而不是端（蓝本 + 各分区），
-/// 阶段 2 把展开态搬到每端的投影状态后改为逐端。
+/// 定位到它自己的数据面；Revalidate 只处理被换代的那个数据面，阶段 2 把展开态搬到每端的
+/// 投影状态后改为按作用域逐端。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpandIntent {
     /// 本端切换一个节点的展开 / 收起（E1）。无子节点的 id 是无操作。
     Write { sink: u64, tree: String, id: String },
-    /// 数据换代后的保持性重校验（E2 / E3）：每个数据面剔除自己数据里已不存在的 id。
-    Revalidate { tree: String },
+    /// 数据换代后的保持性重校验（E2 / E3）：只在被换代的那个数据面上剔除已不存在的 id
+    /// （None = 蓝本，Some(key) = 该 client_key 的分区，与 apply_data_update 的 partition 同义）。
+    /// 其他数据面的数据没有变化，不触碰。
+    Revalidate { tree: String, partition: Option<String> },
 }
 
 /// 搜索值域的意图（§3.4 裁剪表：单变体）。
@@ -309,8 +314,8 @@ impl Engine {
             SelectionIntent::Seed { tree, target } => {
                 self.apply_selection_to(&tree, &[], true, Target::Select(target.as_deref()))
             }
-            SelectionIntent::Revalidate { tree } => {
-                let sids = self.sinks_in_scope(&BroadcastScope::All);
+            SelectionIntent::Revalidate { tree, scope } => {
+                let sids = self.sinks_in_scope(&scope);
                 self.apply_selection_to(&tree, &sids, false, Target::Keep)
             }
         }
@@ -506,9 +511,9 @@ impl Engine {
                 result.dirty.push(target);
                 result
             }
-            FocusIntent::Revalidate => {
+            FocusIntent::Revalidate { scope } => {
                 let mut result = ApplyResult::default();
-                let sids = self.sinks_in_scope(&BroadcastScope::All);
+                let sids = self.sinks_in_scope(&scope);
                 for sid in sids {
                     let Some(name) = self.sinks.states.get(&sid).and_then(|p| p.focused.clone()) else {
                         continue;
@@ -572,40 +577,57 @@ impl Engine {
                     ..Default::default()
                 }
             }
-            ExpandIntent::Revalidate { tree } => {
+            ExpandIntent::Revalidate { tree, partition } => {
                 let mut parked = std::mem::take(&mut self.tree_partition_scratch);
                 let mut result = ApplyResult::default();
                 if let Some(Component::Tree(t)) = self.components.get_mut(&tree) {
                     let scope = t.search_scope.clone();
-                    let mut checked = 0usize;
-                    let mut pruned = 0usize;
-                    // TreeState 当前装着的数据面（未水合 = 蓝本；水合期 = 活动端的分区）
-                    checked += 1;
-                    if t.retain_existing_expanded() {
-                        pruned += 1;
-                        t.rebuild_visible_ids();
-                    }
-                    // 其余分区
-                    for part in t.sink_partitions.values_mut() {
-                        checked += 1;
-                        if part.retain_existing_expanded() {
-                            pruned += 1;
-                            part.rebuild_visible_ids(&scope);
+                    let mut pruned = false;
+                    let mut found = false;
+                    // 只处理被换代的那个数据面。水合期间被换入 TreeState 的就是活动端的分区，
+                    // 此时蓝本停在 parked 里；其余情况下蓝本就是 TreeState，分区在 sink_partitions 里。
+                    match partition.as_deref() {
+                        None => {
+                            found = true;
+                            if matches!(&parked, Some((_, scratch)) if scratch.contains_key(&tree)) {
+                                let Some((_, scratch)) = &mut parked else { unreachable!("上方已确认") };
+                                let blueprint = scratch.get_mut(&tree).expect("上方已确认");
+                                pruned = blueprint.retain_existing_expanded();
+                                if pruned {
+                                    blueprint.rebuild_visible_ids(&scope);
+                                }
+                            } else {
+                                pruned = t.retain_existing_expanded();
+                                if pruned {
+                                    t.rebuild_visible_ids();
+                                }
+                            }
                         }
-                    }
-                    // 水合期被换出的蓝本
-                    if let Some((_, scratch)) = &mut parked {
-                        if let Some(blueprint) = scratch.get_mut(&tree) {
-                            checked += 1;
-                            if blueprint.retain_existing_expanded() {
-                                pruned += 1;
-                                blueprint.rebuild_visible_ids(&scope);
+                        Some(key) => {
+                            let in_tree_state = matches!(&parked, Some((hydrated_key, _)) if hydrated_key.as_str() == key);
+                            if in_tree_state {
+                                found = true;
+                                pruned = t.retain_existing_expanded();
+                                if pruned {
+                                    t.rebuild_visible_ids();
+                                }
+                            } else if let Some(part) = t.sink_partitions.get_mut(key) {
+                                found = true;
+                                pruned = part.retain_existing_expanded();
+                                if pruned {
+                                    part.rebuild_visible_ids(&scope);
+                                }
                             }
                         }
                     }
-                    result.applied = pruned;
-                    result.revalidated = checked - pruned;
-                    result.dirty.push(tree);
+                    if found {
+                        if pruned {
+                            result.applied = 1;
+                        } else {
+                            result.revalidated = 1;
+                        }
+                        result.dirty.push(tree);
+                    }
                 }
                 self.tree_partition_scratch = parked;
                 result
