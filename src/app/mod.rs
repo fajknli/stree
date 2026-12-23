@@ -231,6 +231,10 @@ pub struct SinkStates {
     pub states: HashMap<u64, ProjectionViewState>,
 }
 
+/// 【I8】没有事件来源时使用的端号：本地键盘 / void 投影，也是 operator 触发的信号
+/// （全局数据帧、引擎初始化）的来源。它没有 client_key，脚本不会拿到 STREE_CLIENT_KEY。
+pub const VOID_SINK: u64 = 0;
+
 impl SinkStates {
     /// 当前活动投影的可变借用（无条目按默认值建）。
     /// 这是 pvs_mut 的唯一实现，保证 active_pvs_mut 调用后活动投影一定存在。
@@ -277,7 +281,6 @@ pub struct Engine {
     pub async_reload_rx: Receiver<(String, std::io::Result<String>)>,
     pub async_exec_tx: Sender<()>,       // 【新增】异步脚本执行完成通知
     pub async_exec_rx: Receiver<()>,     // 【新增】异步脚本执行完成接收
-    pub active_key_source: u64, // 【P10/E】当前按键来源端（0 = 本地键盘/void；attach 键 = 其 sink_id）：非静默绑定据此路由 RUN 帧
     pub attach_run_tx: Option<Sender<(u64, String)>>, // 【P10/E】RUN 帧请求通道（daemon 循环装配；None = 无 attach 场景）
     /// 【P12a】sid → client_key（attach HELLO 登记）。client_key = 客户端首次 attach 生成、
     /// 落盘复用的稳定身份：cwd 等 per-sink 持久分区以它为键，重连换 sid 不失忆。
@@ -612,7 +615,6 @@ impl Engine {
             async_reload_rx: rrx,
             async_exec_tx: etx,   // 【新增】
             async_exec_rx: erx,   // 【新增】
-            active_key_source: 0,
             attach_run_tx: None,
             sink_client_keys: HashMap::new(),
             tree_partition_scratch: None,

@@ -31,19 +31,20 @@ impl Engine {
     // 滚动值的写入走动词代数（engine/write.rs 的 apply_scroll），本文件只留读取与整批归零。
     // 混合借用时先短借用 components 读逻辑态（total_lines 等），再用 &mut self 辅助方法写 context。
 
-    /// 【P12a】当前按键来源端的 client_key（attach HELLO 登记；前台/void/旧客户端 → None）。
+    /// 【P12a / I8】事件 origin 端的 client_key（attach HELLO 登记；前台/void/旧客户端 → None）。
     /// 静默绑定脚本与信号绑定据此决定持久状态与 IPC 推送落在哪个 per-sink 分区。
-    /// 【修正】不能以 active_key_source==0 短路返回 None：daemon 的首个 attach 客户端
-    /// 恰好继承 void 的 sink_id=0（P1 设计，演示态无缝续用）——前台/void 判据是
-    /// sink_client_keys 无该端条目（前台引擎恒空表），而非端号是否为 0。
-    pub fn active_client_key(&self) -> Option<&str> {
-        self.sink_client_keys.get(&self.active_key_source).map(|s| s.as_str())
+    /// 来源端由调用方以参数传入（事件 origin 参数链），不读任何共享游标。
+    /// 不能以端号 == 0 短路返回 None：daemon 的首个 attach 客户端恰好继承 void 的
+    /// sink_id=0（P1 设计，演示态无缝续用）——判据是 sink_client_keys 有没有该端条目
+    /// （前台引擎恒空表），而非端号是否为 0。
+    pub fn client_key_of_sink(&self, sink: u64) -> Option<&str> {
+        self.sink_client_keys.get(&sink).map(|s| s.as_str())
     }
 
-    /// 【P12a】active_client_key 的环境变量形态：[("STREE_CLIENT_KEY", key)] 或空。
+    /// 【P12a】client_key_of_sink 的环境变量形态：[("STREE_CLIENT_KEY", key)] 或空。
     /// 空 = 不注入任何新变量，Command 环境（含子进程继承面）与 P11 及之前逐位一致。
-    pub fn active_client_key_env(&self) -> Vec<(&'static str, String)> {
-        self.active_client_key()
+    pub fn client_key_env_of(&self, sink: u64) -> Vec<(&'static str, String)> {
+        self.client_key_of_sink(sink)
             .map(|k| vec![("STREE_CLIENT_KEY", k.to_string())])
             .unwrap_or_default()
     }

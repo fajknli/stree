@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use crate::app::engine::write::{ApplyResult, BroadcastScope, ExpandIntent, FocusIntent, ScrollAxis, ScrollIntent, SearchIntent, SelectionIntent};
 use crate::app::view::{ViewContent, ViewSlot};
-use crate::app::{Component, Engine, EngineConfig, Focus, InternalCommand, parse_component_prefixes, parse_view_tree_prefixes};
+use crate::app::{Component, Engine, EngineConfig, Focus, InternalCommand, VOID_SINK, parse_component_prefixes, parse_view_tree_prefixes};
 use crate::config::BindConfig;
 use crate::layout::{BorderStyle, WindowRect, WindowSize};
 use crate::protocol::{Dataset, Entity, Relation};
@@ -1736,4 +1736,176 @@ fn expand_revalidate_during_hydration_targets_the_named_plane() {
     engine.stash_tree_partitions();
     assert_eq!(plane_state(&engine, "T", None).0, Vec::<String>::new());
     assert_eq!(plane_state(&engine, "T", Some("alice")).0, Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------
+// 【I8】事件 origin 参数化：按键绑定与信号脚本按「事件 origin 端」路由和注入身份，
+// 不读引擎里的共享游标（active_key_source 字段已删除）。
+// ---------------------------------------------------------------------------
+
+/// 脚本身份按显式传入的端解析：登记了 client_key 的端拿到 STREE_CLIENT_KEY，
+/// 没登记的端拿到空环境。判据是登记表，不是端号（daemon 的首个 attach 客户端就是 0 号端）。
+#[test]
+fn client_key_env_follows_the_named_sink() {
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a"]));
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, Some("alice"));
+    engine.sinks.active = 1; // 共享游标指向谁，与结果无关
+
+    let empty: Vec<(&str, String)> = Vec::new();
+    assert_eq!(engine.client_key_env_of(1), vec![("STREE_CLIENT_KEY", "alice".to_string())]);
+    assert_eq!(engine.client_key_env_of(0), empty);
+    assert_eq!(engine.client_key_env_of(7), empty);
+
+    engine.sink_client_keys.insert(0, "first".to_string()); // 继承了 void 端号的首个 attach 客户端
+    assert_eq!(engine.client_key_env_of(0), vec![("STREE_CLIENT_KEY", "first".to_string())]);
+    assert_eq!(engine.client_key_env_of(VOID_SINK), vec![("STREE_CLIENT_KEY", "first".to_string())]);
+}
+
+/// 非静默键绑定经 RUN 帧发回事件 origin 端，与「正在渲染的端」无关。
+#[test]
+fn interactive_binding_is_sent_back_to_the_event_origin() {
+    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=echo hi"]);
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, Some("alice"));
+    attach_sink(&mut engine, 2, Some("bob"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.attach_run_tx = Some(tx);
+    let rects = single_rect("T");
+
+    engine.sinks.active = 0; // 正在给 void 渲染，按键来自 bob
+    engine.handle_key_event(2, &key(KeyCode::Char('x')), &rects, 80, 24);
+    let (target, cmd) = rx.try_recv().expect("应发出 RUN 帧");
+    assert_eq!(target, 2);
+    assert!(cmd.ends_with("'echo' 'hi'"), "{cmd}");
+
+    engine.handle_key_event(1, &key(KeyCode::Char('x')), &rects, 80, 24);
+    assert_eq!(rx.try_recv().expect("应发出 RUN 帧").0, 1);
+    assert!(rx.try_recv().is_err()); // 每次按键只发一帧
+}
+
+/// 最多等 10 秒，直到文件内容与期望一致（信号脚本在后台线程里执行）。
+fn wait_for_file_content(path: &std::path::Path, expected: &str) {
+    for _ in 0..200 {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if content == expected {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} 的内容没有变成 {:?}：信号脚本没有按预期执行", path.display(), expected);
+}
+
+/// 信号脚本拿到的是事件 origin 端的 STREE_CLIENT_KEY，不是「正在渲染的端」的；
+/// 没有事件来源（VOID_SINK）时拿不到任何身份。
+/// 这是本文件里唯一会真正启动外部进程（sh）的测试：脚本的环境变量只有这样才能观察到。
+#[test]
+fn signal_script_gets_the_identity_of_the_event_origin() {
+    let dir = std::env::temp_dir().join(format!("stree-test-sink-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("identities");
+    // 把每次执行时拿到的身份用方括号包起来追加到文件末尾
+    let binding = format!("focus=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'", file.display());
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a"]));
+    engine.key_bindings = BindConfig::parse(&[binding]);
+    attach_sink(&mut engine, 1, Some("alice"));
+    attach_sink(&mut engine, 2, Some("bob"));
+
+    // 信号由 alice 的动作触发，此刻正在给 bob 渲染：拿到的是 alice 的身份
+    engine.sinks.active = 2;
+    assert!(engine.emit(1, "focus", 80, 24, false));
+    wait_for_file_content(&file, "[alice]");
+
+    // 正在渲染的端换成 alice，但 origin 是没有登记身份的 void：拿不到任何身份
+    engine.sinks.active = 1;
+    assert!(engine.emit(VOID_SINK, "focus", 80, 24, false));
+    wait_for_file_content(&file, "[alice][]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 静默键绑定的脚本同样按事件 origin 端拿到身份（与「正在渲染的端」无关）。
+#[test]
+fn silent_binding_script_gets_the_identity_of_the_event_origin() {
+    let dir = std::env::temp_dir().join(format!("stree-test-silent-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("identities");
+    let binding = format!(
+        "x=@sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
+        file.display(),
+    );
+    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &[binding.as_str()]);
+    attach_sink(&mut engine, 1, Some("alice"));
+    attach_sink(&mut engine, 2, Some("bob"));
+    let rects = single_rect("T");
+
+    engine.sinks.active = 2; // 正在给 bob 渲染，按键来自 alice
+    engine.handle_key_event(1, &key(KeyCode::Char('x')), &rects, 80, 24);
+    wait_for_file_content(&file, "[alice]");
+
+    engine.handle_key_event(0, &key(KeyCode::Char('x')), &rects, 80, 24); // 本地键盘：没有身份
+    wait_for_file_content(&file, "[alice][]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 数据帧触发的信号：全局帧由 operator 触发，脚本拿不到任何端的身份；
+/// 分区帧按该 client_key 的每个在线端各发一次，脚本拿到的是那个端的身份。
+#[test]
+fn frame_signals_get_an_identity_only_from_partition_frames() {
+    let dir = std::env::temp_dir().join(format!("stree-test-frame-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("identities");
+    let binding = format!(
+        "select=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
+        file.display(),
+    );
+    let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
+    engine.key_bindings = BindConfig::parse(&[binding]);
+    give_partition(&mut engine, "T", "alice", &["x", "y"]);
+    attach_sink(&mut engine, 1, Some("alice"));
+    attach_sink(&mut engine, 2, Some("bob"));
+    give_partition(&mut engine, "T", "bob", &["z"]);
+    engine.sinks.active = 2; // 上一个处理周期停在 bob
+
+    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None));
+    wait_for_file_content(&file, "[]");
+
+    // select 信号有 200ms 节流：等上一个窗口过去，分区帧的信号才会立即发出
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    wait_for_file_content(&file, "[][alice]");
+    assert_eq!(engine.sinks.active, 2); // 处理过程中借用了 alice 的渲染周期，结束后还原
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// daemon 门控下的非静默绑定（没有 attach 通道时在 daemon 内同步执行）同样按事件 origin 端
+/// 注入身份。
+#[test]
+fn daemon_gated_binding_script_gets_the_identity_of_the_event_origin() {
+    let dir = std::env::temp_dir().join(format!("stree-test-daemon-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("identities");
+    let binding = format!(
+        "x=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
+        file.display(),
+    );
+    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &[binding.as_str()]);
+    engine.is_daemon = true;
+    engine.attach_run_tx = None;
+    attach_sink(&mut engine, 1, Some("alice"));
+    attach_sink(&mut engine, 2, Some("bob"));
+    let rects = single_rect("T");
+
+    engine.sinks.active = 2; // 正在给 bob 渲染，按键来自 alice
+    engine.handle_key_event(1, &key(KeyCode::Char('x')), &rects, 80, 24);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[alice]"); // 同步执行，返回时文件已写好
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

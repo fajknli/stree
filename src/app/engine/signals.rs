@@ -20,20 +20,23 @@ use crate::exec;
 use std::time::Instant;
 
 impl Engine {
-    pub fn flush_pending_updates(&mut self, term_width: u16, term_height: u16) {
+    /// origin = 本轮事件来源端（I8）：信号脚本的身份注入按它取，不读共享游标。
+    pub fn flush_pending_updates(&mut self, origin: u64, term_width: u16, term_height: u16) {
         if let Some(tree_name) = self.pending_selection_changed.take() {
             self.broadcast_selection_changed(&tree_name, term_width, term_height);
         }
         // 【修复】键盘导航属于常规操作，传 false 保留节流防抖
-        self.emit_select_if_changed(term_width, term_height, false);
+        self.emit_select_if_changed(origin, term_width, term_height, false);
 
         // 【重构】处理失去焦点信号
         if let Some(blur_name) = self.pending_blur.take() {
-            self.process_pending_blur(blur_name, term_width, term_height);
+            self.process_pending_blur(origin, blur_name, term_width, term_height);
         }
     }
 
-    pub fn emit(&mut self, signal: &'static str, term_width: u16, term_height: u16, force: bool) -> bool {
+    /// origin = 触发这个信号的端（I8）：信号脚本按它拿到 STREE_CLIENT_KEY。
+    /// 没有事件来源的信号（operator 触发）传 VOID_SINK。
+    pub fn emit(&mut self, origin: u64, signal: &'static str, term_width: u16, term_height: u16, force: bool) -> bool {
         // 【修复】只有 "select" 且非强制(force=false)时才走节流
         if signal == "select" && !force {
             let now = Instant::now();
@@ -93,7 +96,7 @@ impl Engine {
             // 【P11】静默脚本完成不再发完成通知（原 tx.send(()) → 主循环 trigger_reload）。
             // 【P12a】按按键来源端注入 STREE_CLIENT_KEY（信号绑定同键绑定路由）；
             // 无身份 → 空 Vec，与旧版逐位一致。
-            let sink_env = self.active_client_key_env();
+            let sink_env = self.client_key_env_of(origin);
             std::thread::spawn(move || {
                 let _ = exec::execute_command_silent(&full_cmd_args, &sink_env);
             });
@@ -106,7 +109,8 @@ impl Engine {
     /// - 节流窗口内不发也不记键：flush_pending_updates 每帧调用本方法，窗口过后自动补发，
     ///   最终选中最迟 200ms 必达上游。
     /// - `force` 参数：IPC 明确意图（如 --after-select）时传 true，绕过节流；键盘导航传 false。
-    pub fn emit_select_if_changed(&mut self, term_width: u16, term_height: u16, force: bool) {
+    /// origin = 事件来源端（I8），只用于信号脚本的身份注入。
+    pub fn emit_select_if_changed(&mut self, origin: u64, term_width: u16, term_height: u16, force: bool) {
         let tree_name = self.get_active_tree_name().unwrap_or_default();
         // 【P8 修正】用本端生效选中替代已废弃的 get_selected_entity
         let current_id = self.tree_selection_of(&tree_name).0;
@@ -129,7 +133,7 @@ impl Engine {
             .unwrap_or(true);
         if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
 
-        if self.emit("select", term_width, term_height, force) {
+        if self.emit(origin, "select", term_width, term_height, force) {
             self.signals.last_emitted_select_key.insert(self.sinks.active, Some(key));
         }
     }
@@ -183,7 +187,8 @@ impl Engine {
     }
 
     /// 提取失去焦点信号的处理逻辑，集中管理挂起状态
-    pub(in crate::app) fn process_pending_blur(&mut self, blur_name: String, term_width: u16, term_height: u16) {
+    /// origin = 触发这次失焦的端（I8）；由 flush_pending_updates 按本轮事件来源端传入。
+    pub(in crate::app) fn process_pending_blur(&mut self, origin: u64, blur_name: String, term_width: u16, term_height: u16) {
         let blur_keymaps_owned = self.get_keymaps_for(&blur_name);
         let blur_keymaps: Vec<Option<&str>> = blur_keymaps_owned.iter().map(|s| s.as_deref()).collect();
         let binding = self.key_bindings.get_signal_binding_keymap(&blur_keymaps, "blur");
@@ -201,7 +206,7 @@ impl Engine {
             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
                 self.apply_internal_command(internal_cmd);
                 // 【P12a】blur 信号的静默执行同样带按键来源端身份（无身份 → 空切片 = 旧版环境）
-                let sink_env = self.active_client_key_env();
+                let sink_env = self.client_key_env_of(origin);
                 let _ = crate::exec::execute_command_silent(&full_cmd_args, &sink_env);
             }
         }

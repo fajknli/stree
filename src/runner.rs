@@ -14,8 +14,11 @@ pub fn drain_terminal_events() {
     }
 }
 
+/// origin = 触发这次绑定的事件来源端（I8：事件 origin 参数链，不读引擎里的共享游标）。
+/// 它决定两件事：非静默绑定经 RUN 帧发回哪个端本地执行；脚本拿到哪个端的 STREE_CLIENT_KEY。
 pub fn execute_binding(
     engine: &mut Engine,
+    origin: u64,
     full_cmd_args: &[String],
     is_silent: bool,
     _columns: u16,
@@ -25,7 +28,7 @@ pub fn execute_binding(
     // 原路径在 daemon 门控下 stdin=null 执行（attach 用户完全看不到），在前台同进程场景
     // 也会误开在操作员终端。经 RUN 帧下发到该端客户端本地交互执行，客户端退出后
     // ExecDone 回执 → daemon 侧 post_interactive_refresh 统一刷新。
-    // 【P12a 修正】判据从 active_key_source != 0 改为 attach_run_tx 是否存在（= daemon 形态）：
+    // 【P12a 修正】判据从「来源端号是否为 0」改为 attach_run_tx 是否存在（= daemon 形态）：
     // daemon 的首个 attach 客户端继承 void 的 sink_id=0，旧判据会把它的非静默绑定
     // 误落到 daemon 门控分支（stdin=null 不可见执行）——RUN 帧永远轮不到 0 号端。
     if !is_silent && engine.attach_run_tx.is_some() {
@@ -56,7 +59,7 @@ pub fn execute_binding(
                 format!("{}{}", env_prefix, cmd_body)
             };
 
-            let _ = tx.send((engine.active_key_source, final_cmd));
+            let _ = tx.send((origin, final_cmd));
             return;
         }
     }
@@ -76,7 +79,7 @@ pub fn execute_binding(
             let mut cmd = Command::new(&full_cmd_args[0]);
             cmd.args(&full_cmd_args[1..])
                 .stdin(Stdio::null());
-            for (k, v) in engine.active_client_key_env() {
+            for (k, v) in engine.client_key_env_of(origin) {
                 cmd.env(k, v);
             }
             cmd.status()
@@ -115,8 +118,8 @@ pub fn execute_binding(
         let args: Vec<String> = full_cmd_args.to_vec();
         // 【P12a】按键来源端身份注入：attach 端按的键 → 脚本拿到 STREE_CLIENT_KEY，
         // 由此决定自己的持久状态与 IPC 推送落在哪个 per-sink 分区。
-        // 前台/void（active_key_source = 0）→ 空 Vec，Command 环境与旧版逐位一致。
-        let sink_env = engine.active_client_key_env();
+        // 前台/void（origin 没有登记 client_key）→ 空 Vec，Command 环境与旧版逐位一致。
+        let sink_env = engine.client_key_env_of(origin);
 
         std::thread::spawn(move || {
             let mut cmd = Command::new(&args[0]);

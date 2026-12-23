@@ -166,7 +166,8 @@ impl Engine {
     }
 
     // 统一的输入提交执行器
-    pub fn submit_input(&mut self, input_name: &str, text: &str, term_width: u16, term_height: u16) {
+    /// sink = 事件 origin 端（I8）：提交命令按它路由 RUN 帧、注入脚本身份。
+    pub fn submit_input(&mut self, sink: u64, input_name: &str, text: &str, term_width: u16, term_height: u16) {
         let (template_opt, is_silent) = if let Some(Component::Input(input)) = self.components.get(input_name) {
             (input.on_submit.clone(), input.on_submit_is_silent)
         } else { return };
@@ -204,7 +205,7 @@ impl Engine {
 
             let full_cmd_args = crate::exec::replace_placeholders_in_args(&args, &ctx);
             if !is_empty_command(&full_cmd_args) {
-                crate::runner::execute_binding(self, &full_cmd_args, is_silent, term_width, term_height);
+                crate::runner::execute_binding(self, sink, &full_cmd_args, is_silent, term_width, term_height);
             }
         }
     }

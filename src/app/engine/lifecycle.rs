@@ -15,7 +15,7 @@
 //     显式 async_exec_tx 发送方在用，语义保持原样等待后续审计。
 // ============================================================================
 
-use crate::app::{Component, Engine};
+use crate::app::{Component, Engine, VOID_SINK};
 
 impl Engine {
     /// 统一消费异步通道，收口 main.rs 的零散逻辑
@@ -174,7 +174,8 @@ impl Engine {
             // 【拆分 load】引擎初始化完成，触发 init 信号。
             // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
             // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
-            self.emit("init", columns, rows, false);
+            // 【I8】初始化没有事件来源：不带任何端的身份
+        self.emit(VOID_SINK, "init", columns, rows, false);
         }
     }
 }

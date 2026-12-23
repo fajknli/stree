@@ -127,7 +127,7 @@ impl Engine {
         };
 
         if should_emit_focus {
-            self.emit("focus", term_width, term_height, false);
+            self.emit(sink, "focus", term_width, term_height, false);
         }
     }
 
@@ -474,7 +474,7 @@ impl Engine {
 
         self.broadcast_selection_changed(&focused_name, term_width, term_height);
         // 【修复】常规键盘导航，传 false 保留 200ms 节流防抖
-        self.emit_select_if_changed(term_width, term_height, false);
+        self.emit_select_if_changed(sink, term_width, term_height, false);
         self.mark_dirty(&focused_name);
     }
     // 【新增】针对指定组件进行滚动，而非当前焦点组件

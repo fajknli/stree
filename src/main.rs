@@ -487,7 +487,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.expire_status_messages();
 
         // 【优化】在渲染前统一处理积压的状态变更
-        engine.flush_pending_updates(columns, rows);
+        engine.flush_pending_updates(sink.sink_id(), columns, rows);
 
         // 【新增】预计算状态栏文本
         engine.update_status_bars(columns, rows, &all_rects);
@@ -886,8 +886,6 @@ fn daemon_sink_pass(
     engine.update_view_rects(cached_view_info);
 
     // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
-    // 【P10/E】按键来源端记账：非静默绑定据此路由 RUN 帧（0 = 本地键盘/void）
-    engine.active_key_source = sid;
     for k in pending_keys.drain(..) {
         // 【R3】事件 origin = 该投影的 sid
         if engine.handle_key_event(sid, &k, &all_rects, cols_x, rows_x) {
@@ -905,7 +903,6 @@ fn daemon_sink_pass(
     if drag_busy && !owner_ok {
         pending_mice.clear(); // 非归属端：拖拽期间丢弃，防队列积压
     } else {
-        engine.active_key_source = sid; // 【P10/E】鼠标来源端记账（click_to_fire 等信号绑定同路由）
         for m in pending_mice.drain(..) {
             engine.handle_mouse_event(sid, &m, &all_rects, cols_x, rows_x, scroll_step, false);
             if engine.drag.resize_target.is_some() && engine.drag.owner_sid.is_none() {
@@ -936,7 +933,7 @@ fn daemon_sink_pass(
     engine.needs_relayout = *relayout_tick;
 
     engine.expire_status_messages();
-    engine.flush_pending_updates(cols_x, rows_x);
+    engine.flush_pending_updates(sid, cols_x, rows_x);
     engine.update_status_bars(cols_x, rows_x, &all_rects);
     engine.process_async_view_updates(cols_x, rows_x);
     engine.initialize_if_needed(cols_x, rows_x);

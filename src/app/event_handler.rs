@@ -81,7 +81,7 @@ impl Engine {
                             }
                         } else {
                             self.toggle_expand(sink);
-                            self.emit("confirm", columns, rows, false);
+                            self.emit(sink, "confirm", columns, rows, false);
                         }
                     }
                     InternalCommand::ActivateInput(name) => {
@@ -114,7 +114,7 @@ impl Engine {
                     }
                 }
             } else {
-                crate::runner::execute_binding(self, &full_cmd_args, is_silent, columns, rows);
+                crate::runner::execute_binding(self, sink, &full_cmd_args, is_silent, columns, rows);
             }
         } else {
             // 未查到绑定的按键
@@ -308,7 +308,7 @@ impl Engine {
                 if self.is_search_input(input_name) {
                     self.search_focused_tree(sink, &text, columns, rows);
                 } else {
-                    self.submit_input(input_name, &text, columns, rows);
+                    self.submit_input(sink, input_name, &text, columns, rows);
                 }
                 self.close_overlay(input_name);
                 // 【S3】搜索提交改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
@@ -437,7 +437,7 @@ impl Engine {
                         }
                     }
                 } else {
-                    self.emit("quit_request", columns, rows, false);
+                    self.emit(sink, "quit_request", columns, rows, false);
                 }
             }
         }
@@ -590,7 +590,7 @@ impl Engine {
                         }
                         if let Some(Component::Tree(t)) = self.components.get(name) {
                             if t.focus_to_fire {
-                                self.emit("focus", columns, rows, false);
+                                self.emit(sink, "focus", columns, rows, false);
                             }
                         }
                     }
@@ -643,14 +643,14 @@ impl Engine {
                                 if is_double_click {
                                     self.select_id_for_sink(sink, &tree_name, cid);
                                     self.toggle_expand(sink);
-                                    self.emit("confirm", columns, rows, false);
+                                    self.emit(sink, "confirm", columns, rows, false);
                                     self.mouse.last_click_time = None;
                                 } else {
                                     self.select_id_for_sink(sink, &tree_name, cid);
                                     self.mouse.last_click_time = Some(now);
                                     self.mouse.last_clicked_id = Some(cid.clone());
                                     if click_to_fire {
-                                        self.emit("click", columns, rows, false);
+                                        self.emit(sink, "click", columns, rows, false);
                                     }
                                 }
                             }
@@ -660,7 +660,7 @@ impl Engine {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id_for_sink(sink, &tree_name, cid);
-                                        self.emit("right_click", columns, rows, false);
+                                        self.emit(sink, "right_click", columns, rows, false);
                                     }
                                 }
                             }
@@ -676,7 +676,7 @@ impl Engine {
                                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                                     if let Some(_e) = t.dataset.entity_map.get(cid) {
                                         self.select_id_for_sink(sink, &tree_name, cid);
-                                        self.emit("right_click", columns, rows, false);
+                                        self.emit(sink, "right_click", columns, rows, false);
                                     }
                                 }
                             }
@@ -738,7 +738,7 @@ impl Engine {
 
                     if let Some(Component::Tree(t)) = self.components.get(name) {
                         if t.focus_to_fire {
-                            self.emit("focus", columns, rows, false);
+                            self.emit(sink, "focus", columns, rows, false);
                         }
                     }
                 }
