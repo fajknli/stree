@@ -1909,3 +1909,168 @@ fn daemon_gated_binding_script_gets_the_identity_of_the_event_origin() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// I9（未知的 @ 指令 → 警告 + 吞掉；已知指令校验参数）与 W1（写入没有在线端的分区时告警）
+// 警告落在状态栏（3 秒过期）和日志；测试通过状态栏观察。
+// ---------------------------------------------------------------------------
+
+/// 带状态栏 SB 和浮层 Popup（View）的引擎：T 是唯一的树。
+fn make_engine_with_statusbar() -> Engine {
+    Engine::new(EngineConfig {
+        initial_dataset: dataset_of(&["a", "b"]),
+        layout_strings: vec![
+            "vertical(area(80%):T, area(20%):SB)".to_string(),
+            "@(10,5) area(20,10):Popup".to_string(),
+        ],
+        key_bindings: BindConfig::parse(&[]),
+        mouse_enabled: false,
+        border_chars: Vec::new(),
+        trees: vec!["T".to_string()],
+        views: vec!["Popup".to_string()],
+        statusbars: vec!["SB".to_string()],
+        inputs: Vec::new(),
+        relations_path: None,
+        max_lines: 1000,
+        ui_colors: String::new(),
+    })
+}
+
+/// 状态栏当前显示的提示（警告以 "WARN:" 开头）。
+fn status_notice(engine: &Engine) -> Option<String> {
+    engine.components.values().find_map(|c| match c {
+        Component::StatusBar(s) => s.message.clone(),
+        _ => None,
+    })
+}
+
+fn clear_status_notice(engine: &mut Engine) {
+    for c in engine.components.values_mut() {
+        if let Component::StatusBar(s) = c {
+            s.message = None;
+            s.message_expire = None;
+        }
+    }
+}
+
+fn visible_ids_of(engine: &Engine, tree: &str) -> Vec<String> {
+    let Component::Tree(t) = &engine.components[tree] else { panic!("{tree} 不是 Tree 组件") };
+    t.visible_ids.clone()
+}
+
+/// I9（文档点名的例子）：未知的指令 @exyt 产生警告，这一帧被吞掉 ——
+/// 帧里的数据、meta 的 select 与 title 都不生效。
+#[test]
+fn unknown_at_command_warns_and_has_no_side_effects() {
+    let mut engine = make_engine_with_statusbar();
+    attach_sink(&mut engine, 0, None);
+    let before = seed_of(&engine, "T");
+
+    engine.handle_ipc_update("@exyt", &frame_data(&["z"]), &frame(Some("z"), Some("新标题"), Some("x")), 80, 24);
+
+    let notice = status_notice(&engine).expect("应有状态栏警告");
+    assert!(notice.starts_with("WARN:"), "{notice}");
+    assert!(notice.contains("@exyt"), "{notice}");
+    assert_eq!(visible_ids_of(&engine, "T"), vec!["a".to_string(), "b".to_string()]); // 数据没有换
+    assert_eq!(seed_of(&engine, "T"), before);                                         // meta.select 没有生效
+    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert_eq!(t.title_override, None);                                                // meta.title 没有生效
+    assert!(t.sink_partitions.is_empty());                                             // meta.sink 没有播种分区
+}
+
+/// I9：已知指令的参数不合法时同样警告，并且不改动任何状态。
+#[test]
+fn at_commands_with_bad_arguments_warn_and_change_nothing() {
+    let mut engine = make_engine_with_statusbar();
+    attach_sink(&mut engine, 0, None);
+    let relayout_before = engine.needs_relayout;
+    let bad = [
+        "@select", "@select T", "@select T   ", "@select nope id",
+        "@title T", "@title nope 标题",
+        "@set-var", "@set-var k", "@set-var  v",
+        "@layout-show", "@layout-show nobody", "@layout-hide nobody",
+        "@exit now", "@ping x", "@layout-reset all",
+    ];
+    for cmd in bad {
+        clear_status_notice(&mut engine);
+        engine.handle_ipc_update(cmd, "", &frame(None, None, None), 80, 24);
+        let notice = status_notice(&engine).unwrap_or_else(|| panic!("{cmd}：应有状态栏警告"));
+        let word = cmd.split(' ').next().unwrap();
+        assert!(notice.starts_with("WARN:") && notice.contains(word), "{cmd} -> {notice}");
+        engine.handle_ipc_update(cmd, "", &frame(None, None, None), 80, 24); // 重复发送也一样
+    }
+    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));
+    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert_eq!(t.title_override, None);
+    assert!(engine.custom_vars.is_empty());
+    assert!(engine.layout.layout_layers.iter().all(|l| l.visible)); // 图层显隐没有变化
+    assert_eq!(engine.needs_relayout, relayout_before);                // @layout-reset 没有执行
+}
+
+/// 合法的 @ 指令照常生效，不产生警告。
+#[test]
+fn valid_at_commands_do_not_warn() {
+    let mut engine = make_engine_with_statusbar();
+    attach_sink(&mut engine, 1, Some("alice"));
+    engine.sinks.active = 1;
+    engine.apply_selection(SelectionIntent::Revalidate { tree: "T".to_string(), scope: BroadcastScope::All });
+
+    engine.handle_ipc_update("@select T b", "", &frame(None, None, None), 80, 24);
+    assert_eq!(seed_of(&engine, "T"), (Some("b".to_string()), 1));
+    engine.handle_ipc_update("@title T hello", "", &frame(None, None, None), 80, 24);
+    engine.handle_ipc_update("@set-var k v", "", &frame(None, None, None), 80, 24);
+    engine.handle_ipc_update("@layout-hide Popup", "", &frame(None, None, None), 80, 24);
+    engine.handle_ipc_update("@layout-show Popup", "", &frame(None, None, None), 80, 24);
+    engine.handle_ipc_update("@ping", "", &frame(None, None, None), 80, 24);
+    engine.handle_ipc_update("@select T a", "", &frame(None, None, Some("alice")), 80, 24); // 作用域内在线
+
+    assert_eq!(status_notice(&engine), None);
+    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert_eq!(t.title_override.as_deref(), Some("hello"));
+    assert_eq!(engine.custom_vars.get("k").map(String::as_str), Some("v"));
+    assert!(engine.layout.layout_layers.iter().all(|l| l.visible));
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+}
+
+/// W1：分区帧点名了一个没有在线端的 client_key —— 数据照常写入，但发出警告。
+#[test]
+fn partition_frame_for_a_key_without_an_online_sink_warns() {
+    let mut engine = make_engine_with_statusbar();
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, Some("alice"));
+
+    engine.handle_ipc_update("T", &frame_data(&["x"]), &frame(None, None, Some("nobody")), 80, 24);
+    let notice = status_notice(&engine).expect("应有状态栏警告");
+    assert!(notice.starts_with("WARN:") && notice.contains("nobody"), "{notice}");
+    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert!(t.sink_partitions.contains_key("nobody")); // 数据仍然写入了
+
+    clear_status_notice(&mut engine);
+    engine.handle_ipc_update("T", &frame_data(&["y"]), &frame(None, None, Some("alice")), 80, 24);
+    assert_eq!(status_notice(&engine), None); // alice 在线：不警告
+
+    engine.sink_client_keys.remove(&1); // alice 断开
+    engine.sinks.states.remove(&1);
+    clear_status_notice(&mut engine);
+    engine.handle_ipc_update("T", &frame_data(&["z"]), &frame(None, None, Some("alice")), 80, 24);
+    let notice = status_notice(&engine).expect("应有状态栏警告");
+    assert!(notice.contains("alice"), "{notice}");
+}
+
+/// W1：@select 带 --sink 时，该 client_key 没有在线端 —— 选中无处落，发出警告。
+#[test]
+fn select_for_a_key_without_an_online_sink_warns() {
+    let mut engine = make_engine_with_statusbar();
+    attach_sink(&mut engine, 0, None);
+    attach_sink(&mut engine, 1, Some("alice"));
+
+    engine.handle_ipc_update("@select T b", "", &frame(None, None, Some("nobody")), 80, 24);
+    let notice = status_notice(&engine).expect("应有状态栏警告");
+    assert!(notice.starts_with("WARN:") && notice.contains("nobody"), "{notice}");
+    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0)); // ClientKey 作用域不碰种子
+
+    clear_status_notice(&mut engine);
+    engine.handle_ipc_update("@select T b", "", &frame(None, None, Some("alice")), 80, 24);
+    assert_eq!(status_notice(&engine), None);
+    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+}

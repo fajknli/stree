@@ -184,14 +184,21 @@ impl Engine {
     /// 系统指令（@exit / @layout-* / @select / @title / @set-var）。
     /// 返回 true = 该帧是系统指令，已处理；false = 普通组件帧，由分发器继续。
     /// 【可见性】IPC 薄分发器在 engine/transactions.rs，这里标 `pub(in crate::app)`。
+    /// `@` 指令的分发。指令词表是封闭的（I9）：
+    ///   * 不以 `@` 开头的 target 是普通组件名：返回 false，由调用方按组件处理；
+    ///   * 以 `@` 开头的 target 一律在这里处理完毕并返回 true（这一帧被吞掉，不再按组件解释）；
+    ///   * 未知的指令、已知指令但参数不合法：发出警告（状态栏 + 日志），不产生任何副作用。
+    /// 拼错指令意味着意图落空，不能无声无息。
     pub(in crate::app) fn handle_system_command(&mut self, target: &str, meta: &crate::ipc::FrameMeta, term_width: u16, term_height: u16) -> bool {
+        if !target.starts_with('@') {
+            return false;
+        }
         let sink = meta.sink_or_empty();
         match target {
             "@exit" => {
                 crate::signal::request_quit();
-                true
             }
-            "@ping" => true,
+            "@ping" => {}
             "@layout-reset" => {
                 self.layout.window_rect_overrides.clear();
                 self.layout.window_rect_overrides_dims = (0, 0); // 【P4】布局真相重建，拖拽几何 dims 戳一并失效
@@ -202,38 +209,61 @@ impl Engine {
                 // 【P2 修复】布局真相重建此前漏置旗标 —— v1 靠每 tick 无条件预键重算兜底；
                 // 多投影时代 render_all 的 force_full 同样依赖旗标，必须显式置位。
                 self.needs_relayout = true;
-                true
             }
-            _ => {
-                if let Some(layer_name) = target.strip_prefix("@layout-show ") {
-                    self.set_layout_visible(layer_name.trim(), true);
-                    true
-                } else if let Some(layer_name) = target.strip_prefix("@layout-hide ") {
-                    self.set_layout_visible(layer_name.trim(), false);
-                    true
-                } else if let Some(args) = target.strip_prefix("@select ") {
-                    let parts: Vec<&str> = args.splitn(2, ' ').collect();
-                    if parts.len() == 2 {
-                        // 【R5】operator 的选中按作用域广播，各端按自身数据面解析：
-                        // 带 --sink 只写该 client_key 的在线端；不带则写全部端与蓝本种子。
-                        let scope = if sink.is_empty() {
-                            crate::app::engine::write::BroadcastScope::All
-                        } else {
-                            crate::app::engine::write::BroadcastScope::ClientKey(sink.to_string())
-                        };
-                        self.operator_select(parts[0], parts[1], scope, term_width, term_height);
+            _ => self.handle_parameterized_command(target, &sink, term_width, term_height),
+        }
+        true
+    }
+
+    /// 带参数的 `@` 指令：@layout-show / @layout-hide / @select / @title / @set-var。
+    /// 不带参数的指令后面跟了内容、词表之外的指令，都在这里告警。
+    fn handle_parameterized_command(&mut self, target: &str, sink: &str, term_width: u16, term_height: u16) {
+        let (word, args) = match target.split_once(' ') {
+            Some((word, args)) => (word, args),
+            None => (target, ""),
+        };
+        match word {
+            "@layout-show" | "@layout-hide" => {
+                let name = args.trim();
+                match self.layer_index_of(name) {
+                    Some(idx) => self.apply_layer_visibility(idx, word == "@layout-show"),
+                    None if name.is_empty() => {
+                        self.warn_operator(&format!("{word}：缺少图层或窗口名（用法：{word} <名称>）"));
                     }
-                    true
-                } else if let Some(args) = target.strip_prefix("@title ") {
-                    let parts: Vec<&str> = args.splitn(2, ' ').collect();
-                    if parts.len() == 2 {
-                        self.set_tree_title(parts[0], parts[1]);
-                        self.mark_dirty(parts[0]);
+                    None => {
+                        self.warn_operator(&format!("{word}：没有名为「{name}」的图层或窗口"));
                     }
-                    true
-                } else if let Some(args) = target.strip_prefix("@set-var ") {
-                    let mut parts = args.splitn(2, ' ');
-                    if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                }
+            }
+            "@select" | "@title" => {
+                // <树> <参数>：第二个参数可以含空格
+                let mut parts = args.splitn(2, ' ');
+                let tree = parts.next().unwrap_or("");
+                let arg = parts.next();
+                let usage = if word == "@select" { "@select <树> <id>" } else { "@title <树> <标题>" };
+                if tree.is_empty() || arg.is_none_or(|a| a.trim().is_empty()) {
+                    self.warn_operator(&format!("{word}：参数不完整（用法：{usage}）"));
+                } else if !matches!(self.components.get(tree), Some(Component::Tree(_))) {
+                    self.warn_operator(&format!("{word}：{tree} 不是树组件"));
+                } else if word == "@select" {
+                    // 【R5】operator 的选中按作用域广播，各端按自身数据面解析：
+                    // 带 --sink 只写该 client_key 的在线端；不带则写全部端与蓝本种子。
+                    let scope = if sink.is_empty() {
+                        crate::app::engine::write::BroadcastScope::All
+                    } else {
+                        crate::app::engine::write::BroadcastScope::ClientKey(sink.to_string())
+                    };
+                    self.operator_select(tree, arg.unwrap_or(""), scope, term_width, term_height);
+                } else {
+                    self.set_tree_title(tree, arg.unwrap_or(""));
+                    self.mark_dirty(tree);
+                }
+            }
+            "@set-var" => {
+                // <名> <值>：值可以为空串
+                let mut parts = args.splitn(2, ' ');
+                match (parts.next(), parts.next()) {
+                    (Some(k), Some(v)) if !k.is_empty() => {
                         self.custom_vars.insert(k.to_string(), v.to_string());
                         for (n, c) in &self.components {
                             if matches!(c, Component::StatusBar(_)) {
@@ -241,11 +271,13 @@ impl Engine {
                             }
                         }
                     }
-                    true
-                } else {
-                    false // 【新增】如果以上系统命令都不匹配，说明是普通组件，返回 false
+                    _ => self.warn_operator("@set-var：参数不完整（用法：@set-var <名> <值>）"),
                 }
             }
+            "@exit" | "@ping" | "@layout-reset" => {
+                self.warn_operator(&format!("{word} 不接受参数：「{args}」已忽略"));
+            }
+            _ => self.warn_operator(&format!("未知的指令 {word}（已忽略）")),
         }
     }
 

@@ -55,6 +55,13 @@ impl Engine {
         }
     }
 
+    /// operator 侧的警告（I9 / W1）：写日志（daemon 的标准错误即日志流），
+    /// 并在状态栏提示 3 秒。布局里没有状态栏时只有日志。
+    pub fn warn_operator(&mut self, msg: &str) {
+        eprintln!("[WARN] {msg}");
+        self.set_status_notice(&format!("WARN: {msg}"));
+    }
+
     /// 状态栏临时提示（3 秒过期，复用 @message 系统命令的展示通道）。
     /// daemon 下被忽略的动词用它告知 attach 端"发生了什么"，而不是无声吞掉按键。
     pub fn set_status_notice(&mut self, msg: &str) {

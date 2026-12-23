@@ -107,20 +107,18 @@ impl Engine {
         }
     }
 
+    /// 图层或窗口名（也接受图层序号）对应的图层下标；找不到返回 None。
+    pub(in crate::app) fn layer_index_of(&self, name: &str) -> Option<usize> {
+        let found = self.layout.layout_layers.iter()
+            .position(|layer| LayoutEngine::layout_contains_window(layer, name));
+        match found {
+            Some(idx) => Some(idx),
+            None => name.parse::<usize>().ok().filter(|idx| *idx < self.layout.layout_layers.len()),
+        }
+    }
+
     pub fn set_layout_visible(&mut self, name: &str, visible: bool) {
-        let mut found_idx = None;
-        for (i, layer) in self.layout.layout_layers.iter().enumerate() {
-            if LayoutEngine::layout_contains_window(layer, name) {
-                found_idx = Some(i);
-                break;
-            }
-        }
-        if found_idx.is_none() {
-            if let Ok(idx) = name.parse::<usize>() {
-                if idx < self.layout.layout_layers.len() { found_idx = Some(idx); }
-            }
-        }
-        if let Some(idx) = found_idx {
+        if let Some(idx) = self.layer_index_of(name) {
             self.apply_layer_visibility(idx, visible);
         }
     }

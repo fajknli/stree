@@ -323,7 +323,7 @@ impl Engine {
 
     /// 作用域内的在线端（升序，结果与 HashMap 迭代序无关）。
     /// 在线 = 已有投影态（sinks.states 有条目）。
-    fn sinks_in_scope(&self, scope: &BroadcastScope) -> Vec<u64> {
+    pub(in crate::app) fn sinks_in_scope(&self, scope: &BroadcastScope) -> Vec<u64> {
         let mut sids: Vec<u64> = match scope {
             BroadcastScope::All => self.sinks.states.keys().copied().collect(),
             BroadcastScope::ClientKey(key) => self.sink_client_keys

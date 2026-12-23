@@ -163,6 +163,13 @@ impl Engine {
         self.clear_search_after_data_update(tree, Some(key));
     }
 
+    /// 【W1】operator 点名的 client_key 此刻没有在线端（--sink 拼写错误，或该端不在线）。
+    fn warn_if_no_online_sink(&mut self, key: &str, what: &str) {
+        if self.sinks_in_scope(&BroadcastScope::ClientKey(key.to_string())).is_empty() {
+            self.warn_operator(&format!("{what}，但 client_key {key} 没有在线端（--sink 是否拼错？）"));
+        }
+    }
+
     /// 标题直写（T1 / T2 / T3 共用）：全局单槽 title_override。
     pub(in crate::app) fn set_tree_title(&mut self, tree: &str, title: &str) {
         if let Some(Component::Tree(t)) = self.components.get_mut(tree) {
@@ -226,6 +233,9 @@ impl Engine {
         term_height: u16,
     ) {
         if let Some(mut result) = self.apply_data_update(tree, data, Some(key)) {
+            // 【W1】点名了一个没有在线端的 client_key：数据照常写入（分区跨重连存活），
+            // 但要有警告 —— 此前 --sink 拼错只会静默播种一个没人读取的分区。
+            self.warn_if_no_online_sink(key, &format!("{tree} 的分区数据已写入"));
             if let Some(title) = &meta.title {
                 self.set_tree_title(tree, title);
             }
@@ -260,8 +270,10 @@ impl Engine {
             scope: scope.clone(),
         });
         if let BroadcastScope::ClientKey(key) = &scope {
-            // 作用域内没有在线端：无人观看，选中无处落，也不挂起刷新（原行为）
-            if !self.sink_client_keys.values().any(|k| k == key) {
+            // 【W1】作用域内没有在线端：无人观看，选中无处落，也不挂起刷新（原行为），
+            // 并发出警告。
+            if self.sinks_in_scope(&BroadcastScope::ClientKey(key.clone())).is_empty() {
+                self.warn_operator(&format!("@select：client_key {key} 没有在线端（--sink 是否拼错？）"));
                 return;
             }
             self.refresh_partition_sinks(tree, key, false, false, term_width, term_height);
