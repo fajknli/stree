@@ -15,14 +15,15 @@
 // - CURR/PREV buffer 尺寸不符自动重建 → 投影 resize 后布局/缓冲自愈。
 
 mod app;
-mod attach; // ← 新增
+mod attach;
 mod config;
 mod exec;
 mod ipc;
 mod layout;
+mod log_setup;
 mod protocol;
-mod registry; // ← 新增
-mod runtime; // ← 新增：运行目录（${XDG_RUNTIME_DIR:-/tmp/stree-$UID}，0700）
+mod registry;
+mod runtime;
 mod search;
 mod signal;
 mod style;
@@ -140,6 +141,8 @@ enum Commands {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let is_daemon = cli.daemon.is_some() && std::env::var("STREE_DAEMON_CHILD").is_ok();
+    let _log_path = log_setup::init(is_daemon);
 
     if let Some(Commands::Update { target, key, sink, after_select, after_title, follow, pixels, nul }) = cli.command {
         return ipc::run_ctrl_command(
@@ -194,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("STREE_SOCK", ipc_server.socket_path.clone());
 
     if let Err(e) = signal::init_signal_handler() {
-        eprintln!("[WARN] 信号监听初始化失败: {}", e);
+        log_warn!("信号监听初始化失败: {}", e);   // 不再碰终端
     }
 
     // 解析多图层布局
@@ -278,6 +281,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     terminal::enable_raw_mode()?;
 
     let scroll_step = cli.scroll_step;
+
+    // 前台也把 libc 层的 stderr/stdout 定向到日志文件：
+    // 任何第三方/未来遗漏的 eprintln 都不会糊到 raw mode 屏幕上
+    if let Some(p) = &_log_path {
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO); }
+            // stdout 保留：main.rs:530 退出时 println! 打印选中 id 是设计行为
+        }
+    }
 
     // 【性能优化】将事件队列移到循环外，避免每帧分配内存
     let mut key_events: Vec<crossterm::event::KeyEvent> = Vec::with_capacity(16);
@@ -561,7 +574,9 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
         cmd.stdout(std::process::Stdio::from(log_file));
         cmd.stderr(std::process::Stdio::from(stderr_file));
     }
-    eprintln!("[stree-daemon] 日志: {}", log_path.display());
+    if std::io::stderr().is_terminal() {
+        eprintln!("[stree-daemon] 日志: {}", log_path.display());
+    }
 
     // setsid：脱离 controlling terminal。tmux kill-session 的 SIGHUP 传不到子进程。
     {
@@ -915,7 +930,8 @@ fn daemon_sink_pass(
     // daemon 存活、状态保留；该端重连（新 sink_id）时走 Full 帧重新对齐。
     if engine.client_detach_requested {
         engine.client_detach_requested = false;
-        eprintln!("[stree-attach] 投影 {} 请求退出（__EXIT__），断开该投影，会话继续运行", sid);
+        log_info!("投影 {} 请求退出（__EXIT__），会话继续", sid);
+
         attach.kick(sid);
         *detached = Some(sid);
     }
@@ -962,7 +978,7 @@ fn daemon_shutdown(ipc_server: &ipc::IpcServer, attach: &mut attach::AttachServe
     let _ = std::fs::remove_file(&ipc_server.socket_path);
     attach.cleanup();
     let _ = registry::remove(daemon_key, std::process::id());
-    eprintln!("[stree-daemon] '{}' 已退出并完成清理", daemon_key);
+    log_info!("'{}' 已退出并完成清理", daemon_key);
 }
 
 /// `stree ls`：注册表全量 + ping 探活。

@@ -1,5 +1,6 @@
 // src/layout/parser.rs
 
+use crate::{log_warn, log_error};
 use super::{
     Anchor, BorderStyle, Coord, Direction, Layout, LayoutLayer, LayoutNode, WindowSize,
     default_layout, generate_container_id_pub,
@@ -44,7 +45,7 @@ impl Layout {
                 }],
             },
             None => {
-                eprintln!("[WARN] 布局字符串无效，使用默认布局: {}", s);
+                log_warn!("布局字符串无效，使用默认布局: {}", s);
                 default_layout()
             }
         }
@@ -74,7 +75,7 @@ pub fn parse_layouts(layout_args: &[String]) -> Layout {
                 float_pct: None,
             });
         } else {
-            eprintln!("[WARN] 布局字符串无效，已跳过: {}", s);
+            log_warn!("布局字符串无效，已跳过: {}", s);
         }
     }
     if layers.is_empty() {
@@ -106,7 +107,7 @@ fn parse_anchored_layer(s: &str, z_index: usize) -> Option<LayoutLayer> {
 
     let parts: Vec<&str> = coords_str.splitn(2, ',').collect();
     if parts.len() != 2 {
-        eprintln!("[WARN] @() 坐标格式无效，期望 @(x,y): {}", s);
+        log_warn!("@() 坐标格式无效，期望 @(x,y): {}", s);
         return None;
     }
 
@@ -246,7 +247,7 @@ fn parse_children(s: &str) -> Option<Vec<LayoutNode>> {
                     // 【还债】不再静默吞字：片段解析失败必须留痕，否则界面直接少一块却无从排查
                     let seg = s[start..i].trim();
                     if !seg.is_empty() {
-                        eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
+                        log_error!("布局片段无法解析，已跳过: '{}'", seg);
                     }
                 }
                 start = i + 1;
@@ -261,7 +262,7 @@ fn parse_children(s: &str) -> Option<Vec<LayoutNode>> {
         } else {
             let seg = s[start..].trim();
             if !seg.is_empty() {
-                eprintln!("[stree-layout] 错误：布局片段无法解析，已跳过: '{}'", seg);
+                log_error!("布局片段无法解析，已跳过: '{}'", seg);
             }
         }
     }
@@ -277,7 +278,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
     let s = s.trim();
 
     if !s.starts_with("area") {
-        eprintln!("[WARN] 未知窗口类型，期望 'area': {}", s);
+        log_error!("未知窗口类型，期望 'area': {}", s);
         return None;
     }
 
@@ -294,7 +295,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
                 match (parse_percent_to_mille(w_pct), parse_percent_to_mille(h_pct)) {
                     (Some(w), Some(h)) => Some(WindowSize::Percent2D(w, h)),
                     _ => {
-                        eprintln!("[stree-layout] 错误：百分比尺寸无效 '({},{})': {}", w_str, h_str, s);
+                        log_error!("百分比尺寸无效 '({},{})': {}", w_str, h_str, s);
                         return None;
                     }
                 }
@@ -302,7 +303,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
                 match (w_str.parse::<u16>(), h_str.parse::<u16>()) {
                     (Ok(w), Ok(h)) => Some(WindowSize::Absolute2D(w, h)),
                     _ => {
-                        eprintln!("[stree-layout] 错误：绝对尺寸无效 '({},{})': {}", w_str, h_str, s);
+                        log_error!("绝对尺寸无效 '({},{})': {}", w_str, h_str, s);
                         return None;
                     }
                 }
@@ -311,7 +312,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
             match parse_percent_to_mille(p_str) {
                 Some(v) => Some(WindowSize::Percent(v)),
                 None => {
-                    eprintln!("[stree-layout] 错误：百分比尺寸无效 '{}': {}", p_str, s);
+                    log_error!("百分比尺寸无效 '{}': {}", p_str, s);
                     return None;
                 }
             }
@@ -321,7 +322,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
             match auto_str.parse::<u16>() {
                 Ok(v) => Some(WindowSize::Auto(v)),
                 Err(_) => {
-                    eprintln!("[stree-layout] 错误：auto 高度无效 'auto:{}': {}", auto_str, s);
+                    log_error!("auto 高度无效 'auto:{}': {}", auto_str, s);
                     return None;
                 }
             }
@@ -331,7 +332,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
             match size_str.parse::<u16>() {
                 Ok(v) => Some(WindowSize::Absolute(v)),
                 Err(_) => {
-                    eprintln!("[stree-layout] 错误：尺寸无效 '{}': {}", size_str, s);
+                    log_error!("尺寸无效 '{}': {}", size_str, s);
                     return None;
                 }
             }
@@ -363,7 +364,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
         // 【还债】窗口名吞嵌套语法的静默降级：名字里出现布局语法字符
         // （括号/逗号/未闭合容器）几乎必然是写错了，明确报错而不是吞成窗口名。
         if n.contains('(') || n.contains('[') || n.contains(')') || n.contains(']') || n.contains(',') {
-            eprintln!("[stree-layout] 错误：窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'", n, s);
+            log_error!("窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'", n, s);
             return None;
         }
         n
@@ -379,7 +380,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
     };
 
     if name.is_empty() {
-        eprintln!("[WARN] 窗口名称为空: {}", s);
+        log_warn!("窗口名称为空: {}", s);
         return None;
     }
 

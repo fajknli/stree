@@ -205,6 +205,7 @@ vertical(
 | :--- | :--- | :--- |
 | `nohover:` | Tree, View | 鼠标悬停不夺焦（滚轮仍可滚动）。防误触 |
 | `nofocus:` | Tree, View | 完全不可聚焦（Tab/方向键/悬停/点击全跳过）。纯展示面板 |
+| `dragscroll:` | View | 启用鼠标拖拽内容区以滚动视图（仅限纯文本）。 |
 | `click:` | Tree | 单击节点即触发 `click` 信号（默认需双击或 Enter 触发 `confirm`） |
 | `focus:` | Tree | 获得键盘焦点时触发 `focus` 信号 |
 | `nomark:` | Tree | 关闭引擎内置的 `__marked__` 标签渲染（标记完全交给你自己的脚本时用） |

@@ -30,6 +30,7 @@ pub struct ViewState {
     pub needs_graphic_clear: bool,
     pub keymap: String,
     pub tab_width: usize,
+    pub dragscroll: bool,
 }
 
 /// 【P10】per-sink 视图内容槽：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立，
@@ -44,6 +45,7 @@ pub struct ViewSlot {
     pub needs_graphic_clear: bool,
     pub child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
     pub tab_width: usize,
+    pub max_line_width: usize,
 }
 
 impl Default for ViewSlot {
@@ -56,6 +58,7 @@ impl Default for ViewSlot {
             needs_graphic_clear: false,
             child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tab_width: 8,
+            max_line_width: 0,
         }
     }
 }
@@ -72,6 +75,7 @@ impl ViewSlot {
             needs_graphic_clear: self.needs_graphic_clear,
             child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tab_width: self.tab_width,
+            max_line_width: self.max_line_width,
         }
     }
 }

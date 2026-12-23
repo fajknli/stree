@@ -15,6 +15,7 @@
 //     显式 async_exec_tx 发送方在用，语义保持原样等待后续审计。
 // ============================================================================
 
+use crate::log_warn;
 use crate::app::{Component, Engine, VOID_SINK};
 
 impl Engine {
@@ -58,7 +59,7 @@ impl Engine {
     /// operator 侧的警告（I9 / W1）：写日志（daemon 的标准错误即日志流），
     /// 并在状态栏提示 3 秒。布局里没有状态栏时只有日志。
     pub fn warn_operator(&mut self, msg: &str) {
-        eprintln!("[WARN] {msg}");
+        log_warn!("{}", msg);
         self.set_status_notice(&format!("WARN: {msg}"));
     }
 
@@ -139,12 +140,44 @@ impl Engine {
                             slot.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
                         }
 
-                        slot.content = if is_graphic {
-                            crate::app::view::ViewContent::Graphic(content_bytes)
+                        if is_graphic {
+                            slot.content = crate::app::view::ViewContent::Graphic(content_bytes);
+                            slot.max_line_width = 0; // 图形不需要行宽缓存
                         } else {
                             let text = String::from_utf8_lossy(&content_bytes).to_string();
-                            crate::app::view::ViewContent::Text(text)
-                        };
+
+                            // 核心逻辑 计算并缓存最大行宽 (O(N) 仅在此处执行一次)
+                            let max_w = text.lines().map(|line| {
+                                let mut width = 0;
+                                let mut chars = line.chars().peekable();
+
+                                while let Some(c) = chars.next() {
+                                    if c == '\x1b' {
+                                        // 健壮地跳过 ANSI 转义序列 (如 \x1b[38;2;255;0;0m)
+                                        if chars.peek() == Some(&'[') {
+                                            chars.next(); // 消耗 '['
+                                            while let Some(ec) = chars.next() {
+                                                // ANSI 序列以 '@' 到 '~' 之间的字符结束
+                                                if ec >= '@' && ec <= '~' {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else if c == '\t' {
+                                        // Tab 宽度计算：补齐到下一个 tab_width 的倍数
+                                        let rem = width % slot.tab_width;
+                                        width += if rem == 0 { slot.tab_width } else { slot.tab_width - rem };
+                                    } else {
+                                        // 轻量级宽度估算：ASCII 占 1，非 ASCII (如中文/Emoji) 占 2
+                                        width += if c.is_ascii() { 1 } else { 2 };
+                                    }
+                                }
+                                width
+                            }).max().unwrap_or(0);
+
+                            slot.content = crate::app::view::ViewContent::Text(text);
+                            slot.max_line_width = max_w; // 写入缓存 拖拽时直接读取
+                        }
                         slot.graphic_dirty = true; // 只有真正改变时才标记 dirty
                     }
                     true

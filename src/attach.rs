@@ -25,6 +25,7 @@
 // - ui/mod.rs render_all 在 needs_relayout 或 sink.prev_rects 为空时走 force_full（SGR 复位 + Clear All + 全量 diff）；
 // - CURR/PREV buffer 尺寸不符时自动重建（ui/mod.rs L81/L168）：投影 resize 后布局/缓冲自愈。
 
+use crate::log_warn;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind, MouseButton, EnableMouseCapture, DisableMouseCapture};
 use crossterm::{cursor, terminal, ExecutableCommand};
 use std::io::{Read, Write};
@@ -511,7 +512,7 @@ impl AttachServer {
         match sess.tx.try_send(frame) {
             Ok(_) => true,
             Err(mpsc::TrySendError::Full(_)) => {
-                eprintln!("[WARN] Sink {} 队列已满，RUN 帧被丢弃（客户端背压）。", sink_id);
+                log_warn!("Sink {} 队列已满，RUN 帧被丢弃(客户端背压)", sink_id);
                 false
             }
             Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -572,6 +573,7 @@ impl AttachServer {
                 // 这防止了 Daemon 内存溢出，且主循环绝不阻塞。
                 sess.pending_full = true;
                 eprintln!("[WARN] Sink {} 队列已满，触发背压丢弃 Diff 帧。", sink_id);
+                log_warn!("Sink {} 队列已满，触发背压丢弃 Diff 帧。", sink_id);
             }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 // 客户端已断开，写线程已退出，主循环稍后会通过 drain_upstream 清理

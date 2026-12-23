@@ -29,13 +29,14 @@ Each flag is its own mini-grammar, and **the engine uses a different colon-split
 ### Worked example: `--view`
 
 ```bash
---view "nohover:nofocus:keymap:none:tabwidth:4:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
+--view "nohover:nofocus:keymap:none:tabwidth:4:dragscroll:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
 ```
 
 ```text
 nohover:            → prefix (hover does not steal focus)
 nofocus:            → prefix (completely unfocusable)
 keymap:none         → prefix (keymap chain named "none", eaten up to next colon)
+dragscroll:         → prefix (enables mouse drag-to-scroll for text content)
 tabwidth:4          → prefix (Tab expands to next tab stop every 4 cols; View-only)
 Preview             → component name (mounted onto the "Preview" window from --layout)
 $VIEW_BIN/fm-...    → data source command (colons here are safe)
@@ -107,6 +108,7 @@ There are 10 prefixes, and each component type only accepts its own:
 | :--- | :--- | :--- |
 | `nohover:` | Tree, View | Mouse hover does not steal keyboard focus. Wheel still scrolls the component. |
 | `nofocus:` | Tree, View | Completely unfocusable (Tab / arrow / hover / click all skip it). Pure display. |
+|`dragscroll:` | View | Enables mouse drag-to-scroll (vertical & horizontal) for text content. Ignored for Sixel/Pixels to prevent visual tearing. |
 | `click:` | Tree | Emit `click` signal on single mouse click. |
 | `focus:` | Tree | Emit `focus` signal when gaining keyboard focus. |
 | `nomark:` | Tree | Disable the engine's built-in `__marked__` tag rendering. |
@@ -127,6 +129,7 @@ Details:
 - **tabwidth:** View renders `\t` by expanding to the next tab stop (width from this prefix, default 8). `\t` has `unicode_width == None`, so older builds treated it as zero-width and indentation vanished; now fixed. Only View consumes it — Tree indent is built from spaces, so a `tabwidth:` on a Tree is parsed and dropped.
 - **instant:** for input boxes that need an immediate y/n style answer.
 - **search:** turns an input box into a live search bar using the engine's native input injection.
+- **Drag-to-scroll**: If the `dragscroll:` prefix is declared, clicking and dragging the mouse within the text content area (excluding borders) will smoothly scroll the view. This provides a touch-like interaction without stealing keyboard focus.
 
 ### --tree
 

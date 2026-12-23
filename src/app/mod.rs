@@ -153,6 +153,13 @@ pub struct DragState {
     pub initial_height: u16,
     pub initial_anchor_x: u16,
     pub initial_anchor_y: u16,
+
+    // View 内容拖拽状态
+    pub content_drag_view: Option<String>,
+    pub content_drag_start_col: u16,
+    pub content_drag_start_row: u16,
+    pub content_drag_start_v_scroll: usize,
+    pub content_drag_start_h_scroll: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -309,12 +316,13 @@ pub struct Engine {
     pub layout: crate::app::engine::layout::LayoutEngine,
 }
 
-fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, &str) {
+fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, bool, &str) {
     let mut no_hover = false;
     let mut no_focus = false;
     let mut search_scope = "all".to_string();
     let mut keymap = "default".to_string();
     let mut tab_width = 8usize;
+    let mut dragscroll = false;
     let mut rest = cfg_str.trim();
 
     loop {
@@ -322,6 +330,8 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
             no_hover = true; rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("nofocus:") {
             no_focus = true; rest = stripped.trim();
+        } else if let Some(stripped) = rest.strip_prefix("dragscroll:") {
+            dragscroll = true; rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("search-scope:") {
             if let Some(end_idx) = stripped.find(':') {
                 search_scope = stripped[..end_idx].to_string();
@@ -345,7 +355,7 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
             break;
         }
     }
-    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), rest)
+    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), dragscroll, rest)
 }
 
 fn parse_component_prefixes(cfg: &str) -> (bool, bool, bool, &str) {
@@ -409,8 +419,7 @@ impl Engine {
         let mut first_tree_name = None;
 
         for t_cfg in trees {
-            // 【修复】解构出 5 个返回值
-            let (no_hover, no_focus, search_scope, keymap, _tab_width, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
+            let (no_hover, no_focus, search_scope, keymap, _tab_width, _dragscroll, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
             let (click_to_fire, focus_to_fire, nomark, rest) = parse_component_prefixes(rest_cfg);
             let markable = !nomark;
             let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -484,7 +493,8 @@ impl Engine {
         }
 
         for v_cfg in views {
-            let (no_hover, no_focus, _search_scope, keymap, tab_width, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+            let (no_hover, no_focus, _search_scope, keymap, tab_width, dragscroll, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+
             // 【tabwidth】View 专属前缀：剥离 tabwidth:N（Tree 不认，故不塞进共用解析函数）
             let parts: Vec<&str> = rest_cfg.splitn(2, ':').collect();
             let name = parts[0].to_string();
@@ -501,6 +511,7 @@ impl Engine {
                 needs_graphic_clear: false,
                 keymap,
                 tab_width,
+                dragscroll,
             }));
         }
 

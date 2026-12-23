@@ -1,5 +1,6 @@
 // src/style/mod.rs
 
+use crate::log_warn;
 use crossterm::style::Color;
 use regex::Regex;
 use std::collections::HashMap;
@@ -38,7 +39,7 @@ impl StyleEngine {
 
         let parts: Vec<&str> = input.split('=').collect();
         if parts.len() < 2 {
-            eprintln!("[WARN] 样式配置格式无效，缺少 '=': {}", input);
+            log_warn!("样式配置格式无效，缺少 '=': {}", input);
             return engine;
         }
 
@@ -109,7 +110,7 @@ impl StyleEngine {
             match Regex::new(pattern) {
                 Ok(r) => RuleMatcher::Regex(r),
                 Err(e) => {
-                    eprintln!("[WARN] 正则编译失败 '{}': {}，降级为精确匹配", pattern, e);
+                    log_warn!("正则编译失败 '{}': {}，降级为精确匹配", pattern, e);
                     RuleMatcher::Exact(pattern.to_string())
                 }
             }
@@ -128,12 +129,12 @@ impl StyleEngine {
                 if let Some(rgb) = parse_hex_color(&s) { // 去掉 Self::
                     fg_color = Some(rgb);
                 } else {
-                    eprintln!("[WARN] 无效的十六进制颜色: {}", s);
+                    log_warn!("无效的十六进制颜色: {}", s);
                 }
             } else if let Some(&color) = self.color_map.get(&s) {
                 fg_color = Some(color);
             } else if !s.is_empty() {
-                eprintln!("[WARN] 未知样式属性: {}", s);
+                log_warn!("未知样式属性: {}", s);
             }
         }
 
@@ -238,10 +239,10 @@ impl UiTheme {
                     "error_fg" => theme.error_fg = color,
                     "error_bg" => theme.error_bg = color,
                     "empty_data_fg" => theme.empty_data_fg = color,
-                    _ => eprintln!("[WARN] 未知 UI 颜色键: {}", key),
+                    _ => log_warn!("未知 UI 颜色键: {}", key),
                 }
             } else {
-                eprintln!("[WARN] 无效的十六进制颜色: {}", val);
+                log_warn!("无效的十六进制颜色: {}", val);
             }
         }
         theme

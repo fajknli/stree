@@ -1,5 +1,6 @@
 // src/protocol/mod.rs
 
+use crate::log_warn;
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::fs::File;
@@ -68,11 +69,7 @@ pub fn parse_entities<R: BufRead>(reader: R) -> anyhow::Result<Dataset> {
         };
 
         if fields.len() < start_idx + 4 {
-            eprintln!(
-                "[WARN] 第 {} 行字段不足4列，已跳过: {}",
-                line_num + 1,
-                line
-            );
+            log_warn!("第 {} 行字段不足4列，已跳过: {}", line_num + 1, line);
             continue;
         }
 
@@ -83,11 +80,7 @@ pub fn parse_entities<R: BufRead>(reader: R) -> anyhow::Result<Dataset> {
         let tags = fields[start_idx + 3].trim().to_string();
 
         if id.is_empty() {
-            eprintln!(
-                "[WARN] 第 {} 行 ID 为空，已跳过: {}",
-                line_num + 1,
-                line
-            );
+            log_warn!("第 {} 行 ID 为空，已跳过: {}", line_num + 1, line);
             continue;
         }
 
@@ -132,11 +125,7 @@ pub fn parse_relations(relations_path: Option<&str>) -> anyhow::Result<Vec<Relat
         let fields: Vec<&str> = line.split('\t').collect();
 
         if fields.len() < 2 {
-            eprintln!(
-                "[WARN] 关联表第 {} 行字段不足2列，已跳过: {}",
-                line_num + 1,
-                line
-            );
+            log_warn!("关联表第 {} 行字段不足2列，已跳过: {}", line_num + 1, line);
             continue;
         }
 
@@ -144,11 +133,7 @@ pub fn parse_relations(relations_path: Option<&str>) -> anyhow::Result<Vec<Relat
         let child_id = fields[1].trim().to_string();
 
         if parent_id.is_empty() || child_id.is_empty() {
-            eprintln!(
-                "[WARN] 关联表第 {} 行包含空ID，已跳过: {}",
-                line_num + 1,
-                line
-            );
+            log_warn!("关联表第 {} 行包含空ID，已跳过: {}", line_num + 1, line);
             continue;
         }
 

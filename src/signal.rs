@@ -1,6 +1,7 @@
 // src/signal.rs
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::log_info;
 
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
@@ -20,14 +21,14 @@ pub fn init_signal_handler() -> Result<(), Box<dyn std::error::Error>> {
                 match sig {
                     SIGUSR1 => {
                         RELOAD_REQUESTED.store(true, Ordering::SeqCst);
-                        eprintln!("[SIGNAL] 收到 SIGUSR1，标记重载");
+                        log_info!("收到 SIGUSR1，标记重载");
                     }
                     SIGINT => {
-                        eprintln!("[SIGNAL] 收到 SIGINT，标记退出");
+                        log_info!("收到 SIGINT，标记退出");
                         SHOULD_QUIT.store(true, Ordering::SeqCst);
                     }
                     SIGTERM => {
-                        eprintln!("[SIGNAL] 收到 SIGTERM，标记退出");
+                        log_info!("收到 SIGTERM，标记退出");
                         SHOULD_QUIT.store(true, Ordering::SeqCst);
                     }
                     _ => {}
@@ -38,7 +39,7 @@ pub fn init_signal_handler() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(unix))]
     {
-        eprintln!("[WARN] 当前平台不支持信号监听");
+        log_warn!("当前平台不支持信号监听");
     }
 
     Ok(())

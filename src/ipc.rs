@@ -17,6 +17,7 @@
 //   值不得含 '|' —— 唯一生产者是本文件的 encode_meta，出口处拒绝。
 //   meta_len = 0 即无 meta。
 
+use crate::{log_warn, log_error};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 use std::io::{Read, Write, BufRead, IsTerminal};
@@ -277,7 +278,7 @@ impl IpcServer {
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    eprintln!("[stree-engine] IPC Accept 错误: {}", e);
+                    log_error!("IPC Accept 错误: {}", e);
                     break;
                 }
             }
@@ -334,7 +335,7 @@ where
     conn.acc.drain(..consumed);
     // 【调优】只量未消费的半包尾巴：完整帧已合并释放，爆发型合法 producer 不再被误杀
     if conn.acc.len() > IPC_ACC_MAX {
-        eprintln!("[stree-engine] IPC 累积超限（畸形半包），断开该连接");
+        log_warn!("IPC 累积超限（畸形半包），断开该连接");
         return false;
     }
     for (_, frame) in latest { let _ = handler(&frame); }

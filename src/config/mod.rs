@@ -339,7 +339,7 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if c == '\\' && in_quote != Some('\'') {
             if let Some(&next_c) = chars.peek() {
                 current.push(next_c);
                 chars.next();

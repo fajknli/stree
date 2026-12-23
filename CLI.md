@@ -40,7 +40,7 @@ ID \t Display \t Path \t Tags
 | Flag | 声明文法 | 冒号切分规则 |
 | :--- | :--- | :--- |
 | `--tree` | `[前缀]* Name:SourceCmd` | 前缀从左往右循环剥离；**名字 = 剩余串中第一个冒号之前**；命令段冒号安全 |
-| `--view` | `[前缀]* Name:CmdTemplate` | 同 `--tree` |
+| `--view` | `[nohover:][nofocus:][keymap:chain][tabwidth:N][dragscroll:] Name:CmdTemplate` | 同 `--tree` |
 | `--input` | `[instant:][search:] Name[Target]:Prompt:[@]Template` | 固定切两刀（前三段）；**Prompt 不能含 `:`**；模板段冒号安全 |
 | `--statusbar` | `Name:FormatTemplate` | 同 `--tree` |
 | `--on` | `Where:What=Do` | 等号左侧按**最后一个**冒号切（所以 Where 里可以含冒号） |
@@ -56,7 +56,7 @@ ID \t Display \t Path \t Tags
 **一个 `--view` 声明的完整解剖**：
 
 ```bash
---view "nohover:nofocus:keymap:float:HelpMenu:cat ${BIN_PATH}/HELP.md"
+--view "nohover:dragscroll:nofocus:keymap:float:HelpMenu:cat ${BIN_PATH}/HELP.md"
 ```
 
 ```text
@@ -85,10 +85,11 @@ cat .../HELP.md → 数据源命令（这一段的冒号不会被切，安全）
 
 ### 2.2 View 组件 (`--view`)
 ```bash
---view "[nohover:][nofocus:][keymap:chain][tabwidth:N]Name:RenderCmdTemplate"
+--view "[nohover:][nofocus:][dragscroll:][keymap:chain][tabwidth:N]Name:RenderCmdTemplate"
 ```
 - **`nohover:`**：同 Tree，免疫鼠标悬停夺焦，实现"左手键盘控制左侧，右手滚轮预览右侧"的高级交互。
 - **`nofocus:`**：同 Tree，完全不可聚焦。适用于纯粹的只读预览面板。
+- **`dragscroll:`**：启用鼠标左键拖拽内容区以滚动视图（垂直与水平双向）。**仅对纯文本内容生效**；若 View 正在渲染 Sixel/Kitty 图形或像素流，拖拽将被自动忽略以防视觉撕裂。
 - **`keymap:chain`**：同 Tree。View 的前缀解析器与 Tree 共用，写 `search-scope:` 不会报错但会被忽略。
 - **`tabwidth:N`**：View 专属（Tree 不消费）。Tab 字符 `\t` 展开为空格时的制表位宽度，默认 `8`（POSIX 终端标准）。预览含 Tab 缩进的源码时，设为 `4` 可对齐常见编辑器缩进。值域 ≥ 1，非法值回落 8。Tree 也接受此前缀但忽略（缩进走空格拼接，不经过 Tab 展开）。
 - **异步执行与防抖**：Tree 选中项改变时，引擎在后台线程异步执行命令。快速滚动时，若选中 ID 与缓存一致且缓冲区非空，直接跳过 I/O。

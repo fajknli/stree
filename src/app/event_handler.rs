@@ -5,6 +5,7 @@ use crate::exec;
 use crate::layout::{WindowRect, BorderStyle};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind, MouseButton};
 use crate::app::data_loader::is_empty_command;
+use crate::app::view::ViewContent;
 
 impl Engine {
     /// 处理单个键盘事件，返回 true 表示请求退出程序
@@ -291,6 +292,32 @@ impl Engine {
         }
 
         // 5. 窗口内容区命中逻辑
+        // 清理越界或已松开的 View 内容拖拽
+        if let Some(drag_name) = &self.drag.content_drag_view {
+            let mut still_in_content = false;
+            if let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == drag_name) {
+                let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                let left_offset = if *border == BorderStyle::Box { 1 } else { 0 };
+                let top_offset = if *border != BorderStyle::None { 1 } else { 0 };
+                let content_rect = WindowRect {
+                    start_col: rect.start_col + left_offset,
+                    start_row: rect.start_row + top_offset,
+                    width: inner_w,
+                    height: inner_h,
+                };
+                if mouse_event.column >= content_rect.start_col
+                    && mouse_event.column < content_rect.start_col + content_rect.width
+                    && mouse_event.row >= content_rect.start_row
+                    && mouse_event.row < content_rect.start_row + content_rect.height {
+                    still_in_content = true;
+                }
+            }
+
+            // 如果鼠标移出了内容区，或者用户松开了左键 (Up)，则清除拖拽状态
+            if !still_in_content || matches!(mouse_event.kind, MouseEventKind::Up(_)) {
+                self.drag.content_drag_view = None;
+            }
+        }
         self.handle_content_click(sink, mouse_event, &sorted_rects, columns, rows, scroll_step);
     }
     // 【新增】判断是否为搜索输入框
@@ -686,9 +713,90 @@ impl Engine {
                         _ => {}
                     }
                 }
-                Some(Component::View(_)) => {
+                Some(Component::View(v)) => {
+                    // ↓ 新增：计算内容区矩形 (排除边框)
+                    let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                    let left_offset = if *border == BorderStyle::Box { 1 } else { 0 };
+                    let top_offset = if *border != BorderStyle::None { 1 } else { 0 };
+                    let content_rect = WindowRect {
+                        start_col: rect.start_col + left_offset,
+                        start_row: rect.start_row + top_offset,
+                        width: inner_w,
+                        height: inner_h,
+                    };
+                    let in_content = mouse_event.column >= content_rect.start_col
+                        && mouse_event.column < content_rect.start_col + content_rect.width
+                        && mouse_event.row >= content_rect.start_row
+                        && mouse_event.row < content_rect.start_row + content_rect.height;
+
+                    // 检查 per-sink 内容是否为纯文本 (Sixel/Pixels 不允许拖拽)
+                    let is_text = self.sinks.get_active()
+                        .and_then(|pvs| pvs.view_data.get(name))
+                        .map(|slot| matches!(slot.content, ViewContent::Text(_)))
+                        .unwrap_or(false);
+
+                    // 如果声明了 dragscroll，且在内容区内，且是文本
+                    if v.dragscroll && in_content && is_text {
+                        match mouse_event.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                // 直接通过 sinks 获取当前投影的滚动偏移
+                                let pvs = self.sinks.get_active();
+                                let current_v = pvs.and_then(|p| p.view_scroll.get(name).copied()).unwrap_or(0);
+                                let current_h = pvs.and_then(|p| p.view_h_scroll.get(name).copied()).unwrap_or(0);
+
+                                self.drag.content_drag_view = Some(name.clone());
+                                self.drag.content_drag_start_col = mouse_event.column;
+                                self.drag.content_drag_start_row = mouse_event.row;
+                                self.drag.content_drag_start_v_scroll = current_v;
+                                self.drag.content_drag_start_h_scroll = current_h;
+                                return;
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if self.drag.content_drag_view.as_deref() == Some(name) {
+                                    // 1. 计算鼠标移动的 Delta (行和列)
+                                    let delta_row = mouse_event.row as i32 - self.drag.content_drag_start_row as i32;
+                                    let delta_col = mouse_event.column as i32 - self.drag.content_drag_start_col as i32;
+
+                                    // 2. 映射到滚动偏移 (向上/向左拖拽 = 增加 scroll offset)
+                                    let new_v = (self.drag.content_drag_start_v_scroll as i32 - delta_row).max(0) as usize;
+                                    let new_h = (self.drag.content_drag_start_h_scroll as i32 - delta_col).max(0) as usize;
+
+                                    // 3. 获取当前投影状态和尺寸
+                                    let pvs = self.sinks.get_active().unwrap();
+                                    let max_rows = pvs.view_rect.get(name).map(|(_, h)| *h as usize).unwrap_or(0);
+                                    let max_cols = pvs.view_rect.get(name).map(|(w, _)| *w as usize).unwrap_or(0);
+
+                                    // 4. 垂直边界钳制 (按总行数计算)
+                                    let total_lines = pvs.view_data.get(name)
+                                        .map(|slot| match &slot.content {
+                                            crate::app::view::ViewContent::Text(text) => text.lines().count(),
+                                            _ => 1,
+                                        }).unwrap_or(1);
+                                    let max_v = total_lines.saturating_sub(max_rows);
+
+                                    // 5. 水平边界钳制 (按缓存的最宽行计算，O(1) 零开销！)
+                                    let max_content_width = pvs.view_data.get(name)
+                                        .map(|slot| slot.max_line_width)
+                                        .unwrap_or(0);
+                                    let max_h = max_content_width.saturating_sub(max_cols);
+
+                                    // 6. 应用钳制后的值
+                                    let clamped_v = new_v.min(max_v);
+                                    let clamped_h = new_h.min(max_h);
+
+                                    // 7. 写入 per-sink 演示态并标记脏区
+                                    self.sinks.active_pvs_mut().view_scroll.insert(name.clone(), clamped_v);
+                                    self.sinks.active_pvs_mut().view_h_scroll.insert(name.clone(), clamped_h);
+                                    self.mark_dirty(name);
+                                    return; // 拦截事件，阻止传递给其他逻辑
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // 原有的滚轮逻辑保持不变
                     match mouse_event.kind {
-                        // 【修改】直接滚动鼠标当前悬停的组件，而不是键盘焦点组件
                         MouseEventKind::ScrollUp => { self.scroll_target_up(sink, name, scroll_step as usize); }
                         MouseEventKind::ScrollDown => { self.scroll_target_down(sink, name, scroll_step as usize); }
                         _ => {}
