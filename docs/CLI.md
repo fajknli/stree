@@ -71,9 +71,10 @@ cat .../HELP.md → 数据源命令（这一段的冒号不会被切，安全）
 
 ### 2.1 Tree 组件 (`--tree`)
 ```bash
---tree "[click:][focus:][nohover:][nofocus:][nomark:][keymap:chain][search-scope:scope]Name:SourceCmd"
+--tree "[shell:][click:][focus:][nohover:][nofocus:][nomark:][keymap:chain][search-scope:scope]Name:SourceCmd"
 ```
 所有前缀可任意顺序组合、可全部省略。
+- **`shell:`**：将命令整串交由 `sh -c` 执行，支持管道 (`|`)、重定向 (`>`) 和 Shell 变量。**必须写在组件名之前**（如 `shell:ProcTree:ps aux | grep stree`）。占位符（如 `{path}`）会在传入 Shell 前完成替换并安全转义，防止注入。
 - **`click:`**：单击节点即触发 `click` 信号（默认需双击或 Enter 触发 `confirm`）。
 - **`focus:`**：焦点切换到该 Tree 时触发 `focus` 信号。
 - **`nohover:`**：免疫鼠标悬停夺焦。鼠标移入该组件不会改变键盘焦点，但滚轮仍可滚动该组件。
@@ -85,8 +86,9 @@ cat .../HELP.md → 数据源命令（这一段的冒号不会被切，安全）
 
 ### 2.2 View 组件 (`--view`)
 ```bash
---view "[nohover:][nofocus:][dragscroll:][keymap:chain][tabwidth:N]Name:RenderCmdTemplate"
+--view "[shell:][nohover:][nofocus:][dragscroll:][keymap:chain][tabwidth:N]Name:RenderCmdTemplate"
 ```
+- **`shell`**:：同 Tree，将命令整串交由 sh -c 执行，支持管道与 Shell 特性。必须写在组件名之前。
 - **`nohover:`**：同 Tree，免疫鼠标悬停夺焦，实现"左手键盘控制左侧，右手滚轮预览右侧"的高级交互。
 - **`nofocus:`**：同 Tree，完全不可聚焦。适用于纯粹的只读预览面板。
 - **`dragscroll:`**：启用鼠标左键拖拽内容区以滚动视图（垂直与水平双向）。**仅对纯文本内容生效**；若 View 正在渲染 Sixel/Kitty 图形或像素流，拖拽将被自动忽略以防视觉撕裂。

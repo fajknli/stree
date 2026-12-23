@@ -42,9 +42,14 @@ impl Engine {
             let (width_v, height_v) = sink_rects.get(view_name).copied().unwrap_or((0, 0));
             let width_str = width_v.to_string();
             let height_str = height_v.to_string();
-            let template_args_vec = match self.components.get(view_name) {
-                Some(Component::View(v)) => crate::config::split_args(&v.cmd_template),
+            let (cmd_template, shell) = match self.components.get(view_name) {
+                Some(Component::View(v)) => (v.cmd_template.clone(), v.shell),
                 _ => continue,
+            };
+            let template_args_vec = if shell {
+                vec![cmd_template.clone()]
+            } else {
+                crate::config::split_args(&cmd_template)
             };
             let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
 
@@ -107,7 +112,11 @@ impl Engine {
 
                     std::thread::spawn(move || {
                         let result = std::panic::catch_unwind(|| {
-                            crate::exec::execute_command_args(&full_cmd_args, max_lines, child_pid)
+                            if shell {
+                                crate::exec::execute_command_shell(&full_cmd_args[0], max_lines, child_pid)
+                            } else {
+                                crate::exec::execute_command_args(&full_cmd_args, max_lines, child_pid)
+                            }
                         });
                         let (content_bytes, is_graphic) = format_command_result(result);
                         let _ = tx.send((sid, view_name_clone, target_id_clone, content_bytes, is_graphic));
@@ -137,9 +146,14 @@ impl Engine {
             let width_str = width_v.to_string();
             let height_str = height_v.to_string();
             let window_name = view_name.clone();
-            let template_args_vec = match self.components.get(view_name) {
-                Some(Component::View(v)) => crate::config::split_args(&v.cmd_template),
+            let (cmd_template, shell) = match self.components.get(view_name) {
+                Some(Component::View(v)) => (v.cmd_template.clone(), v.shell),
                 _ => continue,
+            };
+            let template_args_vec = if shell {
+                vec![cmd_template.clone()]
+            } else {
+                crate::config::split_args(&cmd_template)
             };
             let depends_on_selection = cmd_depends_on_selection(&template_args_vec);
             if depends_on_selection {
@@ -154,7 +168,11 @@ impl Engine {
             // 传入 PID 共享指针（本端槽专属）
             let child_pid = self.sinks.states.entry(sid).or_default()
                 .view_data.entry(view_name.clone()).or_default().child_pid.clone();
-            match exec::execute_command_args(&full_cmd_args, self.max_lines, child_pid) {
+            match if shell {
+                exec::execute_command_shell(&full_cmd_args[0], self.max_lines, child_pid)
+            } else {
+                exec::execute_command_args(&full_cmd_args, self.max_lines, child_pid)
+            } {
                 Ok(res) => {
                     let (content_bytes, is_graphic) = format_command_result(Ok(Ok(res)));
                     // 【P10】内容写本端槽（原共享字段）
@@ -289,16 +307,16 @@ impl Engine {
             .collect();
 
         for name in tree_names {
-            let source_cmd = if let Some(Component::Tree(t)) = self.components.get(&name) {
-                t.source_cmd.clone()
+            let (source_cmd, shell) = if let Some(Component::Tree(t)) = self.components.get(&name) {
+                (t.source_cmd.clone(), t.shell)
             } else {
-                None
+                (None, false)
             };
             if let Some(cmd) = source_cmd {
                 let tx = self.async_reload_tx.clone();
                 let name_clone = name.clone();
                 std::thread::spawn(move || {
-                    let result = crate::exec::execute_reload_hook(Some(&cmd));
+                    let result = crate::exec::execute_reload_hook(Some(&cmd), shell);
                     let _ = tx.send((name_clone, result));
                 });
             }

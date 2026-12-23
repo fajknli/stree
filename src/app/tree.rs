@@ -133,6 +133,7 @@ pub struct TreeState {
     pub visible_depths: Vec<usize>,
     pub selected_idx: usize,
     pub source_cmd: Option<String>,
+    pub shell: bool,
     pub relations_path: Option<String>,
     pub click_to_fire: bool,   // click: 前缀
     pub focus_to_fire: bool,   // focus: 前缀
@@ -284,6 +285,7 @@ mod tests {
             visible_depths: vec![0],
             selected_idx: 0,
             source_cmd: None,
+            shell: false,
             relations_path: None,
             click_to_fire: false,
             focus_to_fire: false,

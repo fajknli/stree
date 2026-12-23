@@ -316,13 +316,14 @@ pub struct Engine {
     pub layout: crate::app::engine::layout::LayoutEngine,
 }
 
-fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, bool, &str) {
+fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, bool, bool, &str) {
     let mut no_hover = false;
     let mut no_focus = false;
     let mut search_scope = "all".to_string();
     let mut keymap = "default".to_string();
     let mut tab_width = 8usize;
     let mut dragscroll = false;
+    let mut is_shell = false;
     let mut rest = cfg_str.trim();
 
     loop {
@@ -332,6 +333,8 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
             no_focus = true; rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("dragscroll:") {
             dragscroll = true; rest = stripped.trim();
+        } else if let Some(stripped) = rest.strip_prefix("shell:") {
+            is_shell = true; rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("search-scope:") {
             if let Some(end_idx) = stripped.find(':') {
                 search_scope = stripped[..end_idx].to_string();
@@ -355,7 +358,7 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
             break;
         }
     }
-    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), dragscroll, rest)
+    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), dragscroll, is_shell, rest)
 }
 
 fn parse_component_prefixes(cfg: &str) -> (bool, bool, bool, &str) {
@@ -419,7 +422,7 @@ impl Engine {
         let mut first_tree_name = None;
 
         for t_cfg in trees {
-            let (no_hover, no_focus, search_scope, keymap, _tab_width, _dragscroll, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
+            let (no_hover, no_focus, search_scope, keymap, _tab_width, _dragscroll, shell, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
             let (click_to_fire, focus_to_fire, nomark, rest) = parse_component_prefixes(rest_cfg);
             let markable = !nomark;
             let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -431,7 +434,7 @@ impl Engine {
             }
 
             let dataset = if let Some(ref cmd) = source_cmd {
-                match crate::exec::execute_reload_hook(Some(cmd)) {
+                match crate::exec::execute_reload_hook(Some(cmd), shell) {
                     Ok(stdout) => {
                         if stdout.trim().is_empty() {
                             init_error = Some(format!("数据源返回为空: {}", cmd));
@@ -484,6 +487,7 @@ impl Engine {
                 no_focus,
                 search_scope,
                 keymap,
+                shell,
             };
             tree_state.rebuild_visible_ids();
             if let Some(first_id) = tree_state.visible_ids.first().cloned() {
@@ -493,7 +497,7 @@ impl Engine {
         }
 
         for v_cfg in views {
-            let (no_hover, no_focus, _search_scope, keymap, tab_width, dragscroll, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+            let (no_hover, no_focus, _search_scope, keymap, tab_width, dragscroll, shell, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
 
             // 【tabwidth】View 专属前缀：剥离 tabwidth:N（Tree 不认，故不塞进共用解析函数）
             let parts: Vec<&str> = rest_cfg.splitn(2, ':').collect();
@@ -512,6 +516,7 @@ impl Engine {
                 keymap,
                 tab_width,
                 dragscroll,
+                shell,
             }));
         }
 
@@ -664,10 +669,16 @@ impl Engine {
 
 }
 
-/// 辅助函数：如果字符串包含空格，则用双引号包裹
-fn quote_if_needed(s: &str) -> String {
-    if s.contains(' ') {
-        format!("\"{}\"", s)
+// 这条改动同时惠及 argv 模式和 shell 模式——argv 模式下多几个单引号无害（split_args 会剥掉），shell 模式下是必须的。
+pub fn quote_if_needed(s: &str) -> String {
+    // 只在含 shell 元字符时才加引号；单引号包裹，内部单引号转义
+    let needs_quote = s.is_empty()
+        || s.chars().any(|c| matches!(c,
+            ' ' | '\t' | '\n' | '\'' | '"' | '$' | '`' | '\\' | ';' | '|' | '&' |
+            '(' | ')' | '<' | '>' | '*' | '?' | '[' | ']' | '{' | '}' | '!' | '#' | '~'
+        ));
+    if needs_quote {
+        format!("'{}'", s.replace('\'', "'\\''"))
     } else {
         s.to_string()
     }

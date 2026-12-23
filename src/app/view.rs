@@ -31,6 +31,7 @@ pub struct ViewState {
     pub keymap: String,
     pub tab_width: usize,
     pub dragscroll: bool,
+    pub shell: bool,
 }
 
 /// 【P10】per-sink 视图内容槽：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立，

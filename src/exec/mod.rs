@@ -42,6 +42,17 @@ pub fn replace_placeholders_in_args(
     full_args
 }
 
+/// shell 模式：整串交给 `sh -c`，不做 argv 切分。
+/// 占位符已由调用方在进入本函数前替换完毕。
+pub fn execute_command_shell(
+    cmd: &str,
+    max_lines: usize,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) -> std::io::Result<(i32, Vec<u8>, bool)> {
+    let args = vec!["sh".to_string(), "-c".to_string(), cmd.to_string()];
+    execute_command_args(&args, max_lines, child_pid)
+}
+
 pub fn execute_command_args(
     cmd_args: &[String],
     max_lines: usize,
@@ -115,20 +126,28 @@ pub fn execute_command_args(
     Ok((code, stdout_buf, is_graphic))
 }
 
-pub fn execute_reload_hook(hook_cmd: Option<&str>) -> std::io::Result<String> {
+pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::Result<String> {
     let Some(cmd) = hook_cmd else { return Ok(String::new()); };
     let cmd = cmd.trim();
     if cmd.is_empty() { return Ok(String::new()); }
 
-    let parts = crate::config::split_args(cmd);
-    if parts.is_empty() { return Ok(String::new()); }
-
-    let output = Command::new(&parts[0])
-        .args(&parts[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped()) // 【P11】原来 stderr 直接丢弃 —— "退出码非零: Some(2)" 无法定位
-        .output()?;
+    let output = if is_shell {
+        Command::new("sh")
+            .args(["-c", cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?
+    } else {
+        let parts = crate::config::split_args(cmd);
+        if parts.is_empty() { return Ok(String::new()); }
+        Command::new(&parts[0])
+            .args(&parts[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?
+    };
 
     if !output.status.success() {
         // 【P11】报错带上命令与 stderr 尾部：之前只有退出码，排障只能靠猜

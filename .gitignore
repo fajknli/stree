@@ -9,4 +9,5 @@ Cargo.lock
 *.swp
 *.swo
 *.sh
-docs/
+test/
+setset.sh

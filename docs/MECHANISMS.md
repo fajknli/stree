@@ -29,10 +29,11 @@ Each flag is its own mini-grammar, and **the engine uses a different colon-split
 ### Worked example: `--view`
 
 ```bash
---view "nohover:nofocus:keymap:none:tabwidth:4:dragscroll:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
+--view "shell:nohover:nofocus:keymap:none:tabwidth:4:dragscroll:Preview:$VIEW_BIN/fm-preview.sh {path} {width} {height}"
 ```
 
 ```text
+shell:              → prefix (executes the entire command via sh -c; enables pipes, $VAR, redirections)
 nohover:            → prefix (hover does not steal focus)
 nofocus:            → prefix (completely unfocusable)
 keymap:none         → prefix (keymap chain named "none", eaten up to next colon)
@@ -106,6 +107,7 @@ There are 10 prefixes, and each component type only accepts its own:
 
 | Prefix | Applies To | Purpose |
 | :--- | :--- | :--- |
+| `shell:` | Tree, View | Executes the command via `sh -c`, enabling pipes, redirections, and shell variables. Must precede the component name. |
 | `nohover:` | Tree, View | Mouse hover does not steal keyboard focus. Wheel still scrolls the component. |
 | `nofocus:` | Tree, View | Completely unfocusable (Tab / arrow / hover / click all skip it). Pure display. |
 |`dragscroll:` | View | Enables mouse drag-to-scroll (vertical & horizontal) for text content. Ignored for Sixel/Pixels to prevent visual tearing. |
@@ -120,6 +122,7 @@ There are 10 prefixes, and each component type only accepts its own:
 
 Details:
 
+- **shell:** passes the entire command string to `sh -c` instead of splitting it into argv. This enables pipes (`|`), redirections (`>`), and shell variables (`$VAR`). Placeholders like `{path}` are substituted and safely quoted *before* shell execution to prevent injection. Must precede the component name (e.g., `shell:ProcTree:ps aux | grep stree`).
 - **nohover:** if you want focus on that window, you must use the keyboard. It exists to prevent accidental focus theft when the mouse passes over a pane.
 - **nofocus:** the component can never take focus, so it is display-only. Wheel scrolling still works.
 - **click:** only meaningful on Tree — designed for "one click on an item executes something" (like a confirm button inside a popup tree).
@@ -162,6 +165,18 @@ Placeholders: `{id}`, `{path}`, `{display}`, `{tags}`, `{ids}`, `{paths}`, `{win
 `\t` in the rendered text expands to the next tab stop; width is `tabwidth:N` (default 8). Use `tabwidth:4` when previewing Tab-indented sources (C/Go) to match your editor.
 
 The command runs **asynchronously** when the Tree selection changes (debounced by cache; race-protected; oversized output truncated by `--max-lines`).
+
+### Shell Execution Note (`shell:` prefix)
+
+When `shell:` is used, the entire command string is passed to `sh -c`.
+
+- **Placeholder safety**: stree replaces placeholders (e.g., `{path}`, `{id}`) *before* shell execution and wraps values containing shell metacharacters (spaces, `$`, `|`, etc.) in single quotes to prevent injection.
+- **Outer quoting**: To prevent your *outer* shell from interpreting escape sequences (like `\$1` or `\t`) before stree sees them, wrap the entire `--tree` or `--view` value in **single quotes**, and use double quotes inside for tools like `awk`:
+
+```bash
+# Correct: Outer single quotes protect \$1 and \t for the inner sh -c
+--tree 'shell:ProcTree:ps -eo pid,args | awk "{pid=\$1; \$1=\"\"; print pid \"\t\" \$0}"'
+```
 
 ### Why `tabwidth:` lives in the shared prefix loop
 

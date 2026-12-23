@@ -332,6 +332,16 @@ fn parse_key_desc(desc: &str) -> Option<KeyEvent> {
     })
 }
 
+/// 剥离 `shell:` 前缀。返回 (是否 shell 模式, 剥离后的命令串)。
+/// 只剥一次，且仅当 `shell:` 在开头时生效。
+pub(crate) fn strip_shell_prefix(s: &str) -> (bool, &str) {
+    if let Some(rest) = s.strip_prefix("shell:") {
+        (true, rest)
+    } else {
+        (false, s)
+    }
+}
+
 pub(crate) fn split_args(s: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
