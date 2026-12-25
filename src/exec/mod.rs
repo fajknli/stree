@@ -219,25 +219,10 @@ fn parse_graphic_output(
         full_bytes.truncate(MAX_TOTAL_BYTES);
     }
 
+    // 只剥离 STREE_GRAPHIC\n 标记头，其余字节原样保留
+    // 不再过滤任何转义序列：GTP/Sixel 的完整性由外部命令保证
     if let Some(pos) = full_bytes.iter().position(|&b| b == b'\n') {
-        let graphic_bytes = full_bytes[pos+1..].to_vec();
-
-        let mut filtered_bytes = Vec::with_capacity(graphic_bytes.len());
-        let mut i = 0;
-        while i < graphic_bytes.len() {
-            if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b']' {
-                i += 2;
-                while i < graphic_bytes.len() {
-                    if graphic_bytes[i] == 0x07 { i += 1; break; }
-                    if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b'\\' { i += 2; break; }
-                    i += 1;
-                }
-            } else {
-                filtered_bytes.push(graphic_bytes[i]);
-                i += 1;
-            }
-        }
-        Ok(filtered_bytes)
+        Ok(full_bytes[pos + 1..].to_vec())
     } else {
         Ok(full_bytes)
     }
