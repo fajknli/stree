@@ -659,7 +659,12 @@ fn draw_pending_graphics<W: Write>(
         let _ = out.queue(crossterm::cursor::MoveTo(offset_x, offset_y));
 
         let _ = out.write_all(&content);
-        let _ = out.write_all(b"\x1b\\\x1b[0m");
+
+        // 防御性终止：外部命令应自行保证序列完整，这里只兜底
+        if !content.ends_with(b"\x1b\\") && !content.ends_with(b"\x07") {
+            let _ = out.write_all(b"\x1b\\");
+        }
+        let _ = out.write_all(b"\x1b[0m");
 
         recovered_content.push((view_name, content));
     }
