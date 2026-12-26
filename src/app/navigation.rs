@@ -330,10 +330,6 @@ impl Engine {
         // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             return;
@@ -363,10 +359,6 @@ impl Engine {
         // 逐位等价旧行为）；View 滚动分支为 P6 已迁的 per-sink 演示态（不动）。
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
@@ -404,10 +396,6 @@ impl Engine {
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
@@ -445,10 +433,6 @@ impl Engine {
         // 【P8】同 move_up：生效焦点 + 选中随投影（空可见集 = 原样不动，旧 t.jump_to_top 契约）
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, _) = self.tree_selection_of(&focused_name);
@@ -482,10 +466,6 @@ impl Engine {
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, _) = self.tree_selection_of(&focused_name);
@@ -534,10 +514,6 @@ impl Engine {
         // 【P8】同 move_up；n 步循环在 idx==0 处截停 = saturating_sub 同值
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
@@ -574,10 +550,6 @@ impl Engine {
         // 【P8】同 move_down；n 步循环在末行截停 = min(len-1) 同值
         let focused_name = self
             .focused_view_of(self.sinks.active)
-            .or_else(|| match &self.focus.current {
-                Focus::Component(n) => Some(n.clone()),
-                Focus::None => None,
-            })
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
