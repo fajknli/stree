@@ -8,7 +8,7 @@
 //   get_keymaps_for / get_active_keymaps / process_pending_blur /
 //   post_interactive_refresh —— 函数体逐字取自原 mod.rs 1472–1742 行区间。
 // 不需要搬的（本就不在 mod.rs，定义在其它模块的 impl Engine 里，跨文件直接可用）：
-//   broadcast_selection_changed / effective_focused_view / trigger_reload /
+//   broadcast_selection_changed / focused_view_of / trigger_reload /
 //   activate_input / init_views。
 // 可见性：原 pub 全部保持 pub；process_pending_blur 原私有 fn →
 //   pub(in crate::app)（flush_pending_updates 在本文件调它）。
@@ -73,7 +73,7 @@ impl Engine {
             // 点击把焦点写进投影覆盖层，全局层还停在旧窗 —— attach 端的信号绑定
             // （focus / click / right_click / confirm）会拿错 {window}。
             // 无覆盖端回退全局 = 前台语义逐位不变。
-            let window_name = self.effective_focused_view().unwrap_or_default();
+            let window_name = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.unwrap_or_default();
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
@@ -176,7 +176,7 @@ impl Engine {
             // 全局滞留在旧窗口: 窗口前缀绑定 ("LeftTree:focus=" / "RightTree:-=") 会匹配到
             // 你【离开】的窗口而不是你【所在】的窗口 (书签跳转永远进 A 窗格的根因)。
             // 改读本端生效焦点, 与按键路径的 {window} 占位符 (event_handler P9) 同源。
-            self.effective_focused_view()
+            self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */
         };
 
         if let Some(comp_name) = active_comp_name {

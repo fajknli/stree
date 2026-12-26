@@ -1581,7 +1581,8 @@ fn operator_focus_is_seen_by_a_sink_attached_later() {
     // 之后附着的端：没有本地覆盖，读到全局焦点
     attach_sink(&mut engine, 2, None);
     engine.sinks.active = 2;
-    assert_eq!(engine.effective_focused_view().as_deref(), Some("B"));
+    assert_eq!(engine.focused_view_of(engine.sinks.active).as_deref(), Some("B"));
+
 
     // ClientKey 作用域：不动种子
     attach_sink(&mut engine, 3, Some("alice"));
@@ -1593,7 +1594,7 @@ fn operator_focus_is_seen_by_a_sink_attached_later() {
     assert_eq!(focus_of_sink(&engine, 3).as_deref(), Some("A"));
     attach_sink(&mut engine, 4, None);
     engine.sinks.active = 4;
-    assert_eq!(engine.effective_focused_view().as_deref(), Some("B"));
+    assert_eq!(engine.focused_view_of(engine.sinks.active).as_deref(), Some("B"));
 }
 
 /// 核查 B（R13）—— 文档点名的场景：bob 的选中在 bob 的分区里已失效，alice 的分区帧到来，

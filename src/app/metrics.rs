@@ -76,7 +76,7 @@ impl Engine {
         // --- 2. 预览窗与 I/O 层 ---
         // 【fix】焦点读本端生效焦点（与第 1 节/P9 同口径）：全局 focus.current 在 P7 后
         // 滞后于覆盖层 —— view_* 指标原跟着离开的窗。
-        let focused_name = self.effective_focused_view();
+        let focused_name = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
         let sink_pvs = self.sinks.states.get(&self.sinks.active);
         let mut loading_count = 0u32;
         for (name, comp) in &self.components {
@@ -136,7 +136,7 @@ impl Engine {
         m.insert("ast".into(), ast_str);
 
         // --- 4. 交互与焦点层 ---
-        m.insert("focus".into(), self.effective_focused_view().unwrap_or_else(|| "None".into()));
+        m.insert("focus".into(), self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.unwrap_or_else(|| "None".into()));
         m.insert("history".into(), self.focus_history.len().to_string());
         m.insert("drag".into(), if self.drag.resize_target.is_some() { "RESIZE" } else { "" }.into());
         m.insert("input".into(), if self.has_active_input() { "INPUT" } else { "" }.into());

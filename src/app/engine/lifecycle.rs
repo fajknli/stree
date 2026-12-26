@@ -50,7 +50,7 @@ impl Engine {
             // 3. 刷新 View 内容
             // 【P10】读本端生效焦点（原全局 focus.current）：静默脚本完成后的刷新落到
             // 操作端聚焦的树（P9 生效层语义同款收口，多端不串刷）
-            if let Some(tree_name) = self.effective_focused_view() {
+            if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
                 self.broadcast_selection_changed(&tree_name, columns, rows);
             }
             self.mark_all_dirty();
@@ -86,7 +86,7 @@ impl Engine {
                 slot.cached_entity_id = None;
             }
         }
-        if let Some(tree_name) = self.effective_focused_view() {
+        if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
             self.broadcast_selection_changed(&tree_name, columns, rows);
         }
     }
@@ -245,7 +245,7 @@ impl Engine {
                 self.sync_view_state_from_slot(vname);
             }
             self.pending_view_reload.clear();
-            if let Some(tree_name) = self.effective_focused_view() {
+            if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
                 self.broadcast_selection_changed(&tree_name, columns, rows);
             }
         }

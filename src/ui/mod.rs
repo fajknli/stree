@@ -6,7 +6,6 @@ pub mod tree_view;
 pub mod buffer;
 
 use crate::app::{Component, Engine};
-use crate::log_warn;
 use crate::app::view::ViewContent; // 【新增】引入枚举
 use crate::layout::{WindowRect, BorderStyle};
 use crossterm::style::Color;
@@ -252,9 +251,9 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         let (sink_tree_sel, _) = ctx.engine.tree_selection_of(&rendering_name);
 
         // 【P7】焦点高亮读本端生效焦点（本地覆盖 || 全局）：双端各自聚焦互不抢框。
-        // 必须在 components 可变借用之前取值 —— effective_focused_view 是 &self 全引擎
+        // 必须在 components 可变借用之前取值 —— focused_view_of 是 &self 全引擎
         // 方法，与下方 get_mut 字段借用互斥（旧代码读 focus.current 字段可拆借，方法不行）。
-        let is_focused = ctx.engine.effective_focused_view().as_deref() == Some(name.as_str());
+        let is_focused = ctx.engine.focused_view_of(ctx.engine.sinks.active).as_deref() == Some(name.as_str()); // TODO(phase2刀2): 传本帧渲染端 sid
 
         let comp_opt = ctx.engine.components.get_mut(&rendering_name);
 

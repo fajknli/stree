@@ -10,7 +10,7 @@ impl Engine {
         // flush/broadcast 在 sink pass 内跑（active_sink 正确）——本端 j/k 后 View 预览
         // 跟随本端选中刷新；P8 后全局层只由 operator 写入，再读它会拿冻结的旧值。
         // 无覆盖端逐位回到旧全局行为。
-        let is_focused_tree = self.effective_focused_view().as_deref() == Some(tree_name);
+        let is_focused_tree = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.as_deref() == Some(tree_name);
         if !is_focused_tree { return; }
 
         let selected_entity = if let Some(Component::Tree(t)) = self.components.get(tree_name) {

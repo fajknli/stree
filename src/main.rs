@@ -537,7 +537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
 
     // 【P9】前台退出打印 = sink 0 生效焦点的生效选中（TAB/点击现走覆盖层，全局字段可能滞后）
-    if let Some(name) = engine.effective_focused_view() {
+    if let Some(name) = engine.focused_view_of(engine.sinks.active) /* TODO(phase2刀2) */ {
         if let Some(app::Component::Tree(_)) = engine.components.get(&name) {
             let (sel_id, _) = engine.tree_selection_of(&name);
             if let Some(id) = sel_id { println!("{}", id); }

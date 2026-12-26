@@ -17,6 +17,20 @@ fn collect_visible_leaf_names(node: &LayoutNode, names: &mut HashSet<String>) {
 }
 
 impl Engine {
+    /// 阶段 2 第 1 刀：取代旧 effective_focused_view（已删除）。本端生效焦点 = 投影覆盖层 || 全局种子。
+    /// origin = 本轮事件来源端；读本端投影覆盖层，无覆盖回退全局种子 focus.current。
+    /// 与 write.rs 的 selection_of_sink 同形状（覆盖层优先，无则回退蓝本/种子）。
+    pub fn focused_view_of(&self, origin: u64) -> Option<String> {
+        if let Some(p) = self.sinks.states.get(&origin) {
+            if let Some(name) = p.focused.clone() {
+                return Some(name);
+            }
+        }
+        match &self.focus.current {
+            Focus::Component(n) => Some(n.clone()),
+            Focus::None => None,
+        }
+    }
     pub fn set_focus(&mut self, name: &str) {
         // 【防线1】绝不允许聚焦到 StatusBar 或 nofocus 组件
         if self.is_unfocusable(name) { return; }
@@ -53,22 +67,6 @@ impl Engine {
             if matches!(c, Component::StatusBar(_)) {
                 self.dirty_components.insert(n.clone());
             }
-        }
-    }
-
-    /// 【P7】本端生效焦点 = 投影本地覆盖 || 全局焦点（operator 层）。
-    /// 渲染高亮（ui::render_all）与键鼠导航（tab/方向/图层循环/水平滚动）读这里；
-    /// operator 命令与数据面（选中→加载、@metrics 树定位）仍读全局 focus.current，
-    /// 两层互不污染。等价旧语义：无本地覆盖时逐位回到全局焦点。
-    pub fn effective_focused_view(&self) -> Option<String> {
-        if let Some(p) = self.sinks.states.get(&self.sinks.active) {
-            if let Some(n) = &p.focused {
-                return Some(n.clone());
-            }
-        }
-        match &self.focus.current {
-            Focus::Component(n) => Some(n.clone()),
-            Focus::None => None,
         }
     }
 
@@ -112,7 +110,7 @@ impl Engine {
 
         if names.is_empty() { self.apply_focus(FocusIntent::Write { sink, target: None }); return; }
         // 【P7】Tab 是本端导航：从本端生效焦点起循环，写入本投影覆盖层
-        let current_idx = match self.effective_focused_view() {
+        let current_idx = match self.focused_view_of(sink) {
             Some(name) => names.iter().position(|n| n == &name).unwrap_or(0),
             None => 0,
         };
@@ -141,7 +139,7 @@ impl Engine {
         if visible_layers.is_empty() { return; }
 
         // 【P7】图层循环是本端导航：读本端生效焦点，写入本投影覆盖层（历史层仍全局）
-        let current_name = self.effective_focused_view().unwrap_or_default();
+        let current_name = self.focused_view_of(sink).unwrap_or_default();
 
         let current_z = all_rects.iter().find(|(_, n, _, _)| n == &current_name)
             .map(|(_, _, _, z)| *z)
@@ -174,7 +172,7 @@ impl Engine {
     // 带空间记忆的方向切换
     pub fn focus_direction(&mut self, sink: u64, dir: &str, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
         // 【P7】方向切换是本端导航：读本端生效焦点；无焦点时 recover 走全局历史（operator 层恢复）
-        let current_name = match self.effective_focused_view() {
+        let current_name = match self.focused_view_of(sink) {
             Some(n) => n,
             None => {
                 self.recover_focus(all_rects);
@@ -278,7 +276,7 @@ impl Engine {
         self.last_error = None;
         // 【P8】生效焦点 + 本端选中；展开/收起按本端数据面写入（E1），
         // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) { return; }
         let (sel_id, _) = self.tree_selection_of(&focused_name);
         let Some(target_id) = sel_id else { return }; // 旧语义：无选中 = 无操作
@@ -299,7 +297,7 @@ impl Engine {
         self.last_error = None;
         // 【P8】生效焦点 + 选中随投影：Tree 选中写本端覆盖层（无覆盖端读全局字段，
         // 逐位等价旧行为）；View 滚动分支为 P6 已迁的 per-sink 演示态（不动）。
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
             // 旧 t.move_up 契约：idx==0 或空可见集 = 原样不动（id 不重取）。
@@ -327,7 +325,7 @@ impl Engine {
     pub fn move_down(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
             // 旧 t.move_down 契约：已到末行或空可见集 = 原样不动
@@ -355,7 +353,7 @@ impl Engine {
     pub fn jump_to_top(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影（空可见集 = 原样不动，旧 t.jump_to_top 契约）
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, _) = self.tree_selection_of(&focused_name);
             let new_id = match self.components.get(&focused_name) {
@@ -377,7 +375,7 @@ impl Engine {
     pub fn jump_to_bottom(&mut self, sink: u64) {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, _) = self.tree_selection_of(&focused_name);
             let new_id = match self.components.get(&focused_name) {
@@ -414,7 +412,7 @@ impl Engine {
     pub fn move_up_n(&mut self, sink: u64, n: usize) {
         self.last_error = None;
         // 【P8】同 move_up；n 步循环在 idx==0 处截停 = saturating_sub 同值
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
             let new_id = match self.components.get(&focused_name) {
@@ -439,7 +437,7 @@ impl Engine {
     pub fn move_down_n(&mut self, sink: u64, n: usize) {
         self.last_error = None;
         // 【P8】同 move_down；n 步循环在末行截停 = min(len-1) 同值
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
             let new_id = match self.components.get(&focused_name) {
@@ -466,7 +464,7 @@ impl Engine {
     /// 【R3】sink = 事件 origin。搜索词经动词代数写入事件 origin 端的数据面（SearchIntent::Write，
     /// 选中落到首条可见项是它的派生步骤）；这里只负责键入搜索后的可见副作用。
     pub fn search_focused_tree(&mut self, sink: u64, query: &str, term_width: u16, term_height: u16) {
-        let Some(focused_name) = self.effective_focused_view() else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         // 焦点不是 Tree 时写入是空操作，后面的可见副作用与迁移前一样照常执行。
         self.apply_search(SearchIntent::Write {
             sink, tree: focused_name.clone(), query: query.to_string(),
@@ -540,7 +538,7 @@ impl Engine {
     ) {
         self.last_error = None;
 
-        let focused_name = match self.effective_focused_view() {
+        let focused_name = match self.focused_view_of(sink) {
             Some(n) => n,
             None => return,
         };

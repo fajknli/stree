@@ -36,7 +36,7 @@ impl Engine {
         let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
         // 2. 查找按键绑定
-        let mut binding_opt = self.prepare_key_binding_args_keymap(&active_keymaps, key, columns, rows);
+        let mut binding_opt = self.prepare_key_binding_args_keymap(sink, &active_keymaps, key, columns, rows);
 
         // 3. 输入框激活时的防穿透逻辑
         if !self.overlay_stack.is_empty() {
@@ -108,7 +108,7 @@ impl Engine {
                 // 渲染只读 v_scroll（render_tree_comp 已删回写），所以这里必须调。
                 // 只覆盖 internal_cmd 命中的路径；execute_binding/未绑定键由主循环渲染前的
                 // recalc_all_tree_scrolls 兜底（幂等，重复调无害）。
-                let focused = self.effective_focused_view();
+                let focused = self.focused_view_of(sink);
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -150,7 +150,7 @@ impl Engine {
         // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
         // 幂等，与主循环渲染前的 recalc_all_tree_scrolls 重复调无害。
         // 【P9】读本端生效焦点（原全局 focus.current）：与点击写入面同源。
-        let focused = self.effective_focused_view();
+        let focused = self.focused_view_of(sink);
         if let Some(name) = focused {
             if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                 self.recalc_tree_scroll(&name, all_rects);
@@ -339,7 +339,7 @@ impl Engine {
                 }
                 self.close_overlay(input_name);
                 // 【S3】搜索提交改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.effective_focused_view();
+                let focused = self.focused_view_of(sink);
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -352,7 +352,8 @@ impl Engine {
                     // 【P8】生效焦点（P7c 双层）。清搜索写事件 origin 端的数据面
                     // （SearchIntent::Write），「选中跳到首项」是它的派生步骤（S13）；
                     // 本来就没有搜索时什么都不动。
-                    if let Some(focused_name) = self.effective_focused_view() {
+                    if let Some(focused_name) = self.focused_view_of(sink) {
+
                         let result = self.apply_search(SearchIntent::Write {
                             sink, tree: focused_name.clone(), query: String::new(),
                         });
@@ -363,7 +364,7 @@ impl Engine {
                     self.mark_all_dirty();
                 }
                 // 【S3】搜索取消（直接改 selected_idx/visible_ids），重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.effective_focused_view();
+                let focused = self.focused_view_of(sink);
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -378,7 +379,7 @@ impl Engine {
                     }
                 }
                 // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.effective_focused_view();
+                let focused = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -387,7 +388,8 @@ impl Engine {
             }
         }
     }
-    pub fn prepare_key_binding_args_keymap(&self, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
+    pub fn prepare_key_binding_args_keymap(&self, sink: u64, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
+
         let (cmd_template_args, is_silent) = self.key_bindings.get_keymap(keymaps, key)?;
 
         // 【P1-1】绑定查找与占位符上下文解耦：无 Tree 的布局也能触发内部命令。
@@ -408,7 +410,8 @@ impl Engine {
         };
 
         // 【P9】{window} 占位符读本端生效焦点（原全局 focus.current，与选中同源）
-        let window_name = self.effective_focused_view().unwrap_or_default();
+        let window_name = self.focused_view_of(sink).unwrap_or_default();
+
         // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
         let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
         let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &w_str, &h_str, "", None);
@@ -428,7 +431,7 @@ impl Engine {
         } else {
             let mut hid_layer = false;
             // 【P9】读本端生效焦点（原全局 focus.current）：Esc 收起的是用户正看着的那层
-            if let Some(name) = self.effective_focused_view() {
+            if let Some(name) = self.focused_view_of(sink) {
                 if let Some((_, _, _, z)) = all_rects.iter().find(|(_, n, _, _)| n == &name) {
                     if *z > 0 {
                         self.set_layout_visible(&name, false);
@@ -457,7 +460,7 @@ impl Engine {
                     self.mark_all_dirty();
                     // 【S3】Esc 清搜索改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll；
                     // 非焦点 Tree 的清搜索由主循环 recalc_all_tree_scrolls 兜底（幂等）
-                    let focused = self.effective_focused_view();
+                    let focused = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
                     if let Some(name) = focused {
                         if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                             self.recalc_tree_scroll(&name, all_rects);
@@ -602,7 +605,7 @@ impl Engine {
                     // 原直写全局 focus.current 绕过覆盖层 —— TAB（写覆盖层）与点击（写全局）
                     // 各写一层，出现"TAB 视觉切了数据面不切 / 点击数据面切了视觉不切"的双源倒挂。
                     // 变化判定改读本端生效焦点（覆盖层存在时旧的全局比较会漏判变化）。
-                    let old_eff = self.effective_focused_view();
+                    let old_eff = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
                     self.set_focus_for_sink(sink, name);
 
                     if old_eff.as_deref() != Some(name.as_str()) {
@@ -829,8 +832,8 @@ impl Engine {
 
                 // 【P9】同点击路径：悬停夺焦是本端操作，写走 set_focus_for_active_sink，
                 // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）
-                if self.effective_focused_view().as_deref() != Some(name.as_str()) {
-                    let old_eff = self.effective_focused_view();
+                if self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.as_deref() != Some(name.as_str()) {
+                    let old_eff = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
                     self.set_focus_for_sink(sink, name);
 
                     if let Some(old_name) = &old_eff {
