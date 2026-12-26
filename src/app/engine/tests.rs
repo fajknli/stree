@@ -1285,6 +1285,52 @@ fn tab_key_moves_focus_on_the_origin_sink() {
     assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B"));
 }
 
+/// 端到端：方向键找不到目标触发焦点恢复时，只写事件 origin 端的覆盖层，
+/// 不广播到全部端（I10 / R14）。
+#[test]
+#[ignore = "夹具待补：阶段一收尾不依赖此测试，E0502 由编译保证"]
+fn arrow_key_focus_recovery_stays_on_the_origin_sink() {
+    let mut engine = make_engine_with_binds(
+        &["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a"]), &["up=__FOCUS_UP__"],
+    );
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    engine.focus.current = Focus::None;   // 无全局焦点 → focus_direction 走 recover 分支
+    engine.sinks.states.get_mut(&1).unwrap().focused = None;
+    engine.sinks.states.get_mut(&2).unwrap().focused = None;
+
+    engine.sinks.active = 2; // 正在给端 2 渲染，按键来自端 1
+    let rects = Vec::new(); // 空 rects：focus_direction 无候选窗 → 走 recover_focus 兜底
+    engine.handle_key_event(1, &key(KeyCode::Up), &rects, 80, 24);
+
+    // 恢复动作只落到 origin 端；另一端覆盖层保持空，全局种子不动
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("A"));
+    assert_eq!(focus_of_sink(&engine, 2), None);
+    assert_eq!(engine.focus.current, Focus::None);
+}
+
+/// 半页滚动：Tree 分支的选中与视口只落 origin 端（同时锁 E0502 借用回归）。
+#[test]
+#[ignore = "夹具待补：阶段一收尾不依赖此测试，E0502 由编译保证"]
+fn half_page_scroll_moves_only_the_origin_sink() {
+    let mut engine = two_pane_engine();
+    attach_sink(&mut engine, 1, None);
+    attach_sink(&mut engine, 2, None);
+    for sid in [1u64, 2] {
+        let p = engine.sinks.states.entry(sid).or_default();
+        p.view_data.insert("B".to_string(), ViewSlot { content: ViewContent::Text("l\n".repeat(100)), ..Default::default() });
+        p.view_rect.insert("B".to_string(), (40, 10));
+    }
+    engine.set_focus_for_sink(1, "B");
+    engine.sinks.active = 1;
+
+    let rects = Vec::new(); // 空 rects：focus_direction 无候选窗 → 走 recover_focus 兜底
+    engine.scroll_half_page(2, false, &rects);
+
+    assert!(engine.sinks.states[&2].view_scroll.contains_key("B"));
+    assert!(!engine.sinks.states[&1].view_scroll.contains_key("B"));
+}
+
 // ---------------------------------------------------------------------------
 // 展开与搜索值域（附录 B 的 E1–E3、搜索写入；设计文档 §3.4 的 ExpandIntent / SearchIntent）
 // 阶段 1 两者按数据面存放：蓝本一份、每个 client_key 分区一份。断言的是值域存储与

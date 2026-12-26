@@ -175,7 +175,7 @@ impl Engine {
         let current_name = match self.focused_view_of(self.sinks.active) {
             Some(n) => n,
             None => {
-                self.recover_focus(all_rects);
+                self.recover_focus(sink, all_rects);
                 return;
             }
         };
@@ -186,7 +186,7 @@ impl Engine {
         let current_rect = match current_rect_opt {
             Some(r) => r,
             None => {
-                self.recover_focus(all_rects);
+                self.recover_focus(sink, all_rects);
                 return;
             }
         };
@@ -245,7 +245,7 @@ impl Engine {
         self.set_focus_for_sink(sink, &next_name);
     }
 
-    fn recover_focus(&mut self, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
+    fn recover_focus(&mut self, sink: u64, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
         let mut next_name = None;
         for hist_name in self.focus_history.iter().rev() {
             // 恢复焦点时也要排除 StatusBar 和 nofocus
@@ -266,7 +266,8 @@ impl Engine {
             }
         }
         if let Some(name) = next_name {
-            self.set_focus(&name);
+            // 【I10 / R14】方向键找不到目标 = 本端交互，只写本端覆盖层，不广播
+            self.set_focus_for_sink(sink, &name);
         }
     }
 
@@ -562,7 +563,7 @@ impl Engine {
         let (_, eff_sel_idx) = self.tree_selection_of(&focused_name);
         let mut new_sel: Option<Option<String>> = None;
         let mut new_tree_v: Option<usize> = None;
-        if let Some(Component::Tree(t)) = self.components.get_mut(&focused_name) {
+        if let Some(Component::Tree(t)) = self.components.get(&focused_name) {
             let len = t.visible_ids.len();
             if len == 0 { return; }
 
