@@ -5,12 +5,13 @@ use crate::exec;
 use crate::app::quote_if_needed;
 
 impl Engine {
-    pub fn broadcast_selection_changed(&mut self, tree_name: &str, _term_width: u16, _term_height: u16) {
+    pub fn broadcast_selection_changed(&mut self, sid: u64, tree_name: &str, _term_width: u16, _term_height: u16) {
         // 【P9】焦点与选中都读本端生效层（原全局 focus.current + t.get_selected_entity）：
         // flush/broadcast 在 sink pass 内跑（active_sink 正确）——本端 j/k 后 View 预览
         // 跟随本端选中刷新；P8 后全局层只由 operator 写入，再读它会拿冻结的旧值。
         // 无覆盖端逐位回到旧全局行为。
-        let is_focused_tree = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.as_deref() == Some(tree_name);
+        let is_focused_tree = self.focused_view_of(sid).as_deref() == Some(tree_name);
+
         if !is_focused_tree { return; }
 
         let selected_entity = if let Some(Component::Tree(t)) = self.components.get(tree_name) {
@@ -24,10 +25,9 @@ impl Engine {
         // 【S6】视图 rect 尺寸是 per-sink 演示态：循环前快照当前活动投影的（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
-        let sink_rects = self.sinks.states.get(&self.sinks.active)
+        let sink_rects = self.sinks.states.get(&sid)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
 
-        let sid = self.sinks.active;
         // 【P10】视图名快照：槽读写（sink_view_states）与组件读取（components）分两段，
         // 规避 self 双可变借用；槽内判定/写入全走本端 ViewSlot。
         let view_names: Vec<String> = self.components.iter()
@@ -129,14 +129,13 @@ impl Engine {
         for name in dirty_views { self.mark_dirty(&name); }
     }
 
-    pub fn init_views(&mut self) {
+    pub fn init_views(&mut self, sid: u64) {
         self.mark_all_dirty();
         // 【S6】per-sink rect 尺寸快照（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
-        let sink_rects = self.sinks.states.get(&self.sinks.active)
+        let sink_rects = self.sinks.states.get(&sid)
             .map(|p| p.view_rect.clone()).unwrap_or_default();
-        let sid = self.sinks.active;
         let view_names: Vec<String> = self.components.iter()
             .filter(|(_, c)| matches!(c, Component::View(_)))
             .map(|(n, _)| n.clone()).collect();

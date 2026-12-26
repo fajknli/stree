@@ -329,15 +329,18 @@ fn precalculate_auto_sizes_freezes_loading_view_height() {
 
 #[test]
 fn precalculate_auto_sizes_follows_content_when_loaded() {
-    let mut engine = make_engine(&["vertical(area(auto:5):V)"], &[], &["V"], Dataset::new());
+    let mut engine = make_engine_with_binds(
+        &["vertical(area(auto):V, area(50%):X)"], &["V"], &["V"], dataset_of(&["a"]), &[],
+    );
+    // 若这里有 attach_sink(...) 会改 active，无所谓——下面显式覆盖
 
-    // 加载完成：槽内 20 行文本 → Auto 解析为 Absolute(20)（min(内容, 端高).max(1)）
     engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
         ViewSlot { content: ViewContent::Text("l\n".repeat(20)), ..Default::default() },
     );
 
-    engine.precalculate_auto_sizes(80, 24);
+    engine.sinks.active = 0;                 // ← 必须在我调用前
+    engine.precalculate_auto_sizes(80, 24);  // ← 它内部读 self.sinks.active
 
     assert_eq!(
         engine.layout.auto_overrides[&(80, 24)].get("V"),

@@ -32,7 +32,7 @@ impl Engine {
         if self.last_error.is_some() { self.last_error = None; }
 
         // 1. 构建 Keymap 继承链
-        let active_keymaps_owned = self.get_active_keymaps();
+        let active_keymaps_owned = self.get_active_keymaps(sink);
         let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
         // 2. 查找按键绑定

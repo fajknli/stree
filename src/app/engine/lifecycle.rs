@@ -51,7 +51,7 @@ impl Engine {
             // 【P10】读本端生效焦点（原全局 focus.current）：静默脚本完成后的刷新落到
             // 操作端聚焦的树（P9 生效层语义同款收口，多端不串刷）
             if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
-                self.broadcast_selection_changed(&tree_name, columns, rows);
+                self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
             }
             self.mark_all_dirty();
         }
@@ -87,7 +87,7 @@ impl Engine {
             }
         }
         if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
-            self.broadcast_selection_changed(&tree_name, columns, rows);
+            self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
         }
     }
 
@@ -246,7 +246,7 @@ impl Engine {
             }
             self.pending_view_reload.clear();
             if let Some(tree_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
-                self.broadcast_selection_changed(&tree_name, columns, rows);
+                self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
             }
         }
     }
@@ -255,7 +255,7 @@ impl Engine {
     pub fn initialize_if_needed(&mut self, columns: u16, rows: u16) {
         if !self.is_initialized {
             self.is_initialized = true;
-            self.init_views();
+            self.init_views(self.sinks.active);
             // 【拆分 load】引擎初始化完成，触发 init 信号。
             // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
             // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。

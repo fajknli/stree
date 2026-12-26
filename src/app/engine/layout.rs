@@ -78,27 +78,27 @@ impl LayoutEngine {
                     let is_loading = view_snap.get(name).map(|s| s.0).unwrap_or(false);
 
                     if !is_loading {
+                        // 【P10】行数优先取 per-sink 槽快照（view_snap），缺失才回退蓝本 content。
+                        // 内容已 per-sink 化，蓝本 ViewState.content 是草稿区、他端/测试里常为空，
+                        // 直接数它会把 Auto 压成 fallback（实测：槽 20 行但蓝本空 → Absolute(1)）。
                         let content_lines = match components.get(name) {
-                            Some(Component::View(v)) => {
-                                match &v.content {
-                                    crate::app::view::ViewContent::Text(text) => {
-                                        if text.is_empty() { *fallback as usize } else { text.lines().count() }
+                            Some(Component::View(_)) => {
+                                // 【P10】per-sink 槽快照优先，蓝本 content 仅作回退
+                                view_snap.get(name).map(|(_, l)| *l).unwrap_or_else(|| {
+                                    match components.get(name) {
+                                        Some(Component::View(v)) => match &v.content {
+                                            crate::app::view::ViewContent::Text(t) if !t.is_empty() => t.lines().count(),
+                                            _ => *fallback as usize,
+                                        },
+                                        _ => *fallback as usize,
                                     }
-                                    // Graphic/Pixels/Empty 恒定 1 行，不数行数
-                                    // （六线字节含 \n，当 Text 数会爆炸 → 布局崩溃）
-                                    _ => 1,
-                                }
+                                })
                             }
                             Some(Component::Tree(t)) => {
-                                if t.visible_ids.is_empty() {
-                                    *fallback as usize
-                                } else {
-                                    t.visible_ids.len()
-                                }
+                                if t.visible_ids.is_empty() { *fallback as usize } else { t.visible_ids.len() }
                             }
                             _ => *fallback as usize
                         };
-
                         // 限制不超过终端总高度，且至少为 1
                         let clamped = content_lines.min(term_height as usize).max(1) as u16;
                         overrides.insert(name.clone(), layout::WindowSize::Absolute(clamped));

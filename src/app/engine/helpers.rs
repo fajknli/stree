@@ -61,7 +61,7 @@ impl Engine {
 
     /// 【R3】水平滚动写事件 origin 端；焦点读本端生效焦点（本地覆盖 || 全局）。
     pub fn scroll_left(&mut self, sink: u64) {
-        let Some(focused_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ else { return; };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             let v = self.view_h_scroll_of(&focused_name).saturating_sub(5);
             self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });
@@ -72,7 +72,7 @@ impl Engine {
     }
 
     pub fn scroll_right(&mut self, sink: u64) {
-        let Some(focused_name) = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ else { return; };
+        let Some(focused_name) = self.focused_view_of(sink) else { return };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             let v = self.view_h_scroll_of(&focused_name).saturating_add(5);
             self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });

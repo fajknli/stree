@@ -23,7 +23,7 @@ impl Engine {
     /// origin = 本轮事件来源端（I8）：信号脚本的身份注入按它取，不读共享游标。
     pub fn flush_pending_updates(&mut self, origin: u64, term_width: u16, term_height: u16) {
         if let Some(tree_name) = self.pending_selection_changed.take() {
-            self.broadcast_selection_changed(&tree_name, term_width, term_height);
+            self.broadcast_selection_changed(origin, &tree_name, term_width, term_height);
         }
         // 【修复】键盘导航属于常规操作，传 false 保留节流防抖
         self.emit_select_if_changed(origin, term_width, term_height, false);
@@ -49,7 +49,7 @@ impl Engine {
             self.signals.last_emit.insert(signal, Instant::now());
         }
 
-        let active_keymaps_owned = self.get_active_keymaps();
+        let active_keymaps_owned = self.get_active_keymaps(origin);
         let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
         if let Some((cmd_template_args, _is_silent)) = self.key_bindings.get_signal_binding_keymap(&active_keymaps, signal) {
@@ -73,7 +73,7 @@ impl Engine {
             // 点击把焦点写进投影覆盖层，全局层还停在旧窗 —— attach 端的信号绑定
             // （focus / click / right_click / confirm）会拿错 {window}。
             // 无覆盖端回退全局 = 前台语义逐位不变。
-            let window_name = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.unwrap_or_default();
+            let window_name = self.focused_view_of(origin).unwrap_or_default();
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
@@ -121,7 +121,7 @@ impl Engine {
         };
         let key = (tree_name, current_id, ids_str, paths_str);
         // 【P8】去重键随投影分桶：双端各自选中互不吞并（共享单键会逐帧翻转 → select 洪泛）
-        let dup = match self.signals.last_emitted_select_key.get(&self.sinks.active) {
+        let dup = match self.signals.last_emitted_select_key.get(&origin) {
             Some(Some(prev)) => prev == &key,
             _ => false,
         };
@@ -134,7 +134,7 @@ impl Engine {
         if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
 
         if self.emit(origin, "select", term_width, term_height, force) {
-            self.signals.last_emitted_select_key.insert(self.sinks.active, Some(key));
+            self.signals.last_emitted_select_key.insert(origin, Some(key));
         }
     }
 
@@ -168,7 +168,7 @@ impl Engine {
         keymaps
     }
 
-    pub fn get_active_keymaps(&self) -> Vec<Option<String>> {
+    pub fn get_active_keymaps(&self, origin: u64) -> Vec<Option<String>> {
         let active_comp_name = if let Some(layer) = self.overlay_stack.last() {
             Some(layer.source.clone())
         } else {
@@ -176,7 +176,7 @@ impl Engine {
             // 全局滞留在旧窗口: 窗口前缀绑定 ("LeftTree:focus=" / "RightTree:-=") 会匹配到
             // 你【离开】的窗口而不是你【所在】的窗口 (书签跳转永远进 A 窗格的根因)。
             // 改读本端生效焦点, 与按键路径的 {window} 占位符 (event_handler P9) 同源。
-            self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */
+            self.focused_view_of(origin)
         };
 
         if let Some(comp_name) = active_comp_name {

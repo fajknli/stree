@@ -211,7 +211,7 @@ impl Engine {
         term_height: u16,
     ) {
         if self.apply_composite_frame(tree, data, meta).is_some() {
-            self.broadcast_selection_changed(tree, term_width, term_height);
+            self.broadcast_selection_changed(self.sinks.active, tree, term_width, term_height);
             // IPC 单帧原子更新是明确意图，绕过 200ms 节流强制发出 select 信号
             // 【I8】全局帧由 operator 触发，没有事件来源：信号脚本不拿到任何端的身份
             self.emit_select_if_changed(VOID_SINK, term_width, term_height, true);
@@ -304,7 +304,7 @@ impl Engine {
             // sinks.active 是水合游标（该端的分区换入 TreeState）；信号的身份按 sid 显式传入
             self.sinks.active = sid;
             self.hydrate_tree_partitions();
-            self.broadcast_selection_changed(tree, term_width, term_height);
+            self.broadcast_selection_changed(self.sinks.active, tree, term_width, term_height);
             self.emit_select_if_changed(sid, term_width, term_height, force_select);
             if reload {
                 self.emit(sid, "reload", term_width, term_height, false);
