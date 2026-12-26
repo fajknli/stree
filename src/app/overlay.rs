@@ -193,7 +193,7 @@ impl Engine {
                 (None, String::new(), String::new())
             };
 
-            let window_name = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.unwrap_or_default();
+            let window_name = self.focused_view_of(self.sinks.active).unwrap_or_default();
 
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);

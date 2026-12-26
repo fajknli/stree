@@ -379,7 +379,7 @@ impl Engine {
                     }
                 }
                 // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
+                let focused = self.focused_view_of(self.sinks.active);
                 if let Some(name) = focused {
                     if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                         self.recalc_tree_scroll(&name, all_rects);
@@ -460,7 +460,7 @@ impl Engine {
                     self.mark_all_dirty();
                     // 【S3】Esc 清搜索改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll；
                     // 非焦点 Tree 的清搜索由主循环 recalc_all_tree_scrolls 兜底（幂等）
-                    let focused = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
+                    let focused = self.focused_view_of(self.sinks.active);
                     if let Some(name) = focused {
                         if matches!(self.components.get(&name), Some(Component::Tree(_))) {
                             self.recalc_tree_scroll(&name, all_rects);
@@ -605,7 +605,7 @@ impl Engine {
                     // 原直写全局 focus.current 绕过覆盖层 —— TAB（写覆盖层）与点击（写全局）
                     // 各写一层，出现"TAB 视觉切了数据面不切 / 点击数据面切了视觉不切"的双源倒挂。
                     // 变化判定改读本端生效焦点（覆盖层存在时旧的全局比较会漏判变化）。
-                    let old_eff = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
+                    let old_eff = self.focused_view_of(self.sinks.active);
                     self.set_focus_for_sink(sink, name);
 
                     if old_eff.as_deref() != Some(name.as_str()) {
@@ -832,8 +832,8 @@ impl Engine {
 
                 // 【P9】同点击路径：悬停夺焦是本端操作，写走 set_focus_for_active_sink，
                 // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）
-                if self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */.as_deref() != Some(name.as_str()) {
-                    let old_eff = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
+                if self.focused_view_of(self.sinks.active).as_deref() != Some(name.as_str()) {
+                    let old_eff = self.focused_view_of(self.sinks.active);
                     self.set_focus_for_sink(sink, name);
 
                     if let Some(old_name) = &old_eff {

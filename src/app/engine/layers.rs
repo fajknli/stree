@@ -29,7 +29,8 @@ impl Engine {
     pub(in crate::app) fn apply_layer_visibility(&mut self, layer_idx: usize, visible: bool) {
         // 【focus-fix】先取本端生效焦点再借 layout_layers: 方法调用借的是整个 self,
         // 压在 &mut layer 借用期间会撞 E0502, 故提前到借用前计算
-        let prev_focus = self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */;
+        // 图层切换无事件 origin：切前快照读活动端生效焦点（切换后用于比对/恢复）。
+        let prev_focus = self.focused_view_of(self.sinks.active);
         let layer = &mut self.layout.layout_layers[layer_idx];
         if layer.visible == visible { return; }
         layer.visible = visible;

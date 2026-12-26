@@ -17,7 +17,7 @@ fn collect_visible_leaf_names(node: &LayoutNode, names: &mut HashSet<String>) {
 }
 
 impl Engine {
-    /// 阶段 2 第 1 刀：取代旧 effective_focused_view（已删除）。本端生效焦点 = 投影覆盖层 || 全局种子。
+    /// 阶段 2 第 1 刀：取代旧 focused_view_of（已删除）。本端生效焦点 = 投影覆盖层 || 全局种子。
     /// origin = 本轮事件来源端；读本端投影覆盖层，无覆盖回退全局种子 focus.current。
     /// 与 write.rs 的 selection_of_sink 同形状（覆盖层优先，无则回退蓝本/种子）。
     pub fn focused_view_of(&self, origin: u64) -> Option<String> {

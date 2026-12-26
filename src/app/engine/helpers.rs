@@ -140,7 +140,7 @@ impl Engine {
     pub fn get_selected_entity(&self) -> Option<&crate::protocol::Entity> {
         // 【P8】生效焦点树 + 本端生效选中：无覆盖端逐位回到旧全局行为；
         // 语义同构保持 —— 非 Tree 焦点端不回退主树（原样），无焦点端回退主树（原样）。
-        let name = match self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
+        let name = match self.focused_view_of(self.sinks.active) {
             Some(n) => n,
             None => self.focus.main_tree_name.as_ref()?.clone(),
         };
@@ -157,7 +157,7 @@ impl Engine {
     /// 【可见性说明】原私有 fn（emit / emit_select_if_changed 在用）；搬到子模块后
     /// 标 `pub(in crate::app)` 保持"app 模块树内可见"。
     pub(in crate::app) fn get_active_tree_name(&self) -> Option<String> {
-        match self.focused_view_of(self.sinks.active) /* TODO(phase2刀2): 传真实 origin */ {
+        match self.focused_view_of(self.sinks.active) {
             Some(n) if matches!(self.components.get(&n), Some(Component::Tree(_))) => Some(n),
             _ => self.focus.main_tree_name.clone(),
         }
