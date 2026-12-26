@@ -5,7 +5,8 @@ pub mod renderer;
 pub mod tree_view;
 pub mod buffer;
 
-use crate::app::{Component, Engine}; // 【P7】Focus 移除：焦点高亮改走 effective_focused_view（P8 选中同）
+use crate::app::{Component, Engine};
+use crate::log_warn;
 use crate::app::view::ViewContent; // 【新增】引入枚举
 use crate::layout::{WindowRect, BorderStyle};
 use crossterm::style::Color;
@@ -157,6 +158,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
                 std::mem::swap(&mut v.content, &mut s.content);
                 std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
                 std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
+                std::mem::swap(&mut v.last_graphic_proto, &mut s.last_graphic_proto);
             }
         }
     }
@@ -167,6 +169,7 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
                 std::mem::swap(&mut v.content, &mut s.content);
                 std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
                 std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
+                std::mem::swap(&mut v.last_graphic_proto, &mut s.last_graphic_proto);
             }
         }
     }
@@ -217,7 +220,7 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
 
     // 【修改】pending_graphics 的 content 字段改为 Vec<u8>
     let mut pending_graphics: Vec<(u16, u16, u16, u16, String, Vec<u8>)> = Vec::new();
-    let mut pending_clears: Vec<(u16, u16, u16, u16)> = Vec::new();
+    let mut pending_clears: Vec<(u16, u16, u16, u16, bool)> = Vec::new();
 
 
     let mut visible_rects: Vec<&(WindowRect, String, BorderStyle, usize)> = all_rects.iter().filter(|r| ctx.engine.components.contains_key(&r.1)).collect();
@@ -306,6 +309,14 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     }
 
     // 1. 先强制物理清除旧图片残留区域
+    //clear_pending_graphics(out, &pending_clears)?;
+
+    if pending_clears.iter().any(|c| c.4) {
+        // kitty GTP 图像在独立图形层，空格擦不掉；在擦除前发删除信号。
+        // 单窗格场景下 d=A（删全部）够用；多窗格时需改为按 ID 删。
+        // BAD SMELL ! HERE is POLICY
+        let _ = out.write_all(b"\x1b_Ga=d,d=A\x1b\\");
+    }
     clear_pending_graphics(out, &pending_clears)?;
 
     // 2. 执行文本 Diff 刷新（【2a 步骤 4b】diff 基准 = sink.last_sent，即"上次真正发出去的"）
@@ -405,7 +416,7 @@ fn render_view_comp(
     scroll_offset: usize,
     h_scroll: usize,
     pending_graphics: &mut Vec<(u16, u16, u16, u16, String, Vec<u8>)>,
-    pending_clears: &mut Vec<(u16, u16, u16, u16)>,
+    pending_clears: &mut Vec<(u16, u16, u16, u16, bool)>,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     match &v.content {
@@ -430,7 +441,8 @@ fn render_view_comp(
                 let offset_y = safe_rect.start_row + 1;
                 let img_w = renderer.content_width();
                 let img_h = renderer.content_height();
-                pending_clears.push((offset_x, offset_y, img_w, img_h));
+                let need_gtp = v.last_graphic_proto == Some(crate::app::view::GraphicProto::Kitty);
+                pending_clears.push((offset_x, offset_y, img_w, img_h, need_gtp));
                 v.needs_graphic_clear = false;
             }
 
@@ -518,7 +530,7 @@ fn render_view_cached(
     scroll_v: usize,
     scroll_h: usize,
     pending_graphics: &mut Vec<(u16, u16, u16, u16, String, Vec<u8>)>,
-    pending_clears: &mut Vec<(u16, u16, u16, u16)>,
+    pending_clears: &mut Vec<(u16, u16, u16, u16, bool)>,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let (offset_x, offset_y, oh_x, oh_y) = match border {
@@ -619,10 +631,10 @@ fn read_cells(buffer: &Buffer, base_x: u16, base_y: u16, w: u16, h: u16) -> Vec<
 
 fn clear_pending_graphics<W: Write>(
     out: &mut W,
-    pending_clears: &[(u16, u16, u16, u16)],
+    pending_clears: &[(u16, u16, u16, u16, bool)],
 ) -> std::io::Result<()> {
     let mut space_buf: Vec<u8> = Vec::new();
-    for (offset_x, offset_y, img_w, img_h) in pending_clears {
+    for (offset_x, offset_y, img_w, img_h, _need_gtp) in pending_clears {
         let _ = out.write_all(b"\x1b[0m");
         if space_buf.len() < *img_w as usize {
             space_buf.resize(*img_w as usize, b' ');
@@ -659,12 +671,10 @@ fn draw_pending_graphics<W: Write>(
         let _ = out.queue(crossterm::cursor::MoveTo(offset_x, offset_y));
 
         let _ = out.write_all(&content);
-
-        // 防御性终止：外部命令应自行保证序列完整，这里只兜底
-        if !content.ends_with(b"\x1b\\") && !content.ends_with(b"\x07") {
-            let _ = out.write_all(b"\x1b\\");
-        }
-        let _ = out.write_all(b"\x1b[0m");
+        // 【修复】无条件追加 ST + SGR reset。
+        // 条件判断在 4MB 截断场景下可能漏掉终止符 → DCS 泄漏污染终端。
+        // 多余的 ST 终端会忽略，缺失的 ST 会导致串屏。
+        let _ = out.write_all(b"\x1b\\\x1b[0m");
 
         recovered_content.push((view_name, content));
     }

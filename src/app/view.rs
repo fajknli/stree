@@ -11,6 +11,12 @@ pub enum ViewContent {
     Pixels { w: u16, h: u16, rgba: Vec<u8> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GraphicProto {
+    Kitty,
+    Sixel,
+}
+
 impl Default for ViewContent {
     fn default() -> Self {
         ViewContent::Empty
@@ -32,6 +38,7 @@ pub struct ViewState {
     pub tab_width: usize,
     pub dragscroll: bool,
     pub shell: bool,
+    pub last_graphic_proto: Option<GraphicProto>,
 }
 
 /// 【P10】per-sink 视图内容槽：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立，
@@ -44,6 +51,7 @@ pub struct ViewSlot {
     pub is_loading: bool,
     pub graphic_dirty: bool,
     pub needs_graphic_clear: bool,
+    pub last_graphic_proto: Option<GraphicProto>,
     pub child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
     pub tab_width: usize,
     pub max_line_width: usize,
@@ -60,6 +68,7 @@ impl Default for ViewSlot {
             child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tab_width: 8,
             max_line_width: 0,
+            last_graphic_proto: None,
         }
     }
 }
@@ -77,6 +86,7 @@ impl ViewSlot {
             child_pid: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tab_width: self.tab_width,
             max_line_width: self.max_line_width,
+            last_graphic_proto: self.last_graphic_proto,
         }
     }
 }

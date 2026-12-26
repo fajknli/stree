@@ -104,7 +104,7 @@ fn internal_command_from_args_roundtrip() {
 #[test]
 fn parse_view_tree_prefixes_strips_in_order() {
     // 前缀必须按出现顺序逐个剥离；未出现的取默认值；剩余串原样返回
-    let (no_hover, no_focus, scope, keymap, tabw, rest) =
+    let (no_hover, no_focus, scope, keymap, tabw, _dragscroll, _is_shell, rest) =
         parse_view_tree_prefixes("nohover:nofocus:keymap:vim:tabwidth:4:Name:cmd");
     assert!(no_hover && no_focus);
     assert_eq!(scope, "all"); // search-scope 未出现 → 默认 "all"

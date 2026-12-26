@@ -219,10 +219,27 @@ fn parse_graphic_output(
         full_bytes.truncate(MAX_TOTAL_BYTES);
     }
 
-    // 只剥离 STREE_GRAPHIC\n 标记头，其余字节原样保留
-    // 不再过滤任何转义序列：GTP/Sixel 的完整性由外部命令保证
     if let Some(pos) = full_bytes.iter().position(|&b| b == b'\n') {
-        Ok(full_bytes[pos + 1..].to_vec())
+        let graphic_bytes = full_bytes[pos+1..].to_vec();
+
+        let mut filtered_bytes = Vec::with_capacity(graphic_bytes.len());
+        let mut i = 0;
+        while i < graphic_bytes.len() {
+            // 【核心修复】过滤掉 OSC 序列 (\x1b] ... \x07 或 \x1b\\)，防止干扰终端状态 (如 foot 的光标位置)
+            if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b']' {
+                i += 2;
+                while i < graphic_bytes.len() {
+                    if graphic_bytes[i] == 0x07 { i += 1; break; }
+                    if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b'\\' { i += 2; break; }
+                    i += 1;
+                }
+            } else {
+                // 保留所有其他内容：SGR (\x1b[), Sixel (\x1bP), Kitty (\x1b_G) 等
+                filtered_bytes.push(graphic_bytes[i]);
+                i += 1;
+            }
+        }
+        Ok(filtered_bytes)
     } else {
         Ok(full_bytes)
     }

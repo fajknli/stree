@@ -16,6 +16,7 @@
 // ============================================================================
 
 use crate::log_warn;
+use crate::app::view::GraphicProto;
 use crate::app::{Component, Engine, VOID_SINK};
 
 impl Engine {
@@ -109,6 +110,32 @@ impl Engine {
         }
     }
 
+    /// 【修复】把 ViewSlot 的 is_loading / content 同步到全局 ViewState。
+    /// precalculate_auto_sizes / scan_auto_nodes 读 ViewState 做布局计算，
+    /// 但异步更新写的是 per-sink ViewSlot，两者脱节会导致 is_loading 卡 true
+    /// → 冻结魔法锁死旧高度 → UI 崩溃。
+    fn sync_view_state_from_slot(&mut self, view_name: &str) {
+        let slot_content = self.sinks.states.values()
+            .filter_map(|s| s.view_data.get(view_name))
+            .map(|slot| (slot.is_loading, &slot.content))
+            .next();
+        if let Some((is_loading, content)) = slot_content {
+            if let Some(Component::View(v)) = self.components.get_mut(view_name) {
+                v.is_loading = is_loading;
+                v.content = match content {
+                    crate::app::view::ViewContent::Text(t) =>
+                        crate::app::view::ViewContent::Text(t.clone()),
+                    crate::app::view::ViewContent::Graphic(_) =>
+                        crate::app::view::ViewContent::Graphic(Vec::new()),
+                    crate::app::view::ViewContent::Pixels { w, h, .. } =>
+                        crate::app::view::ViewContent::Pixels { w: *w, h: *h, rgba: Vec::new() },
+                    crate::app::view::ViewContent::Empty =>
+                        crate::app::view::ViewContent::Empty,
+                };
+            }
+        }
+    }
+
     /// 统一接收并处理异步视图更新，收口 main.rs 的零散逻辑
     pub fn process_async_view_updates(&mut self, columns: u16, rows: u16) {
         while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
@@ -138,9 +165,23 @@ impl Engine {
 
                         if was_graphic && !will_be_graphic {
                             slot.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
+
                         }
 
                         if is_graphic {
+                            // 【修复】Sixel 数据前可能有 SGR (\x1b[0m) 等序列，不能只看首字节。
+                            // 扫描前 64 字节找协议标识，避免漏判。
+                            let proto = detect_graphic_proto(&content_bytes);
+                            //// Bad Smell：从字节前缀判断协议
+                            //let proto = if content_bytes.starts_with(b"\x1b_G") {
+                            //    Some(crate::app::view::GraphicProto::Kitty)
+                            //} else if content_bytes.starts_with(b"\x1bP") {
+                            //    Some(crate::app::view::GraphicProto::Sixel)
+                            //} else {
+                            //    None
+                            //};
+                            slot.last_graphic_proto = proto;
+
                             slot.content = crate::app::view::ViewContent::Graphic(content_bytes);
                             slot.max_line_width = 0; // 图形不需要行宽缓存
                         } else {
@@ -184,9 +225,8 @@ impl Engine {
                 }
             };
             if accepted {
-                // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink：本函数在各端 pass 内 drain
-                // 所有端的结果，active_sink 是当前 pass 端 —— 旧码清路过端、发起端反不清。
-                // 单端（sid == active_sink）行为逐位不变。
+                self.sync_view_state_from_slot(&view_name);
+                // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink
                 if let Some(p) = self.sinks.states.get_mut(&sid) {
                     p.view_scroll.insert(view_name.clone(), 0);
                     p.view_h_scroll.insert(view_name.clone(), 0);
@@ -198,8 +238,13 @@ impl Engine {
         // 如果之前有因加载中而被挂起的更新，现在重新触发
         // 【P10】挂起项按 (端, 视图) 记账；重触发仍走活动端上下文（与旧单次广播口径一致）
         if !self.pending_view_reload.is_empty() {
+            let names: Vec<String> = self.pending_view_reload.iter()
+                .map(|(_, vname)| vname.clone())
+                .collect();
+            for vname in &names {
+                self.sync_view_state_from_slot(vname);
+            }
             self.pending_view_reload.clear();
-            // 【P10】读本端生效焦点（原全局 focus.current）
             if let Some(tree_name) = self.effective_focused_view() {
                 self.broadcast_selection_changed(&tree_name, columns, rows);
             }
@@ -219,3 +264,23 @@ impl Engine {
         }
     }
 }
+
+fn detect_graphic_proto(bytes: &[u8]) -> Option<GraphicProto> {
+    // Kitty: APC 序列 \x1b_G
+    if bytes.starts_with(b"\x1b_G") {
+        return Some(GraphicProto::Kitty);
+    }
+    // Sixel: DCS 序列 \x1bP，可能被 SGR 等前缀包裹
+    let scan_len = bytes.len().min(64);
+    for i in 0..scan_len.saturating_sub(1) {
+        if bytes[i] == 0x1b {
+            match bytes[i + 1] {
+                b'P' => return Some(GraphicProto::Sixel),
+                b'G' if i + 2 < bytes.len() && bytes[i + 2] == b'_' => return Some(GraphicProto::Kitty),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+

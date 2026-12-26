@@ -79,8 +79,15 @@ impl LayoutEngine {
 
                     if !is_loading {
                         let content_lines = match components.get(name) {
-                            Some(Component::View(_)) => {
-                                view_snap.get(name).map(|s| s.1).unwrap_or(*fallback as usize)
+                            Some(Component::View(v)) => {
+                                match &v.content {
+                                    crate::app::view::ViewContent::Text(text) => {
+                                        if text.is_empty() { *fallback as usize } else { text.lines().count() }
+                                    }
+                                    // Graphic/Pixels/Empty 恒定 1 行，不数行数
+                                    // （六线字节含 \n，当 Text 数会爆炸 → 布局崩溃）
+                                    _ => 1,
+                                }
                             }
                             Some(Component::Tree(t)) => {
                                 if t.visible_ids.is_empty() {

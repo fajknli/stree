@@ -513,6 +513,7 @@ impl Engine {
                 no_focus,
                 graphic_dirty: false,
                 needs_graphic_clear: false,
+                last_graphic_proto: None,
                 keymap,
                 tab_width,
                 dragscroll,
