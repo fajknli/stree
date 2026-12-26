@@ -98,7 +98,9 @@ impl StyleEngine {
     }
 
     fn add_rule(&mut self, pattern: &str, styles_str: &str) {
-        if pattern.is_empty() { return; }
+        if pattern.is_empty() {
+            return;
+        }
 
         let matcher = if pattern.starts_with('^')
             || pattern.contains('*')
@@ -126,7 +128,8 @@ impl StyleEngine {
             if s == "bold" {
                 is_bold = true;
             } else if s.starts_with('#') {
-                if let Some(rgb) = parse_hex_color(&s) { // 去掉 Self::
+                if let Some(rgb) = parse_hex_color(&s) {
+                    // 去掉 Self::
                     fg_color = Some(rgb);
                 } else {
                     log_warn!("无效的十六进制颜色: {}", s);
@@ -138,21 +141,25 @@ impl StyleEngine {
             }
         }
 
-        self.rules.push(StyleRule { matcher, fg_color, is_bold });
+        self.rules.push(StyleRule {
+            matcher,
+            fg_color,
+            is_bold,
+        });
     }
 
     fn build_color_map() -> HashMap<String, Color> {
         let mut map = HashMap::new();
-        map.insert("black".into(),    Color::Black);
-        map.insert("red".into(),      Color::Red);
-        map.insert("green".into(),    Color::Green);
-        map.insert("yellow".into(),   Color::Yellow);
-        map.insert("blue".into(),     Color::Blue);
-        map.insert("magenta".into(),  Color::Magenta);
-        map.insert("cyan".into(),     Color::Cyan);
-        map.insert("white".into(),    Color::White);
-        map.insert("gray".into(),     Color::DarkGrey);
-        map.insert("grey".into(),     Color::DarkGrey);
+        map.insert("black".into(), Color::Black);
+        map.insert("red".into(), Color::Red);
+        map.insert("green".into(), Color::Green);
+        map.insert("yellow".into(), Color::Yellow);
+        map.insert("blue".into(), Color::Blue);
+        map.insert("magenta".into(), Color::Magenta);
+        map.insert("cyan".into(), Color::Cyan);
+        map.insert("white".into(), Color::White);
+        map.insert("gray".into(), Color::DarkGrey);
+        map.insert("grey".into(), Color::DarkGrey);
         map.insert("darkgray".into(), Color::DarkGrey);
         map.insert("darkgrey".into(), Color::DarkGrey);
         map
@@ -172,7 +179,11 @@ pub fn parse_hex_color(hex: &str) -> Option<Color> {
         let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
         let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
         let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-        Some(Color::Rgb { r: r * 17, g: g * 17, b: b * 17 })
+        Some(Color::Rgb {
+            r: r * 17,
+            g: g * 17,
+            b: b * 17,
+        })
     } else {
         None
     }
@@ -198,17 +209,61 @@ impl Default for UiTheme {
     fn default() -> Self {
         // 默认适配冷蓝主题
         Self {
-            border_focused: Color::Rgb { r: 169, g: 181, b: 213 },   // #a9b5d5
-            border_unfocused: Color::Rgb { r: 86, g: 93, b: 126 },   // #565d7e
-            view_focused: Color::Rgb { r: 169, g: 181, b: 213 },     // #a9b5d5
-            view_unfocused: Color::Rgb { r: 86, g: 93, b: 126 },     // #565d7e
-            statusbar_fg: Color::Rgb { r: 212, g: 220, b: 242 },     // #d4dcf2
-            input_prefix: Color::Rgb { r: 201, g: 59, b: 59 },       // #c93b3b
-            input_buffer: Color::Rgb { r: 169, g: 181, b: 213 },     // #a9b5d5
-            selected_bg: Color::Rgb { r: 36, g: 40, b: 56 },         // #242838
-            error_fg: Color::Rgb { r: 255, g: 255, b: 255 },
-            error_bg: Color::Rgb { r: 201, g: 59, b: 59 },
-            empty_data_fg: Color::Rgb { r: 86, g: 93, b: 126 },
+            border_focused: Color::Rgb {
+                r: 169,
+                g: 181,
+                b: 213,
+            }, // #a9b5d5
+            border_unfocused: Color::Rgb {
+                r: 86,
+                g: 93,
+                b: 126,
+            }, // #565d7e
+            view_focused: Color::Rgb {
+                r: 169,
+                g: 181,
+                b: 213,
+            }, // #a9b5d5
+            view_unfocused: Color::Rgb {
+                r: 86,
+                g: 93,
+                b: 126,
+            }, // #565d7e
+            statusbar_fg: Color::Rgb {
+                r: 212,
+                g: 220,
+                b: 242,
+            }, // #d4dcf2
+            input_prefix: Color::Rgb {
+                r: 201,
+                g: 59,
+                b: 59,
+            }, // #c93b3b
+            input_buffer: Color::Rgb {
+                r: 169,
+                g: 181,
+                b: 213,
+            }, // #a9b5d5
+            selected_bg: Color::Rgb {
+                r: 36,
+                g: 40,
+                b: 56,
+            }, // #242838
+            error_fg: Color::Rgb {
+                r: 255,
+                g: 255,
+                b: 255,
+            },
+            error_bg: Color::Rgb {
+                r: 201,
+                g: 59,
+                b: 59,
+            },
+            empty_data_fg: Color::Rgb {
+                r: 86,
+                g: 93,
+                b: 126,
+            },
         }
     }
 }
@@ -222,7 +277,9 @@ impl UiTheme {
 
         for part in input.split(',') {
             let kv: Vec<&str> = part.splitn(2, '=').collect();
-            if kv.len() != 2 { continue; }
+            if kv.len() != 2 {
+                continue;
+            }
             let key = kv[0].trim();
             let val = kv[1].trim();
 

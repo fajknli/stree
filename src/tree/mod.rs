@@ -45,7 +45,11 @@ impl TreeNode {
     }
 
     pub fn depth(&self) -> usize {
-        self.children.iter().map(|c| c.depth() + 1).max().unwrap_or(0)
+        self.children
+            .iter()
+            .map(|c| c.depth() + 1)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn size(&self) -> usize {
@@ -80,7 +84,13 @@ pub fn build_tree(dataset: &Dataset) -> Vec<TreeNode> {
 
             let root = TreeNode {
                 entity: entity.clone(),
-                children: build_children(&root_id, &dataset.entity_map, &dataset.child_index, 0, &mut visited),
+                children: build_children(
+                    &root_id,
+                    &dataset.entity_map,
+                    &dataset.child_index,
+                    0,
+                    &mut visited,
+                ),
                 depth: 0,
             };
             roots.push(root);
@@ -105,7 +115,10 @@ fn build_children(
         for child_id in child_ids {
             // 【防御核心】如果发现当前子节点已在祖先链路中，说明出现环，直接跳过截断！
             if visited.contains(child_id) {
-                eprintln!("[WARN] 检测到循环引用，已截断渲染: {} -> {}", parent_id, child_id);
+                eprintln!(
+                    "[WARN] 检测到循环引用，已截断渲染: {} -> {}",
+                    parent_id, child_id
+                );
                 continue;
             }
 
@@ -116,7 +129,13 @@ fn build_children(
 
                 let child_tree = TreeNode {
                     entity: entity.clone(),
-                    children: build_children(child_id, entity_map, child_index, parent_depth + 1, &mut child_visited),
+                    children: build_children(
+                        child_id,
+                        entity_map,
+                        child_index,
+                        parent_depth + 1,
+                        &mut child_visited,
+                    ),
                     depth: parent_depth + 1,
                 };
                 children.push(child_tree);

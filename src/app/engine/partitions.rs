@@ -30,7 +30,9 @@ impl Engine {
     /// 前台进程 sink_client_keys 恒空 → 本方法在恒为无操作，前台零调用亦安全。
     pub fn hydrate_tree_partitions(&mut self) {
         self.stash_tree_partitions(); // 防御：任何逃逸路径留下的暂存先归位（配对性自愈）
-        let Some(key) = self.sink_client_keys.get(&self.sinks.active).cloned() else { return };
+        let Some(key) = self.sink_client_keys.get(&self.sinks.active).cloned() else {
+            return;
+        };
         let mut scratch: HashMap<String, crate::app::tree::TreePartition> = HashMap::new();
         for (name, comp) in self.components.iter_mut() {
             if let Component::Tree(t) = comp {
@@ -55,7 +57,9 @@ impl Engine {
     /// 连同 key 入库，全局内容归位 TreeState。无条件幂等；hydrate 入口亦调用（先清残留）。
     /// render_all Err 提前逃逸时由下一次 hydrate 的防御 stash 兜底（配对性不破）。
     pub fn stash_tree_partitions(&mut self) {
-        let Some((key, mut scratch)) = self.tree_partition_scratch.take() else { return };
+        let Some((key, mut scratch)) = self.tree_partition_scratch.take() else {
+            return;
+        };
         for (name, mut part) in scratch.drain() {
             if let Some(Component::Tree(t)) = self.components.get_mut(&name) {
                 std::mem::swap(&mut t.dataset, &mut part.dataset);

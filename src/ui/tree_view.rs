@@ -15,7 +15,9 @@ pub fn draw_tree_window(
     ui_theme: &UiTheme,
 ) -> std::io::Result<usize> {
     let max_rows = renderer.content_height() as usize;
-    if max_rows == 0 { return Ok(0); }
+    if max_rows == 0 {
+        return Ok(0);
+    }
 
     let start = scroll_offset;
     let end = (start + max_rows).min(tree.visible_ids.len());
@@ -30,23 +32,36 @@ pub fn draw_tree_window(
     // 【平铺优化】全局判定：这棵树是否真的有层级（有 relations 且至少一处非空子节点）。
     // 无层级 → 整树按"可选列表"渲染，压掉缩进与箭头槽，只留 1 格左边距；
     // 有层级 → 完全走原逻辑。用全局判定而非逐行 depth==0，避免展开/折叠时根行左右跳动。
-    let is_flat = !tree.dataset.child_index.iter().any(|(_, kids)| !kids.is_empty());
+    let is_flat = !tree
+        .dataset
+        .child_index
+        .iter()
+        .any(|(_, kids)| !kids.is_empty());
 
     for i in start..end {
         let id = &tree.visible_ids[i];
         let depth = tree.visible_depths[i];
         // 【P2-5】IPC 坏数据防御：entity 不在 dataset 里就跳过该行，避免 panic
-        let entity = match tree.dataset.entity_map.get(id) { Some(e) => e, None => continue };
+        let entity = match tree.dataset.entity_map.get(id) {
+            Some(e) => e,
+            None => continue,
+        };
         // 【P8】选中高亮读本端生效选中（render_all 注入，原读 tree.selected_id 全局字段）
         let is_selected = selected_id == Some(id.as_str());
 
         let mut display = String::with_capacity(depth * 2 + entity.display.len() + 5);
         display.push(' '); // 1 格左边距（列表/树都保留）
         if !is_flat {
-            for _ in 0..depth * 2 { display.push(' '); }
+            for _ in 0..depth * 2 {
+                display.push(' ');
+            }
             let has_children = tree.dataset.child_index.contains_key(id);
             let is_expanded = tree.expanded_ids.contains(id);
-            if has_children { display.push(if is_expanded { 'v' } else { '>' }); } else { display.push(' '); }
+            if has_children {
+                display.push(if is_expanded { 'v' } else { '>' });
+            } else {
+                display.push(' ');
+            }
             display.push(' ');
         }
 
@@ -71,7 +86,9 @@ pub fn draw_tree_window(
         let mut tags_with_state = String::with_capacity(entity.tags.len() + 24);
         tags_with_state.push_str(&entity.tags);
         if is_selected {
-            if !tags_with_state.is_empty() { tags_with_state.push(','); }
+            if !tags_with_state.is_empty() {
+                tags_with_state.push(',');
+            }
             tags_with_state.push_str("__selected__");
         }
 
@@ -83,8 +100,16 @@ pub fn draw_tree_window(
             fg_color.unwrap_or(ui_theme.view_unfocused)
         };
 
-        let bg_color = if is_selected { Some(ui_theme.selected_bg) } else { None };
-        let style = TextStyle { fg: final_fg, bg: bg_color, bold: is_bold };
+        let bg_color = if is_selected {
+            Some(ui_theme.selected_bg)
+        } else {
+            None
+        };
+        let style = TextStyle {
+            fg: final_fg,
+            bg: bg_color,
+            bold: is_bold,
+        };
 
         // 【终极修复】画字前先清空该行，彻底消灭旧字符属性（bold/color）残留！
         renderer.clear_row(drawn as u16)?;
@@ -93,7 +118,14 @@ pub fn draw_tree_window(
     }
 
     if drawn == 0 && tree.visible_ids.is_empty() {
-        let style = TextStyle { fg: if is_focused { ui_theme.view_focused } else { ui_theme.empty_data_fg }, ..Default::default() };
+        let style = TextStyle {
+            fg: if is_focused {
+                ui_theme.view_focused
+            } else {
+                ui_theme.empty_data_fg
+            },
+            ..Default::default()
+        };
         renderer.print(0, 0, "No data available", style, 0)?;
         drawn = 1;
     }

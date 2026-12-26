@@ -61,10 +61,30 @@ mod tests {
 
     fn create_test_entities() -> Vec<Entity> {
         vec![
-            Entity { id: "U-01".into(), display: "Root Note".into(), path: "/tmp/root.md".into(), tags: "live".into() },
-            Entity { id: "U-02".into(), display: "Child Note A".into(), path: "/tmp/child_a.md".into(), tags: "live".into() },
-            Entity { id: "U-03".into(), display: "Archived Item".into(), path: "/tmp/old.md".into(), tags: "archived".into() },
-            Entity { id: "SP-01".into(), display: "Note with spaces".into(), path: "/tmp/my note.md".into(), tags: "live,idea".into() },
+            Entity {
+                id: "U-01".into(),
+                display: "Root Note".into(),
+                path: "/tmp/root.md".into(),
+                tags: "live".into(),
+            },
+            Entity {
+                id: "U-02".into(),
+                display: "Child Note A".into(),
+                path: "/tmp/child_a.md".into(),
+                tags: "live".into(),
+            },
+            Entity {
+                id: "U-03".into(),
+                display: "Archived Item".into(),
+                path: "/tmp/old.md".into(),
+                tags: "archived".into(),
+            },
+            Entity {
+                id: "SP-01".into(),
+                display: "Note with spaces".into(),
+                path: "/tmp/my note.md".into(),
+                tags: "live,idea".into(),
+            },
         ]
     }
 

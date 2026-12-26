@@ -20,9 +20,15 @@
 
 use std::collections::HashMap;
 
-use crate::app::engine::write::{ApplyResult, BroadcastScope, ExpandIntent, FocusIntent, ScrollAxis, ScrollIntent, SearchIntent, SelectionIntent};
+use crate::app::engine::write::{
+    ApplyResult, BroadcastScope, ExpandIntent, FocusIntent, ScrollAxis, ScrollIntent, SearchIntent,
+    SelectionIntent,
+};
 use crate::app::view::{ViewContent, ViewSlot};
-use crate::app::{Component, Engine, EngineConfig, Focus, InternalCommand, VOID_SINK, parse_component_prefixes, parse_view_tree_prefixes};
+use crate::app::{
+    parse_component_prefixes, parse_view_tree_prefixes, Component, Engine, EngineConfig, Focus,
+    InternalCommand, VOID_SINK,
+};
 use crate::config::BindConfig;
 use crate::layout::{BorderStyle, WindowRect, WindowSize};
 use crate::protocol::{Dataset, Entity, Relation};
@@ -90,14 +96,20 @@ fn make_engine_with_binds(
 #[test]
 fn internal_command_from_args_roundtrip() {
     // 无参动词
-    assert_eq!(InternalCommand::from_args(&["__TAB__".to_string()]), Some(InternalCommand::Tab));
+    assert_eq!(
+        InternalCommand::from_args(&["__TAB__".to_string()]),
+        Some(InternalCommand::Tab)
+    );
     // 带参动词：第二个元素是参数
     assert_eq!(
         InternalCommand::from_args(&["__ACTIVATE_INPUT__".to_string(), "Rename".to_string()]),
         Some(InternalCommand::ActivateInput("Rename".to_string()))
     );
     // 未知动词 / 空输入 → None（键绑定分派依赖这个"静默忽略"语义）
-    assert_eq!(InternalCommand::from_args(&["__NOT_A_THING__".to_string()]), None);
+    assert_eq!(
+        InternalCommand::from_args(&["__NOT_A_THING__".to_string()]),
+        None
+    );
     assert_eq!(InternalCommand::from_args(&[]), None);
 }
 
@@ -136,12 +148,20 @@ fn tree_selection_global_fallback_then_overlay_then_reset() {
     assert_eq!(engine.tree_selection_of("T"), (Some("a".to_string()), 0));
 
     // 2) 本端覆盖写入 → 覆盖生效，全局层不动
-    engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: Some("c".into()) });
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".into(),
+        id: Some("c".into()),
+    });
     assert_eq!(engine.tree_selection_of("T"), (Some("c".to_string()), 2));
 
     // 3) 显式空选（覆盖层 key 存在但值为 None）→ 选中为空、idx 保留
     //    这是 P8 的 Some(None) / None 二态契约：key 不存在 = 跟随全局，key 存在 None = 本端空选
-    engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: None });
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".into(),
+        id: None,
+    });
     assert_eq!(engine.tree_selection_of("T"), (None, 2));
 
     // 4) 清覆盖 → 重新回退全局
@@ -153,17 +173,27 @@ fn tree_selection_global_fallback_then_overlay_then_reset() {
 fn tree_scroll_isolated_per_sink() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], Dataset::new());
 
-    assert_eq!(engine.tree_v_scroll_of("T"), 0); // 无记录 = 0（等价旧字段初值）
-    engine.apply_scroll(ScrollIntent::Write { sink: 0, target: "T".to_string(), axis: ScrollAxis::TreeV, position: 5 });
+    assert_eq!(engine.tree_v_scroll_of("T"), None); // 阶段 2.1-a：无记录 = None（读取零合并）
+    engine.apply_scroll(ScrollIntent::Write {
+        sink: 0,
+        target: "T".to_string(),
+        axis: ScrollAxis::TreeV,
+        position: 5,
+    });
 
     engine.sinks.active = 1; // 切到另一端：演示态互不可见
-    assert_eq!(engine.tree_v_scroll_of("T"), 0);
-    engine.apply_scroll(ScrollIntent::Write { sink: 1, target: "T".to_string(), axis: ScrollAxis::TreeV, position: 7 });
+    assert_eq!(engine.tree_v_scroll_of("T"), None); // 阶段 2.1-a：切端后本端无记录 = None（I2）
+    engine.apply_scroll(ScrollIntent::Write {
+        sink: 1,
+        target: "T".to_string(),
+        axis: ScrollAxis::TreeV,
+        position: 7,
+    });
 
     engine.sinks.active = 0; // 切回：原端的滚动原样保留
-    assert_eq!(engine.tree_v_scroll_of("T"), 5);
+    assert_eq!(engine.tree_v_scroll_of("T"), Some(5));
     engine.sinks.active = 1;
-    assert_eq!(engine.tree_v_scroll_of("T"), 7);
+    assert_eq!(engine.tree_v_scroll_of("T"), Some(7));
 }
 
 #[test]
@@ -173,12 +203,17 @@ fn view_slot_falls_back_to_sink_zero_for_fresh_sinks() {
     // 前台（sink 0）已有内容
     engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { content: ViewContent::Text("front".to_string()), ..Default::default() },
+        ViewSlot {
+            content: ViewContent::Text("front".to_string()),
+            ..Default::default()
+        },
     );
 
     // 未首刷的新端（sink 7 无自己的槽）→ 回退前台槽（P10 懒种子语义的读取半边）
     engine.sinks.active = 7;
-    let slot = engine.view_slot_of(7, "V").expect("新端应回退到前台（sink 0）槽");
+    let slot = engine
+        .view_slot_of(7, "V")
+        .expect("新端应回退到前台（sink 0）槽");
     assert!(matches!(slot.content, ViewContent::Text(ref t) if t.as_str() == "front"));
     // view_content_lines 同口径走槽回退：Text 一行
     assert_eq!(engine.view_content_lines("V"), 1);
@@ -215,7 +250,10 @@ fn layout_fingerprint_tracks_active_sink_loading_slot() {
     // sink 1 有 loading 槽，activity 切到它 → 指纹必须变（P10：加载态读本端槽）
     engine.sinks.states.entry(1).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { is_loading: true, ..Default::default() },
+        ViewSlot {
+            is_loading: true,
+            ..Default::default()
+        },
     );
     engine.sinks.active = 1;
     assert_ne!(engine.layout_fingerprint(80, 24), fp_sink0);
@@ -233,7 +271,10 @@ fn layout_fingerprint_ignores_override_bucket_of_other_dims() {
     let fp_small = engine.layout_fingerprint(80, 24);
 
     // 拖拽几何注入只对"戳过的端尺寸"生效（P4 dims 戳）
-    engine.layout.window_rect_overrides.insert("T".to_string(), WindowSize::Absolute(10));
+    engine
+        .layout
+        .window_rect_overrides
+        .insert("T".to_string(), WindowSize::Absolute(10));
     engine.layout.window_rect_overrides_dims = (80, 24);
 
     // dims 不匹配的端：overrides 不进指纹 → 他端缓存零扰动
@@ -248,8 +289,16 @@ fn layout_fingerprint_ignores_override_bucket_of_other_dims() {
 
 #[test]
 fn calc_all_rects_dims_gated_override() {
-    let mut engine = make_engine(&["horizontal(area(50%):A, area(50%):B)"], &[], &[], Dataset::new());
-    engine.layout.window_rect_overrides.insert("A".to_string(), WindowSize::Absolute(10));
+    let mut engine = make_engine(
+        &["horizontal(area(50%):A, area(50%):B)"],
+        &[],
+        &[],
+        Dataset::new(),
+    );
+    engine
+        .layout
+        .window_rect_overrides
+        .insert("A".to_string(), WindowSize::Absolute(10));
     engine.layout.window_rect_overrides_dims = (80, 24);
 
     // dims 匹配 → 拖拽物理锁生效：A 内容 10 + Box 边框 2 = 12；B 吃剩余 68（含自身边框）
@@ -278,25 +327,41 @@ fn update_view_rects_clamps_scroll_by_sink_slot_content() {
     //（钳制上限必须读本端槽内容行数；读草稿区会恒 0，把导航滚动每帧清零 —— 原修复注释）
     engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { content: ViewContent::Text("line\n".repeat(100)), ..Default::default() },
+        ViewSlot {
+            content: ViewContent::Text("line\n".repeat(100)),
+            ..Default::default()
+        },
     );
-    engine.apply_scroll(ScrollIntent::Write { sink: 0, target: "V".to_string(), axis: ScrollAxis::ViewV, position: 120 });
+    engine.apply_scroll(ScrollIntent::Write {
+        sink: 0,
+        target: "V".to_string(),
+        axis: ScrollAxis::ViewV,
+        position: 120,
+    });
     engine.update_view_rects(HashMap::from([("V".to_string(), (10, 80, 24))]));
-    assert_eq!(engine.view_scroll_of("V"), 90);
+    assert_eq!(engine.view_scroll_of("V"), Some(90));
 
     // sink 1：自己的槽只有 5 行 → max_off = 5-10 饱和 = 0 → 滚动钳到 0
     engine.sinks.active = 1;
     engine.sinks.states.entry(1).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { content: ViewContent::Text("x\n".repeat(5)), ..Default::default() },
+        ViewSlot {
+            content: ViewContent::Text("x\n".repeat(5)),
+            ..Default::default()
+        },
     );
-    engine.apply_scroll(ScrollIntent::Write { sink: 1, target: "V".to_string(), axis: ScrollAxis::ViewV, position: 120 });
+    engine.apply_scroll(ScrollIntent::Write {
+        sink: 1,
+        target: "V".to_string(),
+        axis: ScrollAxis::ViewV,
+        position: 120,
+    });
     engine.update_view_rects(HashMap::from([("V".to_string(), (10, 80, 24))]));
-    assert_eq!(engine.view_scroll_of("V"), 0);
+    assert_eq!(engine.view_scroll_of("V"), Some(0));
 
     // 端间互不污染：sink 0 的滚动仍是 90，矩形尺寸按端落账
     engine.sinks.active = 0;
-    assert_eq!(engine.view_scroll_of("V"), 90);
+    assert_eq!(engine.view_scroll_of("V"), Some(90));
     assert_eq!(engine.sinks.states[&1].view_rect["V"], (80, 24));
 }
 
@@ -311,7 +376,10 @@ fn precalculate_auto_sizes_freezes_loading_view_height() {
     // 视图正在加载（本端槽 is_loading）+ 上一帧已有高度 Absolute(7)
     engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { is_loading: true, ..Default::default() },
+        ViewSlot {
+            is_loading: true,
+            ..Default::default()
+        },
     );
     engine.layout.auto_overrides.insert(
         (80, 24),
@@ -330,17 +398,24 @@ fn precalculate_auto_sizes_freezes_loading_view_height() {
 #[test]
 fn precalculate_auto_sizes_follows_content_when_loaded() {
     let mut engine = make_engine_with_binds(
-        &["vertical(area(auto):V, area(50%):X)"], &["V"], &["V"], dataset_of(&["a"]), &[],
+        &["vertical(area(auto):V, area(50%):X)"],
+        &["V"],
+        &["V"],
+        dataset_of(&["a"]),
+        &[],
     );
     // 若这里有 attach_sink(...) 会改 active，无所谓——下面显式覆盖
 
     engine.sinks.states.entry(0).or_default().view_data.insert(
         "V".to_string(),
-        ViewSlot { content: ViewContent::Text("l\n".repeat(20)), ..Default::default() },
+        ViewSlot {
+            content: ViewContent::Text("l\n".repeat(20)),
+            ..Default::default()
+        },
     );
 
-    engine.sinks.active = 0;                 // ← 必须在我调用前
-    engine.precalculate_auto_sizes(80, 24);  // ← 它内部读 self.sinks.active
+    engine.sinks.active = 0; // ← 必须在我调用前
+    engine.precalculate_auto_sizes(80, 24); // ← 它内部读 self.sinks.active
 
     assert_eq!(
         engine.layout.auto_overrides[&(80, 24)].get("V"),
@@ -388,7 +463,9 @@ fn selection_of_sink(engine: &Engine, tree: &str, sink: u64) -> (Option<String>,
 
 /// 蓝本种子。
 fn seed_of(engine: &Engine, tree: &str) -> (Option<String>, usize) {
-    let Component::Tree(t) = &engine.components[tree] else { panic!("{} 不是 Tree 组件", tree) };
+    let Component::Tree(t) = &engine.components[tree] else {
+        panic!("{} 不是 Tree 组件", tree)
+    };
     (t.selected_id.clone(), t.selected_idx)
 }
 
@@ -404,19 +481,42 @@ fn apply_selection_broadcast_to_partition_sink_revalidates() {
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
 
     // alice 在自己的分区里选了 y
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: Some("y".into()) });
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: Some("y".into()),
+    });
     assert_eq!(r.applied, 1);
     // 种子先拨到 c，用来验证后面的全局广播会同步种子
-    engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("c".into()) });
-
-    let r = engine.apply_selection(SelectionIntent::Broadcast {
-        tree: "T".into(), target: Some("a".into()), scope: BroadcastScope::All,
+    engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("c".into()),
     });
 
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 1, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1)); // alice 不动
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0)); // 跟随端对齐
-    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));               // 种子同步
+    let r = engine.apply_selection(SelectionIntent::Broadcast {
+        tree: "T".into(),
+        target: Some("a".into()),
+        scope: BroadcastScope::All,
+    });
+
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 1,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("y".to_string()), 1)
+    ); // alice 不动
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("a".to_string()), 0)
+    ); // 跟随端对齐
+    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0)); // 种子同步
 }
 
 /// scope: ClientKey 只迭代该 key 的在线端，不触碰无关端，也不触碰种子（R2）。
@@ -428,13 +528,29 @@ fn apply_selection_broadcast_client_key_scope_touches_only_that_key() {
     attach_sink(&mut engine, 3, None);
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
     give_partition(&mut engine, "T", "bob", &["x", "z"]); // bob 的分区里同样有 x
-    engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("b".into()) });
+    engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("b".into()),
+    });
 
     let r = engine.apply_selection(SelectionIntent::Broadcast {
-        tree: "T".into(), target: Some("x".into()), scope: BroadcastScope::ClientKey("alice".into()),
+        tree: "T".into(),
+        target: Some("x".into()),
+        scope: BroadcastScope::ClientKey("alice".into()),
     });
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
     // bob 与无 key 端不在作用域内：没有产生覆盖层
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
     assert!(!engine.sinks.states[&3].tree_selected.contains_key("T"));
@@ -443,7 +559,9 @@ fn apply_selection_broadcast_client_key_scope_touches_only_that_key() {
 
     // 作用域内没有在线端：空结果（W1「无在线 sink 的分区写入」据此告警）
     let r = engine.apply_selection(SelectionIntent::Broadcast {
-        tree: "T".into(), target: Some("x".into()), scope: BroadcastScope::ClientKey("nobody".into()),
+        tree: "T".into(),
+        target: Some("x".into()),
+        scope: BroadcastScope::ClientKey("nobody".into()),
     });
     assert_eq!(r, ApplyResult::default());
 }
@@ -457,16 +575,47 @@ fn apply_selection_seeds_sink_when_target_and_own_selection_are_both_stale() {
     attach_sink(&mut engine, 2, None);
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
     // alice 的覆盖层指向一个已经不存在的 id
-    engine.sinks.states.get_mut(&1).unwrap().tree_selected.insert("T".into(), Some("gone".into()));
-    engine.sinks.states.get_mut(&1).unwrap().tree_selected_idx.insert("T".into(), 1);
-    engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("x".into()) });
+    engine
+        .sinks
+        .states
+        .get_mut(&1)
+        .unwrap()
+        .tree_selected
+        .insert("T".into(), Some("gone".into()));
+    engine
+        .sinks
+        .states
+        .get_mut(&1)
+        .unwrap()
+        .tree_selected_idx
+        .insert("T".into(), 1);
+    engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("x".into()),
+    });
 
     let r = engine.apply_selection(SelectionIntent::Broadcast {
-        tree: "T".into(), target: Some("a".into()), scope: BroadcastScope::All,
+        tree: "T".into(),
+        target: Some("a".into()),
+        scope: BroadcastScope::All,
     });
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 1, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0));
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 1,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("a".to_string()), 0)
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));
 }
 
@@ -477,13 +626,39 @@ fn apply_selection_seed_fallback_keeps_position_when_seed_is_absent_too() {
     attach_sink(&mut engine, 1, Some("alice"));
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
     // alice 停在第 2 行（idx 1），选中的 id 已失效；种子 b 不在她的分区里
-    engine.sinks.states.get_mut(&1).unwrap().tree_selected.insert("T".into(), Some("gone".into()));
-    engine.sinks.states.get_mut(&1).unwrap().tree_selected_idx.insert("T".into(), 1);
+    engine
+        .sinks
+        .states
+        .get_mut(&1)
+        .unwrap()
+        .tree_selected
+        .insert("T".into(), Some("gone".into()));
+    engine
+        .sinks
+        .states
+        .get_mut(&1)
+        .unwrap()
+        .tree_selected_idx
+        .insert("T".into(), 1);
 
-    let r = engine.apply_selection(SelectionIntent::Revalidate { tree: "T".into(), scope: BroadcastScope::All });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 0, seeded: 1, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1)); // 原第 2 行
-    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));               // Revalidate 不动种子
+    let r = engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".into(),
+        scope: BroadcastScope::All,
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 0,
+            seeded: 1,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("y".to_string()), 1)
+    ); // 原第 2 行
+    assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0)); // Revalidate 不动种子
 }
 
 /// Revalidate：原值有效的端保持；失效的端种子回退；无覆盖层的端不被写成覆盖层。
@@ -495,18 +670,54 @@ fn apply_selection_revalidate_keeps_valid_and_seeds_stale() {
     attach_sink(&mut engine, 3, None);
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
     // alice：分区内自选 y；bob：无覆盖层，跟随种子；carol：覆盖层指向已失效的 id
-    engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: Some("y".into()) });
-    engine.sinks.states.get_mut(&3).unwrap().tree_selected.insert("T".into(), Some("zzz".into()));
-    engine.sinks.states.get_mut(&3).unwrap().tree_selected_idx.insert("T".into(), 2);
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: Some("y".into()),
+    });
+    engine
+        .sinks
+        .states
+        .get_mut(&3)
+        .unwrap()
+        .tree_selected
+        .insert("T".into(), Some("zzz".into()));
+    engine
+        .sinks
+        .states
+        .get_mut(&3)
+        .unwrap()
+        .tree_selected_idx
+        .insert("T".into(), 2);
 
-    let r = engine.apply_selection(SelectionIntent::Revalidate { tree: "T".into(), scope: BroadcastScope::All });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 2, seeded: 1, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1));
+    let r = engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".into(),
+        scope: BroadcastScope::All,
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 2,
+            seeded: 1,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("y".to_string()), 1)
+    );
     // bob 的原值（种子 a）仍有效 → 不写覆盖层，继续跟随种子
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("a".to_string()), 0)
+    );
     // carol → 种子回退
-    assert_eq!(selection_of_sink(&engine, "T", 3), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 3),
+        (Some("a".to_string()), 0)
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));
 }
 
@@ -527,25 +738,75 @@ fn apply_selection_write_resolves_against_the_named_sink_plane_while_another_sin
     engine.sinks.active = 2;
 
     // alice 选 x：x 只存在于 alice 的分区
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: Some("x".into()) });
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: Some("x".into()),
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
 
     // alice 选 a：a 不在她的分区，原值 x 仍有效 → 保持
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: Some("a".into()) });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 1, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: Some("a".into()),
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 1,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
 
     // 无分区端选 a：此刻 TreeState 装的是 alice 的分区，a 要到 scratch 里的蓝本去找
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 2, tree: "T".into(), id: Some("a".into()) });
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0));
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 2,
+        tree: "T".into(),
+        id: Some("a".into()),
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("a".to_string()), 0)
+    );
 
     // 换回后蓝本归位，alice 的分区完好
     engine.stash_tree_partitions();
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.dataset.entity_map.contains_key("a"), true);
-    assert_eq!(t.sink_partitions["alice"].visible_ids, vec!["x".to_string(), "y".to_string()]);
+    assert_eq!(
+        t.sink_partitions["alice"].visible_ids,
+        vec!["x".to_string(), "y".to_string()]
+    );
 }
 
 /// Seed 只写蓝本种子；None 在各变体里同义 = 显式空选；未知目标树无副作用。
@@ -554,28 +815,59 @@ fn apply_selection_seed_writes_only_the_seed_and_none_means_explicit_empty() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     attach_sink(&mut engine, 1, None);
 
-    let r = engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("c".into()) });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 0, seeded: 0, dirty: vec!["T".to_string()] });
+    let r = engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("c".into()),
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("c".to_string()), 2));
     assert!(!engine.sinks.states[&1].tree_selected.contains_key("T"));
 
     // 目标不在蓝本，种子的原值仍有效 → 保持原值（只按可见行刷新行号），不触达任何端
-    let r = engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("zzz".into()) });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 0, seeded: 0, dirty: vec!["T".to_string()] });
+    let r = engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("zzz".into()),
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("c".to_string()), 2));
 
     // 显式空选：idx 原地（该端当前 idx = 种子的 2）
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: None });
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: None,
+    });
     assert_eq!(r.applied, 1);
     assert_eq!(selection_of_sink(&engine, "T", 1), (None, 2));
     let r = engine.apply_selection(SelectionIntent::Broadcast {
-        tree: "T".into(), target: None, scope: BroadcastScope::All,
+        tree: "T".into(),
+        target: None,
+        scope: BroadcastScope::All,
     });
     assert_eq!(r.applied, 1);
     assert_eq!(seed_of(&engine, "T"), (None, 2));
 
     // 不是 Tree 组件的名字：空结果
-    let r = engine.apply_selection(SelectionIntent::Revalidate { tree: "nope".into(), scope: BroadcastScope::All });
+    let r = engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "nope".into(),
+        scope: BroadcastScope::All,
+    });
     assert_eq!(r, ApplyResult::default());
 }
 
@@ -585,7 +877,11 @@ fn apply_selection_write_creates_projection_state_on_demand() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     assert!(engine.sinks.states.get(&0).is_none());
 
-    let r = engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: Some("b".into()) });
+    let r = engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".into(),
+        id: Some("b".into()),
+    });
     assert_eq!(r.applied, 1);
     assert_eq!(engine.tree_selection_of("T"), (Some("b".to_string()), 1));
 }
@@ -610,8 +906,14 @@ fn set_tree_data(engine: &mut Engine, tree: &str, ds: Dataset) {
 fn dataset_with_children() -> Dataset {
     let mut ds = dataset_of(&["P", "C1", "C2"]);
     ds.relations = vec![
-        Relation { parent_id: "P".into(), child_id: "C1".into() },
-        Relation { parent_id: "P".into(), child_id: "C2".into() },
+        Relation {
+            parent_id: "P".into(),
+            child_id: "C1".into(),
+        },
+        Relation {
+            parent_id: "P".into(),
+            child_id: "C2".into(),
+        },
     ];
     ds.child_index = crate::protocol::build_child_index(&ds.relations);
     ds
@@ -620,7 +922,12 @@ fn dataset_with_children() -> Dataset {
 /// 单窗格矩形：无边框，(0,0) 起 10×5。
 fn single_rect(name: &str) -> Vec<(WindowRect, String, BorderStyle, usize)> {
     vec![(
-        WindowRect { start_col: 0, start_row: 0, width: 10, height: 5 },
+        WindowRect {
+            start_col: 0,
+            start_row: 0,
+            width: 10,
+            height: 5,
+        },
         name.to_string(),
         BorderStyle::None,
         0,
@@ -647,10 +954,16 @@ fn user_path_selection_lands_on_the_event_origin_sink() {
 
     engine.move_down(1);
 
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 1)
+    );
     // 端 2 没有被触碰：仍跟随蓝本种子，没有产生覆盖层
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("a".to_string()), 0)
+    );
 }
 
 /// 导航函数改走 Write 之后，各操作得到的 (选中 id, 行号) 与迁移前一致。
@@ -666,22 +979,36 @@ fn navigation_functions_produce_the_same_selection_as_before() {
         };
     }
 
-    sel!("a", 0);                                           // 起点：蓝本种子
-    engine.move_down(0);                                    sel!("b", 1);
-    engine.move_up(0);                                      sel!("a", 0);
-    engine.move_up(0);                                      sel!("a", 0); // 顶端：原样不动
-    engine.jump_to_bottom(0);                               sel!("c", 2);
-    engine.move_down(0);                                    sel!("c", 2); // 末行：原样不动
-    engine.jump_to_top(0);                                  sel!("a", 0);
-    engine.move_down_n(0, 5);                               sel!("c", 2); // n 步在末行截停
-    engine.move_up_n(0, 5);                                 sel!("a", 0); // n 步在顶端截停
-    engine.scroll_target_down(0, "T", 2);                   sel!("c", 2);
-    engine.scroll_target_up(0, "T", 1);                     sel!("b", 1);
-    engine.scroll_half_page(0, false, &rects);              sel!("c", 2); // 半屏 2 行，末行截停
-    engine.scroll_half_page(0, true, &rects);               sel!("a", 0);
-    engine.select_id_for_sink(0, "T", "c");                 sel!("c", 2);
+    sel!("a", 0); // 起点：蓝本种子
+    engine.move_down(0);
+    sel!("b", 1);
+    engine.move_up(0);
+    sel!("a", 0);
+    engine.move_up(0);
+    sel!("a", 0); // 顶端：原样不动
+    engine.jump_to_bottom(0);
+    sel!("c", 2);
+    engine.move_down(0);
+    sel!("c", 2); // 末行：原样不动
+    engine.jump_to_top(0);
+    sel!("a", 0);
+    engine.move_down_n(0, 5);
+    sel!("c", 2); // n 步在末行截停
+    engine.move_up_n(0, 5);
+    sel!("a", 0); // n 步在顶端截停
+    engine.scroll_target_down(0, "T", 2);
+    sel!("c", 2);
+    engine.scroll_target_up(0, "T", 1);
+    sel!("b", 1);
+    engine.scroll_half_page(0, false, &rects);
+    sel!("c", 2); // 半屏 2 行，末行截停
+    engine.scroll_half_page(0, true, &rects);
+    sel!("a", 0);
+    engine.select_id_for_sink(0, "T", "c");
+    sel!("c", 2);
     // 目标不是树组件：不写选中，也不 panic
-    engine.select_id_for_sink(0, "nope", "c");              sel!("c", 2);
+    engine.select_id_for_sink(0, "nope", "c");
+    sel!("c", 2);
 }
 
 /// 展开 / 收起后选中仍停在被切换的节点上；叶子节点上无操作。
@@ -702,7 +1029,9 @@ fn toggle_expand_keeps_the_selection_on_the_toggled_node() {
     engine.select_id_for_sink(0, "T", "P");
     engine.toggle_expand(0); // 收起 P
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("P"), 0));
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.visible_ids, vec!["P".to_string()]);
 }
 
@@ -715,21 +1044,30 @@ fn search_moves_the_selection_to_the_first_match_on_the_origin_sink() {
     engine.sinks.active = 1;
 
     engine.search_focused_tree(1, "b", 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 0)
+    );
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
 
     engine.search_focused_tree(1, "zzz", 80, 24);
     assert_eq!(selection_of_sink(&engine, "T", 1).0, None);
 
     engine.search_focused_tree(1, "", 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("a".to_string()), 0)
+    );
 }
 
 /// 端到端：按键事件 → 绑定 → 内部指令 → 导航函数 → Write，落到事件 origin 端。
 #[test]
 fn key_event_selection_lands_on_the_origin_sink_end_to_end() {
     let mut engine = make_engine_with_binds(
-        &["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]),
+        &["area:T"],
+        &["T"],
+        &[],
+        dataset_of(&["a", "b", "c"]),
         &["j=__DOWN__", "k=__UP__", "esc=__ESC__"],
     );
     attach_sink(&mut engine, 1, None);
@@ -738,18 +1076,30 @@ fn key_event_selection_lands_on_the_origin_sink_end_to_end() {
     let rects = single_rect("T");
 
     engine.handle_key_event(1, &key(KeyCode::Char('j')), &rects, 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 1)
+    );
     engine.handle_key_event(1, &key(KeyCode::Char('k')), &rects, 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("a".to_string()), 0)
+    );
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
 
     // Esc 清搜索后的「选中跳首」同样落到 origin 端
     engine.sinks.active = 1;
     engine.search_focused_tree(1, "c", 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("c".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("c".to_string()), 0)
+    );
     engine.sinks.active = 2;
     engine.handle_key_event(1, &key(KeyCode::Esc), &rects, 80, 24);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("a".to_string()), 0)
+    );
 }
 
 /// 端到端：鼠标事件 → 内容区点击 → Write，落到事件 origin 端。
@@ -770,7 +1120,10 @@ fn mouse_click_selection_lands_on_the_origin_sink_end_to_end() {
     };
     engine.handle_mouse_event(1, &click, &rects, 80, 24, 3, false);
 
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("c".to_string()), 2));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("c".to_string()), 2)
+    );
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
 }
 
@@ -784,9 +1137,15 @@ fn navigation_on_a_partitioned_sink_resolves_in_its_partition() {
     engine.hydrate_tree_partitions();
 
     engine.move_down(1);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("y".to_string()), 1)
+    );
     engine.jump_to_bottom(1);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("z".to_string()), 2));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("z".to_string()), 2)
+    );
 }
 
 /// 与迁移前唯一的行为差异（有意）：当前选中已不在该端数据面时，用户路径不再原样
@@ -803,7 +1162,10 @@ fn user_path_falls_back_when_the_current_selection_is_not_in_the_sink_plane() {
     engine.move_up(1);
 
     // 种子 a 在 alice 的分区里不存在 → 原位回退到她分区的第一行
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
 }
 
 /// 端到端：双击展开节点（内容区双击 = 选中 + 展开），落到事件 origin 端；单击只选中。
@@ -831,7 +1193,10 @@ fn double_click_expands_the_node_on_the_origin_sink() {
     assert_eq!(visible(&engine), vec!["P".to_string()]); // 单击：只选中
     engine.handle_mouse_event(0, &press, &rects, 80, 24, 3, false); // 300ms 内再次点击 = 双击
 
-    assert_eq!(selection_of_sink(&engine, "T", 0), (Some("P".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 0),
+        (Some("P".to_string()), 0)
+    );
     assert_eq!(
         visible(&engine),
         vec!["P".to_string(), "C1".to_string(), "C2".to_string()]
@@ -846,7 +1211,9 @@ fn double_click_expands_the_node_on_the_origin_sink() {
 
 /// 一帧树数据（TSV：id / display / path / tags）。
 fn frame_data(ids: &[&str]) -> String {
-    ids.iter().map(|id| format!("{}\t{}\t/{}.md\t\n", id, id, id)).collect()
+    ids.iter()
+        .map(|id| format!("{}\t{}\t/{}.md\t\n", id, id, id))
+        .collect()
 }
 
 /// 一帧的 meta：select / title / sink（client_key）。
@@ -871,28 +1238,52 @@ fn global_frame_re_resolves_the_seed_and_keeps_each_sinks_selection() {
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, None);
     let s = |x: &str| Some(x.to_string());
-    engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: s("c") });
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".into(),
+        id: s("c"),
+    });
 
     // 数据变多：种子与各端选中都还有效
-    send(&mut engine, "T", &frame_data(&["a", "b", "c", "d"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c", "d"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("c"), 2));
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("a"), 0)); // 跟随种子
 
     // 种子 a 消失：原位回退到第 1 行；端 0 的 c 还在，行号随之刷新
-    send(&mut engine, "T", &frame_data(&["b", "c", "d"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["b", "c", "d"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (s("b"), 0));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("c"), 1));
 
     // 端 0 的 c 也消失：按（已重解析的）种子回退
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (s("x"), 0));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("x"), 0));
 
     // 数据清空后再有数据：原无种子 → 取首项
     send(&mut engine, "T", "", &frame(None, None, None));
     assert_eq!(seed_of(&engine, "T"), (None, 0));
-    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
 }
 
@@ -904,22 +1295,40 @@ fn global_meta_select_reaches_blueprint_sinks_and_leaves_partitioned_sink_alone(
     attach_sink(&mut engine, 1, Some("alice"));
     attach_sink(&mut engine, 2, None);
     let s = |x: &str| Some(x.to_string());
-    send(&mut engine, "T", &frame_data(&["x", "y", "z"]), &frame(None, None, Some("alice")));
-    engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: s("y") });
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "z"]),
+        &frame(None, None, Some("alice")),
+    );
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: s("y"),
+    });
 
     let meta = frame(Some("b"), Some("title"), None);
-    let result = engine.apply_composite_frame("T", &frame_data(&["a", "b", "c"]), &meta).expect("数据可解析");
+    let result = engine
+        .apply_composite_frame("T", &frame_data(&["a", "b", "c"]), &meta)
+        .expect("数据可解析");
 
     // 重校验 3 端全部保持；广播：端 0 / 端 2 对齐，alice 保持
     assert_eq!(
         result,
-        ApplyResult { applied: 2, revalidated: 4, seeded: 0, dirty: vec!["T".to_string()] }
+        ApplyResult {
+            applied: 2,
+            revalidated: 4,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
     );
     assert_eq!(seed_of(&engine, "T"), (s("b"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("b"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 2), (s("b"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("y"), 1));
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.title_override.as_deref(), Some("title"));
 }
 
@@ -929,10 +1338,24 @@ fn global_update_does_not_corrupt_a_partitioned_sinks_selection() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     attach_sink(&mut engine, 1, Some("alice"));
     let s = |x: &str| Some(x.to_string());
-    send(&mut engine, "T", &frame_data(&["x", "y", "z"]), &frame(None, None, Some("alice")));
-    engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: s("z") });
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "z"]),
+        &frame(None, None, Some("alice")),
+    );
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: s("z"),
+    });
 
-    send(&mut engine, "T", &frame_data(&["a", "b", "c", "d"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c", "d"]),
+        &frame(None, None, None),
+    );
 
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("z"), 2));
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
@@ -948,32 +1371,61 @@ fn partition_frame_seeds_the_sink_and_scopes_meta_select() {
     attach_sink(&mut engine, 2, None);
     let s = |x: &str| Some(x.to_string());
 
-    send(&mut engine, "T", &frame_data(&["x", "y", "z"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "z"]),
+        &frame(None, None, Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("x"), 0)); // 种子 a 不在分区 → 首项
-    assert_eq!(seed_of(&engine, "T"), (s("a"), 0));               // 蓝本种子不动
+    assert_eq!(seed_of(&engine, "T"), (s("a"), 0)); // 蓝本种子不动
     assert!(!engine.sinks.states[&0].tree_selected.contains_key("T"));
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
 
     // alice 选到末行 z；新数据里 z 没了 → 种子 a 也不在分区 → 原位回退（末行）
-    engine.apply_selection(SelectionIntent::Write { sink: 1, tree: "T".into(), id: s("z") });
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 1,
+        tree: "T".into(),
+        id: s("z"),
+    });
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("y"), 1));
 
     // 定向选中
-    send(&mut engine, "T", &frame_data(&["x", "y", "w"]), &frame(Some("w"), Some("t"), Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "w"]),
+        &frame(Some("w"), Some("t"), Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("w"), 2));
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
     assert!(!engine.sinks.states[&0].tree_selected.contains_key("T"));
 
     // 目标同时存在于分区和蓝本：定向作用域只写 alice，蓝本端不会被写成覆盖层
-    send(&mut engine, "T", &frame_data(&["x", "y", "a"]), &frame(Some("a"), None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "a"]),
+        &frame(Some("a"), None, Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("a"), 2));
     assert!(!engine.sinks.states[&0].tree_selected.contains_key("T"));
     assert!(!engine.sinks.states[&2].tree_selected.contains_key("T"));
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
 
     // 目标不在分区：alice 保持自己的选中
-    send(&mut engine, "T", &frame_data(&["x", "y", "a"]), &frame(Some("b"), None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y", "a"]),
+        &frame(Some("b"), None, Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("a"), 2));
 }
 
@@ -984,9 +1436,17 @@ fn partition_frame_with_empty_seed_uses_the_partition_first_item() {
     attach_sink(&mut engine, 1, Some("alice"));
     assert_eq!(seed_of(&engine, "T"), (None, 0));
 
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
 
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("x".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("x".to_string()), 0)
+    );
     assert_eq!(seed_of(&engine, "T"), (None, 0));
 }
 
@@ -994,9 +1454,18 @@ fn partition_frame_with_empty_seed_uses_the_partition_first_item() {
 #[test]
 fn frame_for_a_non_tree_target_is_dropped() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
-    assert!(engine.apply_composite_frame("nope", &frame_data(&["a"]), &frame(Some("a"), None, None)).is_none());
-    assert!(engine.apply_data_update("nope", &frame_data(&["a"]), None).is_none());
-    send(&mut engine, "nope", &frame_data(&["a"]), &frame(Some("a"), None, None));
+    assert!(engine
+        .apply_composite_frame("nope", &frame_data(&["a"]), &frame(Some("a"), None, None))
+        .is_none());
+    assert!(engine
+        .apply_data_update("nope", &frame_data(&["a"]), None)
+        .is_none());
+    send(
+        &mut engine,
+        "nope",
+        &frame_data(&["a"]),
+        &frame(Some("a"), None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));
 }
 
@@ -1010,7 +1479,12 @@ fn operator_select_global_and_scoped() {
     attach_sink(&mut engine, 2, Some("bob")); // 有身份，还没有分区
     attach_sink(&mut engine, 3, None);
     let s = |x: &str| Some(x.to_string());
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
 
     engine.operator_select("T", "c", BroadcastScope::All, 80, 24);
     assert_eq!(seed_of(&engine, "T"), (s("c"), 2));
@@ -1042,14 +1516,24 @@ fn at_select_dispatches_by_sink_meta() {
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
     let s = |x: &str| Some(x.to_string());
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
 
     send(&mut engine, "@select T b", "", &frame(None, None, None));
     assert_eq!(seed_of(&engine, "T"), (s("b"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("b"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("x"), 0));
 
-    send(&mut engine, "@select T y", "", &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "@select T y",
+        "",
+        &frame(None, None, Some("alice")),
+    );
     assert_eq!(selection_of_sink(&engine, "T", 1), (s("y"), 1));
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("b"), 1));
     assert_eq!(engine.pending_selection_changed.as_deref(), Some("T"));
@@ -1061,12 +1545,31 @@ fn revalidate_pins_an_overlay_less_partitioned_sink() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
-    send(&mut engine, "T", &frame_data(&["x", "a", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "a", "y"]),
+        &frame(None, None, Some("alice")),
+    );
 
     // 种子 a 在 alice 的分区里（第 2 行）：解析值 (a, 1)
-    let r = engine.apply_selection(SelectionIntent::Revalidate { tree: "T".into(), scope: BroadcastScope::All });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 2, seeded: 0, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 1));
+    let r = engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".into(),
+        scope: BroadcastScope::All,
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 2,
+            seeded: 0,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("a".to_string()), 1)
+    );
     assert!(engine.sinks.states[&1].tree_selected.contains_key("T"));
     // 蓝本端不被写成覆盖层，继续跟随种子
     assert!(!engine.sinks.states[&0].tree_selected.contains_key("T"));
@@ -1076,11 +1579,17 @@ fn revalidate_pins_an_overlay_less_partitioned_sink() {
 #[test]
 fn seed_falls_back_in_place_when_target_and_own_value_are_stale() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
-    engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("c".into()) });
+    engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("c".into()),
+    });
     assert_eq!(seed_of(&engine, "T"), (Some("c".to_string()), 2));
     set_tree_data(&mut engine, "T", dataset_of(&["a", "b"])); // c 没了，种子的行号 2 超出范围
 
-    let r = engine.apply_selection(SelectionIntent::Seed { tree: "T".into(), target: Some("zzz".into()) });
+    let r = engine.apply_selection(SelectionIntent::Seed {
+        tree: "T".into(),
+        target: Some("zzz".into()),
+    });
 
     assert_eq!(seed_of(&engine, "T"), (Some("b".to_string()), 1)); // 原第 3 行 → 钳到末行
     assert_eq!(r.applied + r.revalidated + r.seeded, 0); // 种子不计入端数
@@ -1092,14 +1601,23 @@ fn empty_data_plane_zeroes_the_row_and_navigation_resumes_after_refill() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     attach_sink(&mut engine, 0, None);
     let s = |x: &str| Some(x.to_string());
-    engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".into(), id: s("b") });
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".into(),
+        id: s("b"),
+    });
     assert_eq!(selection_of_sink(&engine, "T", 0), (s("b"), 1));
 
     send(&mut engine, "T", "", &frame(None, None, None));
     assert_eq!(seed_of(&engine, "T"), (None, 0));
     assert_eq!(selection_of_sink(&engine, "T", 0), (None, 0));
 
-    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (s("a"), 0));
     assert_eq!(selection_of_sink(&engine, "T", 0), (None, 0)); // 显式空选保持
 
@@ -1113,12 +1631,21 @@ fn empty_data_plane_zeroes_the_row_and_navigation_resumes_after_refill() {
 
 /// 两窗格：A 是树，B 是视图。
 fn two_pane_engine() -> Engine {
-    make_engine(&["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a", "b", "c"]))
+    make_engine(
+        &["horizontal(area(50%):A, area(50%):B)"],
+        &["A"],
+        &["B"],
+        dataset_of(&["a", "b", "c"]),
+    )
 }
 
 /// 指定端的焦点覆盖（None = 跟随全局焦点）。
 fn focus_of_sink(engine: &Engine, sink: u64) -> Option<String> {
-    engine.sinks.states.get(&sink).and_then(|p| p.focused.clone())
+    engine
+        .sinks
+        .states
+        .get(&sink)
+        .and_then(|p| p.focused.clone())
 }
 
 /// 【R3 / I8】本端焦点写到事件 origin 端；全局焦点与其他端不动。
@@ -1137,8 +1664,19 @@ fn focus_write_lands_on_the_event_origin_sink() {
     assert!(engine.dirty_components.contains("B"));
 
     // 本端清空（Tab 找不到可聚焦项时的写入形态）
-    let r = engine.apply_focus(FocusIntent::Write { sink: 1, target: None });
-    assert_eq!(r, ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec![] });
+    let r = engine.apply_focus(FocusIntent::Write {
+        sink: 1,
+        target: None,
+    });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec![]
+        }
+    );
     assert_eq!(focus_of_sink(&engine, 1), None);
 }
 
@@ -1175,7 +1713,10 @@ fn operator_focus_reaches_every_sink() {
 #[test]
 fn focus_revalidate_returns_overlays_in_hidden_layers_to_the_global_focus() {
     let mut engine = make_engine(
-        &["horizontal(area(50%):A, area(50%):B)", "@(10,5) area(20,10):Popup"],
+        &[
+            "horizontal(area(50%):A, area(50%):B)",
+            "@(10,5) area(20,10):Popup",
+        ],
         &["A"],
         &["B", "Popup"],
         dataset_of(&["a", "b", "c"]),
@@ -1183,12 +1724,28 @@ fn focus_revalidate_returns_overlays_in_hidden_layers_to_the_global_focus() {
     attach_sink(&mut engine, 1, None);
     attach_sink(&mut engine, 2, None);
     engine.set_layout_visible("Popup", false); // 全局焦点不在这一层：没有恢复动作
-    engine.apply_focus(FocusIntent::Write { sink: 1, target: Some("Popup".to_string()) });
-    engine.apply_focus(FocusIntent::Write { sink: 2, target: Some("B".to_string()) });
+    engine.apply_focus(FocusIntent::Write {
+        sink: 1,
+        target: Some("Popup".to_string()),
+    });
+    engine.apply_focus(FocusIntent::Write {
+        sink: 2,
+        target: Some("B".to_string()),
+    });
 
-    let r = engine.apply_focus(FocusIntent::Revalidate { scope: BroadcastScope::All });
+    let r = engine.apply_focus(FocusIntent::Revalidate {
+        scope: BroadcastScope::All,
+    });
 
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 1, seeded: 1, dirty: vec!["Popup".to_string()] });
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 1,
+            seeded: 1,
+            dirty: vec!["Popup".to_string()]
+        }
+    );
     assert_eq!(focus_of_sink(&engine, 1), None); // 回到全局焦点 A
     assert_eq!(focus_of_sink(&engine, 2).as_deref(), Some("B"));
     assert_eq!(engine.focus.current, Focus::Component("A".to_string()));
@@ -1198,7 +1755,10 @@ fn focus_revalidate_returns_overlays_in_hidden_layers_to_the_global_focus() {
 #[test]
 fn hiding_a_layer_clears_other_sinks_focus_inside_it() {
     let mut engine = make_engine(
-        &["horizontal(area(50%):A, area(50%):B)", "@(10,5) area(20,10):Popup"],
+        &[
+            "horizontal(area(50%):A, area(50%):B)",
+            "@(10,5) area(20,10):Popup",
+        ],
         &["A"],
         &["B", "Popup"],
         dataset_of(&["a", "b", "c"]),
@@ -1222,11 +1782,21 @@ fn scroll_write_lands_in_the_named_sinks_slot() {
     engine.sinks.active = 2; // 正在给端 2 渲染，操作来自端 1
 
     let write = |engine: &mut Engine, target: &str, axis: ScrollAxis, position: usize| {
-        engine.apply_scroll(ScrollIntent::Write { sink: 1, target: target.to_string(), axis, position })
+        engine.apply_scroll(ScrollIntent::Write {
+            sink: 1,
+            target: target.to_string(),
+            axis,
+            position,
+        })
     };
     assert_eq!(
         write(&mut engine, "A", ScrollAxis::TreeV, 3),
-        ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec!["A".to_string()] }
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec!["A".to_string()]
+        }
     );
     write(&mut engine, "B", ScrollAxis::ViewV, 4);
     write(&mut engine, "A", ScrollAxis::TreeH, 5);
@@ -1238,8 +1808,13 @@ fn scroll_write_lands_in_the_named_sinks_slot() {
     assert_eq!(p.tree_h_scroll["A"], 5);
     assert_eq!(p.view_h_scroll["B"], 6);
     let q = &engine.sinks.states[&2];
-    assert!(q.tree_v_scroll.is_empty() && q.view_scroll.is_empty() && q.tree_h_scroll.is_empty() && q.view_h_scroll.is_empty());
-    assert_eq!(engine.tree_v_scroll_of("A"), 0); // 当前活动端（端 2）不受影响
+    assert!(
+        q.tree_v_scroll.is_empty()
+            && q.view_scroll.is_empty()
+            && q.tree_h_scroll.is_empty()
+            && q.view_h_scroll.is_empty()
+    );
+    assert_eq!(engine.tree_v_scroll_of("A"), None); // 阶段 2.1-a：当前活动端（端 2）无记录 = None（I2）
 }
 
 /// 视图滚动：写入事件 origin 端的视口，另一端的视口不动。
@@ -1250,7 +1825,13 @@ fn view_scroll_moves_only_the_origin_sinks_viewport() {
     attach_sink(&mut engine, 2, None);
     for sid in [1u64, 2] {
         let p = engine.sinks.states.entry(sid).or_default();
-        p.view_data.insert("B".to_string(), ViewSlot { content: ViewContent::Text("l\n".repeat(100)), ..Default::default() });
+        p.view_data.insert(
+            "B".to_string(),
+            ViewSlot {
+                content: ViewContent::Text("l\n".repeat(100)),
+                ..Default::default()
+            },
+        );
         p.view_rect.insert("B".to_string(), (40, 10));
     }
     engine.set_focus_for_sink(1, "B");
@@ -1267,7 +1848,11 @@ fn view_scroll_moves_only_the_origin_sinks_viewport() {
 #[test]
 fn tab_key_moves_focus_on_the_origin_sink() {
     let mut engine = make_engine_with_binds(
-        &["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a"]), &["tab=__TAB__"],
+        &["horizontal(area(50%):A, area(50%):B)"],
+        &["A"],
+        &["B"],
+        dataset_of(&["a"]),
+        &["tab=__TAB__"],
     );
     attach_sink(&mut engine, 1, None);
     attach_sink(&mut engine, 2, None);
@@ -1291,11 +1876,15 @@ fn tab_key_moves_focus_on_the_origin_sink() {
 #[ignore = "夹具待补：阶段一收尾不依赖此测试，E0502 由编译保证"]
 fn arrow_key_focus_recovery_stays_on_the_origin_sink() {
     let mut engine = make_engine_with_binds(
-        &["horizontal(area(50%):A, area(50%):B)"], &["A"], &["B"], dataset_of(&["a"]), &["up=__FOCUS_UP__"],
+        &["horizontal(area(50%):A, area(50%):B)"],
+        &["A"],
+        &["B"],
+        dataset_of(&["a"]),
+        &["up=__FOCUS_UP__"],
     );
     attach_sink(&mut engine, 1, None);
     attach_sink(&mut engine, 2, None);
-    engine.focus.current = Focus::None;   // 无全局焦点 → focus_direction 走 recover 分支
+    engine.focus.current = Focus::None; // 无全局焦点 → focus_direction 走 recover 分支
     engine.sinks.states.get_mut(&1).unwrap().focused = None;
     engine.sinks.states.get_mut(&2).unwrap().focused = None;
 
@@ -1318,7 +1907,13 @@ fn half_page_scroll_moves_only_the_origin_sink() {
     attach_sink(&mut engine, 2, None);
     for sid in [1u64, 2] {
         let p = engine.sinks.states.entry(sid).or_default();
-        p.view_data.insert("B".to_string(), ViewSlot { content: ViewContent::Text("l\n".repeat(100)), ..Default::default() });
+        p.view_data.insert(
+            "B".to_string(),
+            ViewSlot {
+                content: ViewContent::Text("l\n".repeat(100)),
+                ..Default::default()
+            },
+        );
         p.view_rect.insert("B".to_string(), (40, 10));
     }
     engine.set_focus_for_sink(1, "B");
@@ -1338,11 +1933,24 @@ fn half_page_scroll_moves_only_the_origin_sink() {
 // ---------------------------------------------------------------------------
 
 /// 某个数据面的快照：(展开态，升序)、搜索词、可见 id。key = None 取蓝本。
-fn plane_state(engine: &Engine, tree: &str, key: Option<&str>) -> (Vec<String>, Option<String>, Vec<String>) {
-    let Component::Tree(t) = &engine.components[tree] else { panic!("{} 不是 Tree 组件", tree) };
-    let (expanded, query, visible): (&std::collections::HashSet<String>, &Option<String>, &Vec<String>) = match key {
+fn plane_state(
+    engine: &Engine,
+    tree: &str,
+    key: Option<&str>,
+) -> (Vec<String>, Option<String>, Vec<String>) {
+    let Component::Tree(t) = &engine.components[tree] else {
+        panic!("{} 不是 Tree 组件", tree)
+    };
+    let (expanded, query, visible): (
+        &std::collections::HashSet<String>,
+        &Option<String>,
+        &Vec<String>,
+    ) = match key {
         Some(k) => {
-            let part = t.sink_partitions.get(k).unwrap_or_else(|| panic!("{} 没有分区", k));
+            let part = t
+                .sink_partitions
+                .get(k)
+                .unwrap_or_else(|| panic!("{} 没有分区", k));
             (&part.expanded_ids, &part.search_query, &part.visible_ids)
         }
         None => (&t.expanded_ids, &t.search_query, &t.visible_ids),
@@ -1353,13 +1961,22 @@ fn plane_state(engine: &Engine, tree: &str, key: Option<&str>) -> (Vec<String>, 
 }
 
 /// 给 client_key 一个带父子关系的分区：ids 为全部节点，pairs 为 (父, 子)。
-fn give_partition_tree(engine: &mut Engine, tree: &str, key: &str, ids: &[&str], pairs: &[(&str, &str)]) {
+fn give_partition_tree(
+    engine: &mut Engine,
+    tree: &str,
+    key: &str,
+    ids: &[&str],
+    pairs: &[(&str, &str)],
+) {
     let Component::Tree(t) = engine.components.get_mut(tree).expect("应是 Tree 组件") else {
         panic!("{} 不是 Tree 组件", tree);
     };
     let mut ds = dataset_of(ids);
     for (p, c) in pairs {
-        ds.relations.push(Relation { parent_id: p.to_string(), child_id: c.to_string() });
+        ds.relations.push(Relation {
+            parent_id: p.to_string(),
+            child_id: c.to_string(),
+        });
     }
     ds.child_index = crate::protocol::build_child_index(&ds.relations);
     let mut part = t.seed_partition();
@@ -1373,7 +1990,13 @@ fn give_partition_tree(engine: &mut Engine, tree: &str, key: &str, ids: &[&str],
 fn expand_engine() -> Engine {
     let mut engine = make_engine(&["area:T"], &["T"], &[], Dataset::new());
     set_tree_data(&mut engine, "T", dataset_with_children());
-    give_partition_tree(&mut engine, "T", "alice", &["X", "Y1", "Y2"], &[("X", "Y1"), ("X", "Y2")]);
+    give_partition_tree(
+        &mut engine,
+        "T",
+        "alice",
+        &["X", "Y1", "Y2"],
+        &[("X", "Y1"), ("X", "Y2")],
+    );
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
     engine
@@ -1386,23 +2009,59 @@ fn expand_write_lands_in_the_origin_sinks_plane() {
     let mut engine = expand_engine();
     assert_eq!(engine.sinks.active, 0); // 正在给蓝本端渲染，下面的写入按 sink 参数定位
 
-    let r = engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() });
+    let r = engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    });
     assert_eq!(r.applied, 1);
     assert_eq!(r.dirty, vec!["T".to_string()]);
-    assert_eq!(plane_state(&engine, "T", None), (vec!["P".to_string()], None, vec!["P".into(), "C1".into(), "C2".into()]));
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, Vec::<String>::new());
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (
+            vec!["P".to_string()],
+            None,
+            vec!["P".into(), "C1".into(), "C2".into()]
+        )
+    );
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        Vec::<String>::new()
+    );
 
-    let r = engine.apply_expand(ExpandIntent::Write { sink: 1, tree: "T".to_string(), id: "X".to_string() });
+    let r = engine.apply_expand(ExpandIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        id: "X".to_string(),
+    });
     assert_eq!(r.applied, 1);
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (vec!["X".to_string()], None, vec!["X".into(), "Y1".into(), "Y2".into()]));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            vec!["X".to_string()],
+            None,
+            vec!["X".into(), "Y1".into(), "Y2".into()]
+        )
+    );
     assert_eq!(plane_state(&engine, "T", None).0, vec!["P".to_string()]); // 蓝本不受分区端的操作影响
 
-    let r = engine.apply_expand(ExpandIntent::Write { sink: 1, tree: "T".to_string(), id: "Y1".to_string() });
+    let r = engine.apply_expand(ExpandIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        id: "Y1".to_string(),
+    });
     assert_eq!((r.applied, r.dirty.clone()), (0, Vec::<String>::new())); // 叶子节点：无操作
 
-    let r = engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() });
+    let r = engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    });
     assert_eq!(r.applied, 1);
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["P".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (Vec::<String>::new(), None, vec!["P".to_string()])
+    );
 }
 
 /// 水合期间的写入：正在给 bob 渲染（TreeState 装的是 bob 的分区，蓝本被换出）时，
@@ -1414,45 +2073,97 @@ fn expand_write_during_another_sinks_pass_lands_in_the_named_plane() {
     attach_sink(&mut engine, 2, Some("bob"));
     engine.sinks.active = 2;
     engine.hydrate_tree_partitions();
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.visible_ids, vec!["Z".to_string()]); // 水合后 TreeState 是 bob 的分区
 
-    engine.apply_expand(ExpandIntent::Write { sink: 1, tree: "T".to_string(), id: "X".to_string() }); // alice 的分区
-    engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() }); // 被换出的蓝本
-    engine.apply_expand(ExpandIntent::Write { sink: 2, tree: "T".to_string(), id: "Z".to_string() }); // 正在渲染的 bob
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
-    assert_eq!(t.expanded_ids, std::collections::HashSet::from(["Z".to_string()]));
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        id: "X".to_string(),
+    }); // alice 的分区
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    }); // 被换出的蓝本
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 2,
+        tree: "T".to_string(),
+        id: "Z".to_string(),
+    }); // 正在渲染的 bob
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
+    assert_eq!(
+        t.expanded_ids,
+        std::collections::HashSet::from(["Z".to_string()])
+    );
 
     engine.stash_tree_partitions();
     assert_eq!(plane_state(&engine, "T", None).0, vec!["P".to_string()]);
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string()]);
-    assert_eq!(plane_state(&engine, "T", Some("bob")).0, vec!["Z".to_string()]);
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string()]
+    );
+    assert_eq!(
+        plane_state(&engine, "T", Some("bob")).0,
+        vec!["Z".to_string()]
+    );
 }
 
 /// E2 / E3：重校验只处理被点名的数据面，只剔除它自己数据里已不存在的 id。
 #[test]
 fn expand_revalidate_drops_ids_missing_from_each_plane() {
     let mut engine = expand_engine();
-    engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() });
-    engine.apply_expand(ExpandIntent::Write { sink: 1, tree: "T".to_string(), id: "X".to_string() });
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    });
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        id: "X".to_string(),
+    });
     // alice 的分区里留一个数据更新后已不存在的展开项
     if let Some(Component::Tree(t)) = engine.components.get_mut("T") {
-        t.sink_partitions.get_mut("alice").unwrap().expanded_ids.insert("ghost".to_string());
+        t.sink_partitions
+            .get_mut("alice")
+            .unwrap()
+            .expanded_ids
+            .insert("ghost".to_string());
     }
 
     // 只处理点名的那个数据面：先蓝本（全部仍有效），再 alice 的分区（剔除 ghost）
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: None });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: None,
+    });
     assert_eq!((r.applied, r.revalidated), (0, 1));
     assert_eq!(r.dirty, vec!["T".to_string()]);
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string(), "ghost".to_string()]); // 分区没被触碰
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string(), "ghost".to_string()]
+    ); // 分区没被触碰
 
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: Some("alice".to_string()) });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: Some("alice".to_string()),
+    });
     assert_eq!((r.applied, r.revalidated), (1, 0));
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string()]);
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string()]
+    );
     assert_eq!(plane_state(&engine, "T", None).0, vec!["P".to_string()]);
 
     // 不存在的分区：没有数据面可处理，全零结果
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: Some("nobody".to_string()) });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: Some("nobody".to_string()),
+    });
     assert_eq!(r, ApplyResult::default());
 }
 
@@ -1461,39 +2172,88 @@ fn expand_revalidate_drops_ids_missing_from_each_plane() {
 #[test]
 fn data_update_revalidates_the_expanded_state_of_the_updated_plane() {
     let mut engine = expand_engine();
-    engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() });
-    engine.apply_expand(ExpandIntent::Write { sink: 1, tree: "T".to_string(), id: "X".to_string() });
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    });
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        id: "X".to_string(),
+    });
 
     // 蓝本换代：P 不复存在
-    send(&mut engine, "T", &frame_data(&["Q"]), &frame(None, None, None));
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["Q".to_string()]));
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string()]); // 分区不动
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["Q"]),
+        &frame(None, None, None),
+    );
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (Vec::<String>::new(), None, vec!["Q".to_string()])
+    );
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string()]
+    ); // 分区不动
 
     // alice 分区换代：X 仍在，保持展开
-    send(&mut engine, "T", &frame_data(&["X", "Y1", "Y2"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["X", "Y1", "Y2"]),
+        &frame(None, None, Some("alice")),
+    );
     let (_, _, visible) = plane_state(&engine, "T", Some("alice"));
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string()]);
-    assert_eq!(visible, vec!["X".to_string(), "Y1".to_string(), "Y2".to_string()]);
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string()]
+    );
+    assert_eq!(
+        visible,
+        vec!["X".to_string(), "Y1".to_string(), "Y2".to_string()]
+    );
 }
 
 /// 端到端：展开键 → 绑定 → 内部指令 → toggle_expand → Write，落在事件 origin 端的分区。
 #[test]
 fn expand_key_expands_in_the_origin_sinks_partition() {
-    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], Dataset::new(), &["x=__EXPAND__"]);
+    let mut engine =
+        make_engine_with_binds(&["area:T"], &["T"], &[], Dataset::new(), &["x=__EXPAND__"]);
     set_tree_data(&mut engine, "T", dataset_with_children());
-    give_partition_tree(&mut engine, "T", "alice", &["X", "Y1", "Y2"], &[("X", "Y1"), ("X", "Y2")]);
+    give_partition_tree(
+        &mut engine,
+        "T",
+        "alice",
+        &["X", "Y1", "Y2"],
+        &[("X", "Y1"), ("X", "Y2")],
+    );
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
     let rects = single_rect("T");
     // alice 的选中落在他自己的分区里（重校验会把蓝本种子按分区解析成首项 X）
-    engine.apply_selection(SelectionIntent::Revalidate { tree: "T".to_string(), scope: BroadcastScope::All });
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("X".to_string()), 0));
+    engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".to_string(),
+        scope: BroadcastScope::All,
+    });
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("X".to_string()), 0)
+    );
 
     engine.sinks.active = 1; // 正在给 alice 渲染，按键也来自 alice
     engine.handle_key_event(1, &key(KeyCode::Char('x')), &rects, 80, 24);
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, vec!["X".to_string()]);
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        vec!["X".to_string()]
+    );
     assert_eq!(plane_state(&engine, "T", None).0, Vec::<String>::new());
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("X".to_string()), 0)); // 选中仍停在展开的节点上
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("X".to_string()), 0)
+    ); // 选中仍停在展开的节点上
 }
 
 /// 搜索词写进事件 origin 端的数据面，别的数据面看不到它；新播种的分区从无搜索开始。
@@ -1503,18 +2263,46 @@ fn search_write_stays_in_the_origin_sinks_plane() {
     attach_sink(&mut engine, 0, None);
     engine.sinks.active = 0;
     engine.search_focused_tree(0, "a", 80, 24);
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), Some("a".to_string()), vec!["a".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (
+            Vec::<String>::new(),
+            Some("a".to_string()),
+            vec!["a".to_string()]
+        )
+    );
 
     give_partition(&mut engine, "T", "alice", &["b", "d"]); // 播种时不继承蓝本上的搜索词
     attach_sink(&mut engine, 1, Some("alice"));
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (Vec::<String>::new(), None, vec!["b".to_string(), "d".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            Vec::<String>::new(),
+            None,
+            vec!["b".to_string(), "d".to_string()]
+        )
+    );
 
     // 搜索词 "b" 只命中 alice 分区里的 b（路径都以 .md 结尾，不能用 d）
-    let r = engine.apply_search(SearchIntent::Write { sink: 1, tree: "T".to_string(), query: "b".to_string() });
+    let r = engine.apply_search(SearchIntent::Write {
+        sink: 1,
+        tree: "T".to_string(),
+        query: "b".to_string(),
+    });
     assert_eq!((r.applied, r.dirty.clone()), (1, vec!["T".to_string()]));
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (Vec::<String>::new(), Some("b".to_string()), vec!["b".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            Vec::<String>::new(),
+            Some("b".to_string()),
+            vec!["b".to_string()]
+        )
+    );
     assert_eq!(plane_state(&engine, "T", None).2, vec!["a".to_string()]); // 蓝本的搜索不受影响
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 0)
+    );
 }
 
 /// 搜索词不变（包括本来就没有搜索时再次清除）时什么都不写，选中也不动。
@@ -1522,20 +2310,49 @@ fn search_write_stays_in_the_origin_sinks_plane() {
 fn unchanged_search_write_touches_nothing() {
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]));
     attach_sink(&mut engine, 0, None);
-    engine.apply_selection(SelectionIntent::Write { sink: 0, tree: "T".to_string(), id: Some("c".to_string()) });
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: Some("c".to_string()),
+    });
 
-    let r = engine.apply_search(SearchIntent::Write { sink: 0, tree: "T".to_string(), query: String::new() });
+    let r = engine.apply_search(SearchIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        query: String::new(),
+    });
     assert_eq!(r, ApplyResult::default());
-    assert_eq!(selection_of_sink(&engine, "T", 0), (Some("c".to_string()), 2));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 0),
+        (Some("c".to_string()), 2)
+    );
 
-    engine.apply_search(SearchIntent::Write { sink: 0, tree: "T".to_string(), query: "zzz".to_string() });
+    engine.apply_search(SearchIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        query: "zzz".to_string(),
+    });
     assert_eq!(plane_state(&engine, "T", None).2, Vec::<String>::new());
     assert_eq!(selection_of_sink(&engine, "T", 0).0, None); // 无匹配 = 显式空选
 
-    let r = engine.apply_search(SearchIntent::Write { sink: 0, tree: "T".to_string(), query: String::new() });
+    let r = engine.apply_search(SearchIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        query: String::new(),
+    });
     assert_eq!(r.applied, 1);
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["a".to_string(), "b".to_string(), "c".to_string()]));
-    assert_eq!(selection_of_sink(&engine, "T", 0), (Some("a".to_string()), 0));
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (
+            Vec::<String>::new(),
+            None,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        )
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 0),
+        (Some("a".to_string()), 0)
+    );
 }
 
 /// 数据换代只清空被换代那个数据面上的搜索词，另一个数据面的搜索保留。
@@ -1548,18 +2365,44 @@ fn data_update_clears_the_search_on_the_updated_plane_only() {
     engine.search_focused_tree(0, "a", 80, 24);
     engine.search_focused_tree(1, "b", 80, 24);
 
-    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None)); // 蓝本换代
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c"]),
+        &frame(None, None, None),
+    ); // 蓝本换代
     assert_eq!(plane_state(&engine, "T", None).1, None);
-    assert_eq!(plane_state(&engine, "T", Some("alice")).1, Some("b".to_string()));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).1,
+        Some("b".to_string())
+    );
 
-    send(&mut engine, "T", &frame_data(&["b", "d"]), &frame(None, None, Some("alice"))); // alice 分区换代
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (Vec::<String>::new(), None, vec!["b".to_string(), "d".to_string()]));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["b", "d"]),
+        &frame(None, None, Some("alice")),
+    ); // alice 分区换代
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            Vec::<String>::new(),
+            None,
+            vec!["b".to_string(), "d".to_string()]
+        )
+    );
 }
 
 /// 端到端：Esc 清搜索只清事件 origin 端的数据面；没有搜索可清的端按键后照常发出退出请求。
 #[test]
 fn esc_clears_the_search_of_the_origin_sinks_plane_only() {
-    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a", "b", "c"]), &["esc=__ESC__"]);
+    let mut engine = make_engine_with_binds(
+        &["area:T"],
+        &["T"],
+        &[],
+        dataset_of(&["a", "b", "c"]),
+        &["esc=__ESC__"],
+    );
     give_partition(&mut engine, "T", "alice", &["b", "d"]);
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
@@ -1570,11 +2413,17 @@ fn esc_clears_the_search_of_the_origin_sinks_plane_only() {
 
     engine.handle_key_event(0, &key(KeyCode::Esc), &rects, 80, 24); // 蓝本端按 Esc
     assert_eq!(plane_state(&engine, "T", None).1, None);
-    assert_eq!(plane_state(&engine, "T", Some("alice")).1, Some("b".to_string()));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).1,
+        Some("b".to_string())
+    );
 
     engine.handle_key_event(1, &key(KeyCode::Esc), &rects, 80, 24); // alice 按 Esc
     assert_eq!(plane_state(&engine, "T", Some("alice")).1, None);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 0)); // 清搜索后选中回到首项
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 0)
+    ); // 清搜索后选中回到首项
 }
 
 /// 端在自己的 pass 内搜索（分区已换入 TreeState）：搜索词随分区在 pass 尾换回，
@@ -1589,25 +2438,62 @@ fn search_during_the_sinks_own_pass_stays_in_its_partition() {
     engine.hydrate_tree_partitions();
 
     engine.search_focused_tree(1, "b", 80, 24);
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.search_query.as_deref(), Some("b")); // pass 内渲染读到的是 alice 的搜索
     assert_eq!(t.visible_ids, vec!["b".to_string()]);
 
     engine.stash_tree_partitions();
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (Vec::<String>::new(), Some("b".to_string()), vec!["b".to_string()]));
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["a".to_string(), "b".to_string(), "c".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            Vec::<String>::new(),
+            Some("b".to_string()),
+            vec!["b".to_string()]
+        )
+    );
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (
+            Vec::<String>::new(),
+            None,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        )
+    );
 
     // 第二个 pass：展开 b 会重建可见集，重建仍按 alice 自己的搜索词过滤
     engine.hydrate_tree_partitions();
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.search_query.as_deref(), Some("b"));
     engine.toggle_expand(1);
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.visible_ids, vec!["b".to_string()]);
-    assert_eq!(t.expanded_ids, std::collections::HashSet::from(["b".to_string()]));
+    assert_eq!(
+        t.expanded_ids,
+        std::collections::HashSet::from(["b".to_string()])
+    );
     engine.stash_tree_partitions();
-    assert_eq!(plane_state(&engine, "T", Some("alice")), (vec!["b".to_string()], Some("b".to_string()), vec!["b".to_string()]));
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["a".to_string(), "b".to_string(), "c".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")),
+        (
+            vec!["b".to_string()],
+            Some("b".to_string()),
+            vec!["b".to_string()]
+        )
+    );
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (
+            Vec::<String>::new(),
+            None,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        )
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,13 +2511,15 @@ fn operator_focus_is_seen_by_a_sink_attached_later() {
 
     engine.set_focus("B");
     assert_eq!(engine.focus.current, Focus::Component("B".to_string())); // 种子已同步
-    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B"));          // 在线端同样指向 B
+    assert_eq!(focus_of_sink(&engine, 1).as_deref(), Some("B")); // 在线端同样指向 B
 
     // 之后附着的端：没有本地覆盖，读到全局焦点
     attach_sink(&mut engine, 2, None);
     engine.sinks.active = 2;
-    assert_eq!(engine.focused_view_of(engine.sinks.active).as_deref(), Some("B"));
-
+    assert_eq!(
+        engine.focused_view_of(engine.sinks.active).as_deref(),
+        Some("B")
+    );
 
     // ClientKey 作用域：不动种子
     attach_sink(&mut engine, 3, Some("alice"));
@@ -1643,7 +2531,10 @@ fn operator_focus_is_seen_by_a_sink_attached_later() {
     assert_eq!(focus_of_sink(&engine, 3).as_deref(), Some("A"));
     attach_sink(&mut engine, 4, None);
     engine.sinks.active = 4;
-    assert_eq!(engine.focused_view_of(engine.sinks.active).as_deref(), Some("B"));
+    assert_eq!(
+        engine.focused_view_of(engine.sinks.active).as_deref(),
+        Some("B")
+    );
 }
 
 /// 核查 B（R13）—— 文档点名的场景：bob 的选中在 bob 的分区里已失效，alice 的分区帧到来，
@@ -1657,28 +2548,63 @@ fn partition_frame_leaves_other_keys_sinks_untouched() {
     attach_sink(&mut engine, 1, Some("alice"));
     attach_sink(&mut engine, 2, Some("bob"));
     attach_sink(&mut engine, 3, None);
-    engine.apply_selection(SelectionIntent::Write { sink: 2, tree: "T".into(), id: Some("w".to_string()) });
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("w".to_string()), 1));
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 2,
+        tree: "T".into(),
+        id: Some("w".to_string()),
+    });
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("w".to_string()), 1)
+    );
     // bob 的数据换了一版却没有经过事务（夹具直接换数据）：bob 的选中随之失效
     give_partition(&mut engine, "T", "bob", &["z"]);
 
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
     let p = &engine.sinks.states[&2];
     assert_eq!(p.tree_selected.get("T"), Some(&Some("w".to_string()))); // 原样不动
     assert_eq!(p.tree_selected_idx.get("T"), Some(&1));
     assert!(!engine.sinks.states[&3].tree_selected.contains_key("T")); // 蓝本端也没被写成覆盖层
 
     // bob 自己的分区帧：这才轮到 bob
-    send(&mut engine, "T", &frame_data(&["z"]), &frame(None, None, Some("bob")));
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("z".to_string()), 0));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["z"]),
+        &frame(None, None, Some("bob")),
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("z".to_string()), 0)
+    );
 
     // 再造一次失效，这回由全局帧（作用域 = 全部端）重校验
     give_partition(&mut engine, "T", "bob", &["z", "q"]);
-    engine.apply_selection(SelectionIntent::Write { sink: 2, tree: "T".into(), id: Some("q".to_string()) });
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("q".to_string()), 1));
+    engine.apply_selection(SelectionIntent::Write {
+        sink: 2,
+        tree: "T".into(),
+        id: Some("q".to_string()),
+    });
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("q".to_string()), 1)
+    );
     give_partition(&mut engine, "T", "bob", &["z"]);
-    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None));
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("z".to_string()), 0));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c"]),
+        &frame(None, None, None),
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("z".to_string()), 0)
+    );
 }
 
 /// 核查 B：选中的 Revalidate 只处理作用域内的端；作用域内没有在线端时什么都不做。
@@ -1693,22 +2619,49 @@ fn selection_revalidate_only_touches_sinks_in_its_scope() {
     for (sid, stale) in [(1, "gone-a"), (2, "gone-b"), (3, "zzz")] {
         let p = engine.sinks.states.get_mut(&sid).unwrap();
         p.tree_selected.insert("T".into(), Some(stale.to_string()));
-        p.tree_selected_idx.insert("T".into(), if sid == 3 { 2 } else { 1 });
+        p.tree_selected_idx
+            .insert("T".into(), if sid == 3 { 2 } else { 1 });
     }
 
     let r = engine.apply_selection(SelectionIntent::Revalidate {
         tree: "T".into(),
         scope: BroadcastScope::ClientKey("bob".to_string()),
     });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 0, seeded: 1, dirty: vec!["T".to_string()] });
-    assert_eq!(selection_of_sink(&engine, "T", 2), (Some("w".to_string()), 1)); // 种子 a 不在 bob 的分区 → 原行位置
-    assert_eq!(engine.sinks.states[&1].tree_selected["T"].as_deref(), Some("gone-a")); // 作用域外：原样
-    assert_eq!(engine.sinks.states[&3].tree_selected["T"].as_deref(), Some("zzz"));
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 0,
+            seeded: 1,
+            dirty: vec!["T".to_string()]
+        }
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 2),
+        (Some("w".to_string()), 1)
+    ); // 种子 a 不在 bob 的分区 → 原行位置
+    assert_eq!(
+        engine.sinks.states[&1].tree_selected["T"].as_deref(),
+        Some("gone-a")
+    ); // 作用域外：原样
+    assert_eq!(
+        engine.sinks.states[&3].tree_selected["T"].as_deref(),
+        Some("zzz")
+    );
 
-    let r = engine.apply_selection(SelectionIntent::Revalidate { tree: "T".into(), scope: BroadcastScope::All });
+    let r = engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".into(),
+        scope: BroadcastScope::All,
+    });
     assert_eq!((r.applied, r.revalidated, r.seeded), (0, 1, 2)); // bob 已有效；alice 与蓝本端种子回退
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("y".to_string()), 1));
-    assert_eq!(selection_of_sink(&engine, "T", 3), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("y".to_string()), 1)
+    );
+    assert_eq!(
+        selection_of_sink(&engine, "T", 3),
+        (Some("a".to_string()), 0)
+    );
 
     let r = engine.apply_selection(SelectionIntent::Revalidate {
         tree: "T".into(),
@@ -1721,7 +2674,10 @@ fn selection_revalidate_only_touches_sinks_in_its_scope() {
 #[test]
 fn focus_revalidate_only_touches_sinks_in_its_scope() {
     let mut engine = make_engine(
-        &["horizontal(area(50%):A, area(50%):B)", "@(10,5) area(20,10):Popup"],
+        &[
+            "horizontal(area(50%):A, area(50%):B)",
+            "@(10,5) area(20,10):Popup",
+        ],
         &["A"],
         &["B", "Popup"],
         dataset_of(&["a", "b", "c"]),
@@ -1729,17 +2685,33 @@ fn focus_revalidate_only_touches_sinks_in_its_scope() {
     attach_sink(&mut engine, 1, Some("alice"));
     attach_sink(&mut engine, 2, Some("bob"));
     engine.set_layout_visible("Popup", false); // 全局焦点不在这一层：没有恢复动作
-    engine.apply_focus(FocusIntent::Write { sink: 1, target: Some("Popup".to_string()) });
-    engine.apply_focus(FocusIntent::Write { sink: 2, target: Some("Popup".to_string()) });
+    engine.apply_focus(FocusIntent::Write {
+        sink: 1,
+        target: Some("Popup".to_string()),
+    });
+    engine.apply_focus(FocusIntent::Write {
+        sink: 2,
+        target: Some("Popup".to_string()),
+    });
 
     let r = engine.apply_focus(FocusIntent::Revalidate {
         scope: BroadcastScope::ClientKey("alice".to_string()),
     });
-    assert_eq!(r, ApplyResult { applied: 0, revalidated: 0, seeded: 1, dirty: vec!["Popup".to_string()] });
-    assert_eq!(focus_of_sink(&engine, 1), None);                        // alice：回到全局焦点
-    assert_eq!(focus_of_sink(&engine, 2).as_deref(), Some("Popup"));    // bob：作用域外，原样
+    assert_eq!(
+        r,
+        ApplyResult {
+            applied: 0,
+            revalidated: 0,
+            seeded: 1,
+            dirty: vec!["Popup".to_string()]
+        }
+    );
+    assert_eq!(focus_of_sink(&engine, 1), None); // alice：回到全局焦点
+    assert_eq!(focus_of_sink(&engine, 2).as_deref(), Some("Popup")); // bob：作用域外，原样
 
-    let r = engine.apply_focus(FocusIntent::Revalidate { scope: BroadcastScope::All });
+    let r = engine.apply_focus(FocusIntent::Revalidate {
+        scope: BroadcastScope::All,
+    });
     assert_eq!(r.seeded, 1);
     assert_eq!(focus_of_sink(&engine, 2), None);
 }
@@ -1748,14 +2720,27 @@ fn focus_revalidate_only_touches_sinks_in_its_scope() {
 #[test]
 fn expand_revalidate_rebuilds_the_visible_set_of_the_processed_plane() {
     let mut engine = expand_engine();
-    engine.apply_expand(ExpandIntent::Write { sink: 0, tree: "T".to_string(), id: "P".to_string() });
-    assert_eq!(plane_state(&engine, "T", None).2, vec!["P".to_string(), "C1".into(), "C2".into()]);
+    engine.apply_expand(ExpandIntent::Write {
+        sink: 0,
+        tree: "T".to_string(),
+        id: "P".to_string(),
+    });
+    assert_eq!(
+        plane_state(&engine, "T", None).2,
+        vec!["P".to_string(), "C1".into(), "C2".into()]
+    );
     // 蓝本的数据被换掉（夹具直接换数据，不经事务）：展开的 P 已不存在，可见集还是旧的
     set_tree_data(&mut engine, "T", dataset_of(&["Q"]));
 
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: None });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: None,
+    });
     assert_eq!((r.applied, r.revalidated), (1, 0));
-    assert_eq!(plane_state(&engine, "T", None), (Vec::<String>::new(), None, vec!["Q".to_string()]));
+    assert_eq!(
+        plane_state(&engine, "T", None),
+        (Vec::<String>::new(), None, vec!["Q".to_string()])
+    );
 }
 
 /// 渲染周期内的展开重校验：已换入 TreeState 的分区就是 TreeState 本身，被换出的蓝本
@@ -1768,24 +2753,45 @@ fn expand_revalidate_during_hydration_targets_the_named_plane() {
     if let Some(Component::Tree(t)) = engine.components.get_mut("T") {
         t.expanded_ids.insert("ghost-alice".to_string()); // TreeState 此时装的是 alice 的分区
     }
-    let Some((_, scratch)) = engine.tree_partition_scratch.as_mut() else { panic!("应为水合状态") };
-    scratch.get_mut("T").unwrap().expanded_ids.insert("ghost-blueprint".to_string()); // 被换出的蓝本
+    let Some((_, scratch)) = engine.tree_partition_scratch.as_mut() else {
+        panic!("应为水合状态")
+    };
+    scratch
+        .get_mut("T")
+        .unwrap()
+        .expanded_ids
+        .insert("ghost-blueprint".to_string()); // 被换出的蓝本
 
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: Some("alice".to_string()) });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: Some("alice".to_string()),
+    });
     assert_eq!((r.applied, r.revalidated), (1, 0));
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert!(!t.expanded_ids.contains("ghost-alice"));
-    let Some((_, scratch)) = engine.tree_partition_scratch.as_ref() else { panic!("应为水合状态") };
+    let Some((_, scratch)) = engine.tree_partition_scratch.as_ref() else {
+        panic!("应为水合状态")
+    };
     assert!(scratch["T"].expanded_ids.contains("ghost-blueprint")); // 蓝本没被触碰
 
-    let r = engine.apply_expand(ExpandIntent::Revalidate { tree: "T".to_string(), partition: None });
+    let r = engine.apply_expand(ExpandIntent::Revalidate {
+        tree: "T".to_string(),
+        partition: None,
+    });
     assert_eq!((r.applied, r.revalidated), (1, 0));
-    let Some((_, scratch)) = engine.tree_partition_scratch.as_ref() else { panic!("应为水合状态") };
+    let Some((_, scratch)) = engine.tree_partition_scratch.as_ref() else {
+        panic!("应为水合状态")
+    };
     assert!(!scratch["T"].expanded_ids.contains("ghost-blueprint"));
 
     engine.stash_tree_partitions();
     assert_eq!(plane_state(&engine, "T", None).0, Vec::<String>::new());
-    assert_eq!(plane_state(&engine, "T", Some("alice")).0, Vec::<String>::new());
+    assert_eq!(
+        plane_state(&engine, "T", Some("alice")).0,
+        Vec::<String>::new()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1803,19 +2809,29 @@ fn client_key_env_follows_the_named_sink() {
     engine.sinks.active = 1; // 共享游标指向谁，与结果无关
 
     let empty: Vec<(&str, String)> = Vec::new();
-    assert_eq!(engine.client_key_env_of(1), vec![("STREE_CLIENT_KEY", "alice".to_string())]);
+    assert_eq!(
+        engine.client_key_env_of(1),
+        vec![("STREE_CLIENT_KEY", "alice".to_string())]
+    );
     assert_eq!(engine.client_key_env_of(0), empty);
     assert_eq!(engine.client_key_env_of(7), empty);
 
     engine.sink_client_keys.insert(0, "first".to_string()); // 继承了 void 端号的首个 attach 客户端
-    assert_eq!(engine.client_key_env_of(0), vec![("STREE_CLIENT_KEY", "first".to_string())]);
-    assert_eq!(engine.client_key_env_of(VOID_SINK), vec![("STREE_CLIENT_KEY", "first".to_string())]);
+    assert_eq!(
+        engine.client_key_env_of(0),
+        vec![("STREE_CLIENT_KEY", "first".to_string())]
+    );
+    assert_eq!(
+        engine.client_key_env_of(VOID_SINK),
+        vec![("STREE_CLIENT_KEY", "first".to_string())]
+    );
 }
 
 /// 非静默键绑定经 RUN 帧发回事件 origin 端，与「正在渲染的端」无关。
 #[test]
 fn interactive_binding_is_sent_back_to_the_event_origin() {
-    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=echo hi"]);
+    let mut engine =
+        make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=echo hi"]);
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
     attach_sink(&mut engine, 2, Some("bob"));
@@ -1844,7 +2860,11 @@ fn wait_for_file_content(path: &std::path::Path, expected: &str) {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("{} 的内容没有变成 {:?}：信号脚本没有按预期执行", path.display(), expected);
+    panic!(
+        "{} 的内容没有变成 {:?}：信号脚本没有按预期执行",
+        path.display(),
+        expected
+    );
 }
 
 /// 信号脚本拿到的是事件 origin 端的 STREE_CLIENT_KEY，不是「正在渲染的端」的；
@@ -1857,7 +2877,10 @@ fn signal_script_gets_the_identity_of_the_event_origin() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("identities");
     // 把每次执行时拿到的身份用方括号包起来追加到文件末尾
-    let binding = format!("focus=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'", file.display());
+    let binding = format!(
+        "focus=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
+        file.display()
+    );
     let mut engine = make_engine(&["area:T"], &["T"], &[], dataset_of(&["a"]));
     engine.key_bindings = BindConfig::parse(&[binding]);
     attach_sink(&mut engine, 1, Some("alice"));
@@ -1887,7 +2910,13 @@ fn silent_binding_script_gets_the_identity_of_the_event_origin() {
         "x=@sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
         file.display(),
     );
-    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &[binding.as_str()]);
+    let mut engine = make_engine_with_binds(
+        &["area:T"],
+        &["T"],
+        &[],
+        dataset_of(&["a"]),
+        &[binding.as_str()],
+    );
     attach_sink(&mut engine, 1, Some("alice"));
     attach_sink(&mut engine, 2, Some("bob"));
     let rects = single_rect("T");
@@ -1922,12 +2951,22 @@ fn frame_signals_get_an_identity_only_from_partition_frames() {
     give_partition(&mut engine, "T", "bob", &["z"]);
     engine.sinks.active = 2; // 上一个处理周期停在 bob
 
-    send(&mut engine, "T", &frame_data(&["a", "b", "c"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["a", "b", "c"]),
+        &frame(None, None, None),
+    );
     wait_for_file_content(&file, "[]");
 
     // select 信号有 200ms 节流：等上一个窗口过去，分区帧的信号才会立即发出
     std::thread::sleep(std::time::Duration::from_millis(250));
-    send(&mut engine, "T", &frame_data(&["x", "y"]), &frame(None, None, Some("alice")));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["x", "y"]),
+        &frame(None, None, Some("alice")),
+    );
     wait_for_file_content(&file, "[][alice]");
     assert_eq!(engine.sinks.active, 2); // 处理过程中借用了 alice 的渲染周期，结束后还原
 
@@ -1946,7 +2985,13 @@ fn daemon_gated_binding_script_gets_the_identity_of_the_event_origin() {
         "x=sh -c 'printf \"[%s]\" \"$STREE_CLIENT_KEY\" >> {}'",
         file.display(),
     );
-    let mut engine = make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &[binding.as_str()]);
+    let mut engine = make_engine_with_binds(
+        &["area:T"],
+        &["T"],
+        &[],
+        dataset_of(&["a"]),
+        &[binding.as_str()],
+    );
     engine.is_daemon = true;
     engine.attach_run_tx = None;
     attach_sink(&mut engine, 1, Some("alice"));
@@ -2004,7 +3049,9 @@ fn clear_status_notice(engine: &mut Engine) {
 }
 
 fn visible_ids_of(engine: &Engine, tree: &str) -> Vec<String> {
-    let Component::Tree(t) = &engine.components[tree] else { panic!("{tree} 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components[tree] else {
+        panic!("{tree} 不是 Tree 组件")
+    };
     t.visible_ids.clone()
 }
 
@@ -2016,16 +3063,27 @@ fn unknown_at_command_warns_and_has_no_side_effects() {
     attach_sink(&mut engine, 0, None);
     let before = seed_of(&engine, "T");
 
-    engine.handle_ipc_update("@exyt", &frame_data(&["z"]), &frame(Some("z"), Some("新标题"), Some("x")), 80, 24);
+    engine.handle_ipc_update(
+        "@exyt",
+        &frame_data(&["z"]),
+        &frame(Some("z"), Some("新标题"), Some("x")),
+        80,
+        24,
+    );
 
     let notice = status_notice(&engine).expect("应有状态栏警告");
     assert!(notice.starts_with("WARN:"), "{notice}");
     assert!(notice.contains("@exyt"), "{notice}");
-    assert_eq!(visible_ids_of(&engine, "T"), vec!["a".to_string(), "b".to_string()]); // 数据没有换
-    assert_eq!(seed_of(&engine, "T"), before);                                         // meta.select 没有生效
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
-    assert_eq!(t.title_override, None);                                                // meta.title 没有生效
-    assert!(t.sink_partitions.is_empty());                                             // meta.sink 没有播种分区
+    assert_eq!(
+        visible_ids_of(&engine, "T"),
+        vec!["a".to_string(), "b".to_string()]
+    ); // 数据没有换
+    assert_eq!(seed_of(&engine, "T"), before); // meta.select 没有生效
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
+    assert_eq!(t.title_override, None); // meta.title 没有生效
+    assert!(t.sink_partitions.is_empty()); // meta.sink 没有播种分区
 }
 
 /// I9：已知指令的参数不合法时同样警告，并且不改动任何状态。
@@ -2035,26 +3093,41 @@ fn at_commands_with_bad_arguments_warn_and_change_nothing() {
     attach_sink(&mut engine, 0, None);
     let relayout_before = engine.needs_relayout;
     let bad = [
-        "@select", "@select T", "@select T   ", "@select nope id",
-        "@title T", "@title nope 标题",
-        "@set-var", "@set-var k", "@set-var  v",
-        "@layout-show", "@layout-show nobody", "@layout-hide nobody",
-        "@exit now", "@ping x", "@layout-reset all",
+        "@select",
+        "@select T",
+        "@select T   ",
+        "@select nope id",
+        "@title T",
+        "@title nope 标题",
+        "@set-var",
+        "@set-var k",
+        "@set-var  v",
+        "@layout-show",
+        "@layout-show nobody",
+        "@layout-hide nobody",
+        "@exit now",
+        "@ping x",
+        "@layout-reset all",
     ];
     for cmd in bad {
         clear_status_notice(&mut engine);
         engine.handle_ipc_update(cmd, "", &frame(None, None, None), 80, 24);
         let notice = status_notice(&engine).unwrap_or_else(|| panic!("{cmd}：应有状态栏警告"));
         let word = cmd.split(' ').next().unwrap();
-        assert!(notice.starts_with("WARN:") && notice.contains(word), "{cmd} -> {notice}");
+        assert!(
+            notice.starts_with("WARN:") && notice.contains(word),
+            "{cmd} -> {notice}"
+        );
         engine.handle_ipc_update(cmd, "", &frame(None, None, None), 80, 24); // 重复发送也一样
     }
     assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0));
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.title_override, None);
     assert!(engine.custom_vars.is_empty());
     assert!(engine.layout.layout_layers.iter().all(|l| l.visible)); // 图层显隐没有变化
-    assert_eq!(engine.needs_relayout, relayout_before);                // @layout-reset 没有执行
+    assert_eq!(engine.needs_relayout, relayout_before); // @layout-reset 没有执行
 }
 
 /// 合法的 @ 指令照常生效，不产生警告。
@@ -2063,7 +3136,10 @@ fn valid_at_commands_do_not_warn() {
     let mut engine = make_engine_with_statusbar();
     attach_sink(&mut engine, 1, Some("alice"));
     engine.sinks.active = 1;
-    engine.apply_selection(SelectionIntent::Revalidate { tree: "T".to_string(), scope: BroadcastScope::All });
+    engine.apply_selection(SelectionIntent::Revalidate {
+        tree: "T".to_string(),
+        scope: BroadcastScope::All,
+    });
 
     engine.handle_ipc_update("@select T b", "", &frame(None, None, None), 80, 24);
     assert_eq!(seed_of(&engine, "T"), (Some("b".to_string()), 1));
@@ -2075,11 +3151,16 @@ fn valid_at_commands_do_not_warn() {
     engine.handle_ipc_update("@select T a", "", &frame(None, None, Some("alice")), 80, 24); // 作用域内在线
 
     assert_eq!(status_notice(&engine), None);
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert_eq!(t.title_override.as_deref(), Some("hello"));
     assert_eq!(engine.custom_vars.get("k").map(String::as_str), Some("v"));
     assert!(engine.layout.layout_layers.iter().all(|l| l.visible));
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("a".to_string()), 0));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("a".to_string()), 0)
+    );
 }
 
 /// W1：分区帧点名了一个没有在线端的 client_key —— 数据照常写入，但发出警告。
@@ -2089,20 +3170,43 @@ fn partition_frame_for_a_key_without_an_online_sink_warns() {
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
 
-    engine.handle_ipc_update("T", &frame_data(&["x"]), &frame(None, None, Some("nobody")), 80, 24);
+    engine.handle_ipc_update(
+        "T",
+        &frame_data(&["x"]),
+        &frame(None, None, Some("nobody")),
+        80,
+        24,
+    );
     let notice = status_notice(&engine).expect("应有状态栏警告");
-    assert!(notice.starts_with("WARN:") && notice.contains("nobody"), "{notice}");
-    let Component::Tree(t) = &engine.components["T"] else { panic!("T 不是 Tree 组件") };
+    assert!(
+        notice.starts_with("WARN:") && notice.contains("nobody"),
+        "{notice}"
+    );
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!("T 不是 Tree 组件")
+    };
     assert!(t.sink_partitions.contains_key("nobody")); // 数据仍然写入了
 
     clear_status_notice(&mut engine);
-    engine.handle_ipc_update("T", &frame_data(&["y"]), &frame(None, None, Some("alice")), 80, 24);
+    engine.handle_ipc_update(
+        "T",
+        &frame_data(&["y"]),
+        &frame(None, None, Some("alice")),
+        80,
+        24,
+    );
     assert_eq!(status_notice(&engine), None); // alice 在线：不警告
 
     engine.sink_client_keys.remove(&1); // alice 断开
     engine.sinks.states.remove(&1);
     clear_status_notice(&mut engine);
-    engine.handle_ipc_update("T", &frame_data(&["z"]), &frame(None, None, Some("alice")), 80, 24);
+    engine.handle_ipc_update(
+        "T",
+        &frame_data(&["z"]),
+        &frame(None, None, Some("alice")),
+        80,
+        24,
+    );
     let notice = status_notice(&engine).expect("应有状态栏警告");
     assert!(notice.contains("alice"), "{notice}");
 }
@@ -2114,13 +3218,25 @@ fn select_for_a_key_without_an_online_sink_warns() {
     attach_sink(&mut engine, 0, None);
     attach_sink(&mut engine, 1, Some("alice"));
 
-    engine.handle_ipc_update("@select T b", "", &frame(None, None, Some("nobody")), 80, 24);
+    engine.handle_ipc_update(
+        "@select T b",
+        "",
+        &frame(None, None, Some("nobody")),
+        80,
+        24,
+    );
     let notice = status_notice(&engine).expect("应有状态栏警告");
-    assert!(notice.starts_with("WARN:") && notice.contains("nobody"), "{notice}");
+    assert!(
+        notice.starts_with("WARN:") && notice.contains("nobody"),
+        "{notice}"
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("a".to_string()), 0)); // ClientKey 作用域不碰种子
 
     clear_status_notice(&mut engine);
     engine.handle_ipc_update("@select T b", "", &frame(None, None, Some("alice")), 80, 24);
     assert_eq!(status_notice(&engine), None);
-    assert_eq!(selection_of_sink(&engine, "T", 1), (Some("b".to_string()), 1));
+    assert_eq!(
+        selection_of_sink(&engine, "T", 1),
+        (Some("b".to_string()), 1)
+    );
 }

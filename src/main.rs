@@ -23,19 +23,19 @@ mod layout;
 mod log_setup;
 mod protocol;
 mod registry;
+mod runner;
 mod runtime;
 mod search;
 mod signal;
 mod style;
 mod tree;
 mod ui;
-mod runner;
 
 use clap::{Parser, Subcommand};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::{terminal, ExecutableCommand};
-use crossterm::event::{self, Event, EnableMouseCapture, DisableMouseCapture};
+use std::io::{self, stdout, IsTerminal, Read, Write};
 use std::time::Duration;
-use std::io::{self, stdout, Read, Write, IsTerminal};
 use ui::RenderSink; // 【2a 步骤 4b】sink 的 trait 方法（set_term_size 等）需要 trait 在作用域
 
 /// 本进程 IPC socket 路径的显式持有点（panic hook 清理用）。
@@ -134,9 +134,7 @@ enum Commands {
         session: Option<String>,
     },
     /// 向运行中的 daemon 发送 SIGTERM，走统一 daemon_shutdown 收口（清 socket + 注册表）
-    Kill {
-        key: String,
-    },
+    Kill { key: String },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -144,7 +142,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_daemon = cli.daemon.is_some() && std::env::var("STREE_DAEMON_CHILD").is_ok();
     let _log_path = log_setup::init(is_daemon);
 
-    if let Some(Commands::Update { target, key, sink, after_select, after_title, follow, pixels, nul }) = cli.command {
+    if let Some(Commands::Update {
+        target,
+        key,
+        sink,
+        after_select,
+        after_title,
+        follow,
+        pixels,
+        nul,
+    }) = cli.command
+    {
         return ipc::run_ctrl_command(
             &target,
             key.as_deref(),
@@ -187,8 +195,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = stdout().execute(crossterm::cursor::Show);
         }
         // socket 清理走显式持有路径，不再依赖 $STREE_SOCK 环境变量
-        if let Some(p) = SOCKET_PATH.get() { let _ = std::fs::remove_file(p); }
-        if let Some(k) = &hook_key { let _ = registry::remove(k, std::process::id()); }
+        if let Some(p) = SOCKET_PATH.get() {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(k) = &hook_key {
+            let _ = registry::remove(k, std::process::id());
+        }
         original_hook(panic_info);
     }));
 
@@ -197,7 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::env::set_var("STREE_SOCK", ipc_server.socket_path.clone());
 
     if let Err(e) = signal::init_signal_handler() {
-        log_warn!("信号监听初始化失败: {}", e);   // 不再碰终端
+        log_warn!("信号监听初始化失败: {}", e); // 不再碰终端
     }
 
     // 解析多图层布局
@@ -245,7 +257,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = app::Engine::new(engine_config);
 
     if let Some(ref id) = cli.select {
-        let focused_name = if let app::Focus::Component(name) = &engine.focus.current { name.clone() } else { String::new() };
+        let focused_name = if let app::Focus::Component(name) = &engine.focus.current {
+            name.clone()
+        } else {
+            String::new()
+        };
         if !focused_name.is_empty() {
             // operator 的启动选中意图：写蓝本种子（此刻还没有在线端），之后附着的端据此播种
             engine.operator_select(
@@ -272,7 +288,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_default()
                 .as_secs(),
         })?;
-        return run_daemon_loop(engine, ipc_server, style_engine, attach_server, key, cli.scroll_step);
+        return run_daemon_loop(
+            engine,
+            ipc_server,
+            style_engine,
+            attach_server,
+            key,
+            cli.scroll_step,
+        );
     }
 
     stdout().execute(terminal::EnterAlternateScreen)?;
@@ -285,9 +308,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 前台也把 libc 层的 stderr/stdout 定向到日志文件：
     // 任何第三方/未来遗漏的 eprintln 都不会糊到 raw mode 屏幕上
     if let Some(p) = &_log_path {
-        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+        {
             use std::os::unix::io::AsRawFd;
-            unsafe { libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO); }
+            unsafe {
+                libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO);
+            }
             // stdout 保留：main.rs:530 退出时 println! 打印选中 id 是设计行为
         }
     }
@@ -303,7 +332,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sink = ui::BasicSink::default();
 
     'main_loop: loop {
-        if signal::check_and_clear_quit() { break 'main_loop; }
+        if signal::check_and_clear_quit() {
+            break 'main_loop;
+        }
 
         let (columns, rows) = match crossterm::terminal::size() {
             Ok(s) if s.0 > 0 && s.1 > 0 => s,
@@ -330,7 +361,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sink.set_term_size(ui::TermSize { columns, rows });
         // 【S6】帧起点声明活动投影：事件/布局/渲染全程读同一 per-sink 演示态
         engine.sinks.active = sink.sink_id();
-
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear(); // 【优先撤退】
@@ -382,7 +412,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         if event::poll(poll_timeout)? {
-
             key_events.clear();
             mouse_events.clear();
 
@@ -397,7 +426,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // 【关键修复】同时拦截单独的 Esc 和 crossterm 合并的 Alt+]
                                 if k.code == crossterm::event::KeyCode::Esc {
                                     osc_state = 1;
-                                } else if k.code == crossterm::event::KeyCode::Char(']') && k.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
+                                } else if k.code == crossterm::event::KeyCode::Char(']')
+                                    && k.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+                                {
                                     osc_state = 2; // 捕获到合并键，直接进入丢弃模式
                                 } else {
                                     key_events.push(k);
@@ -452,37 +483,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // 只合并纯粹的悬停移动，绝对不合并 Drag，防止右键拖拽漏选！
                             let should_replace = if let Some(last_m) = mouse_events.last() {
                                 matches!(last_m.kind, crossterm::event::MouseEventKind::Moved)
-                            } else { false };
+                            } else {
+                                false
+                            };
 
-                            if should_replace { *mouse_events.last_mut().unwrap() = m; }
-                            else { mouse_events.push(m); }
-                        } else { mouse_events.push(m); }
+                            if should_replace {
+                                *mouse_events.last_mut().unwrap() = m;
+                            } else {
+                                mouse_events.push(m);
+                            }
+                        } else {
+                            mouse_events.push(m);
+                        }
                     }
                     _ => {}
                 }
 
-                if !event::poll(Duration::ZERO)? { break; }
-                if key_events.len() + mouse_events.len() > 50 { break; }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+                if key_events.len() + mouse_events.len() > 50 {
+                    break;
+                }
                 if engine.drag.resize_target.is_some() {
                     if let Some(last_m) = mouse_events.last() {
-                        if matches!(last_m.kind, crossterm::event::MouseEventKind::Drag(_) | crossterm::event::MouseEventKind::Moved) { break; }
+                        if matches!(
+                            last_m.kind,
+                            crossterm::event::MouseEventKind::Drag(_)
+                                | crossterm::event::MouseEventKind::Moved
+                        ) {
+                            break;
+                        }
                     }
                 }
             }
 
             if osc_state == 1 {
                 key_events.push(crossterm::event::KeyEvent {
-                    code: crossterm::event::KeyCode::Esc, modifiers: crossterm::event::KeyModifiers::NONE,
-                    kind: crossterm::event::KeyEventKind::Press, state: crossterm::event::KeyEventState::NONE,
+                    code: crossterm::event::KeyCode::Esc,
+                    modifiers: crossterm::event::KeyModifiers::NONE,
+                    kind: crossterm::event::KeyEventKind::Press,
+                    state: crossterm::event::KeyEventState::NONE,
                 });
             }
 
             for key_event in &key_events {
                 // 【R3】事件 origin = 本地 sink；选中写入按它落端，不依赖 sinks.active
-                if engine.handle_key_event(sink.sink_id(), key_event, &all_rects, columns, rows) { break 'main_loop; }
+                if engine.handle_key_event(sink.sink_id(), key_event, &all_rects, columns, rows) {
+                    break 'main_loop;
+                }
             }
             for mouse_event in &mouse_events {
-                engine.handle_mouse_event(sink.sink_id(), mouse_event, &all_rects, columns, rows, scroll_step, layout_changed);
+                engine.handle_mouse_event(
+                    sink.sink_id(),
+                    mouse_event,
+                    &all_rects,
+                    columns,
+                    rows,
+                    scroll_step,
+                    layout_changed,
+                );
             }
         }
 
@@ -516,7 +576,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 老行为=渲染期逐 Tree 回写（含非焦点 Tree），此处全体重算是其等价替代；幂等。
         engine.recalc_all_tree_scrolls(&all_rects);
 
-        let mut ctx = ui::RenderCtx { engine: &mut engine, style_engine: &style_engine };
+        let mut ctx = ui::RenderCtx {
+            engine: &mut engine,
+            style_engine: &style_engine,
+        };
 
         // 【优化2】直接使用外部的 out，不再重复创建
         if let Err(e) = ui::render_all(&mut ctx, &mut sink, &all_rects, &mut out) {
@@ -541,7 +604,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(name) = engine.focused_view_of(engine.sinks.active) {
         if let Some(app::Component::Tree(_)) = engine.components.get(&name) {
             let (sel_id, _) = engine.tree_selection_of(&name);
-            if let Some(id) = sel_id { println!("{}", id); }
+            if let Some(id) = sel_id {
+                println!("{}", id);
+            }
         }
     }
     Ok(())
@@ -569,8 +634,13 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     // 【stdio 策略】daemon 无 TTY：stdout/stderr 重定向到运行目录日志（追加），
     // 同步阻塞命令的输出 / panic 信息都有落盘处可查；打开失败则保持继承（旧行为）。
-    let log_path = runtime::path_in_runtime(&format!("stree_daemon_{}.log", runtime::sanitize_key(key)))?;
-    if let Ok(log_file) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+    let log_path =
+        runtime::path_in_runtime(&format!("stree_daemon_{}.log", runtime::sanitize_key(key)))?;
+    if let Ok(log_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
         let stderr_file = log_file.try_clone()?;
         cmd.stdout(std::process::Stdio::from(log_file));
         cmd.stderr(std::process::Stdio::from(stderr_file));
@@ -628,13 +698,23 @@ fn spawn_daemon_and_wait(key: &str) -> Result<(), Box<dyn std::error::Error>> {
 struct SinkLayoutCache {
     dims: (u16, u16),
     fingerprint: u64,
-    rects: Vec<(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)>,
+    rects: Vec<(
+        crate::layout::WindowRect,
+        String,
+        crate::layout::BorderStyle,
+        usize,
+    )>,
     view_info: std::collections::HashMap<String, (usize, u16, u16)>,
 }
 
 impl SinkLayoutCache {
     fn empty() -> Self {
-        Self { dims: (0, 0), fingerprint: 0, rects: Vec::new(), view_info: std::collections::HashMap::new() }
+        Self {
+            dims: (0, 0),
+            fingerprint: 0,
+            rects: Vec::new(),
+            view_info: std::collections::HashMap::new(),
+        }
     }
 }
 
@@ -662,14 +742,16 @@ fn run_daemon_loop(
 
     // 【P1】渲染 sink 集：每个 attach 客户端一个（v1 单投影 = 恰好一个 id=0）。
     // 断开即删，id 单调不回收；会话模型 = screen -x 共享会话（视口独立、逻辑态共享，见 PHASE2-DESIGN）。
-    let mut sinks: std::collections::BTreeMap<u64, ui::BasicSink> = std::collections::BTreeMap::new();
+    let mut sinks: std::collections::BTreeMap<u64, ui::BasicSink> =
+        std::collections::BTreeMap::new();
 
     // 无会话空转用的虚拟 sink（v1 单 sink 语义的直接继承者：id=0，缓冲跨 tick 持有；
     // 首端接入后其新 sink 恰好同键 id=0，per-sink 演示态无缝续用）
     let mut void_sink = ui::BasicSink::default();
 
     // 【P2】per-sink 布局缓存（键随 sink 生灭；void 管线独立一份，不与会话串态）
-    let mut sink_layouts: std::collections::BTreeMap<u64, SinkLayoutCache> = std::collections::BTreeMap::new();
+    let mut sink_layouts: std::collections::BTreeMap<u64, SinkLayoutCache> =
+        std::collections::BTreeMap::new();
     let mut void_layout = SinkLayoutCache::empty();
 
     // 【P10/E】RUN 通道：attach 键触发的非静默绑定下发到来源端本地交互执行（客户端 RUN 帧）
@@ -677,7 +759,9 @@ fn run_daemon_loop(
     engine.attach_run_tx = Some(run_tx);
 
     'main_loop: loop {
-        if signal::check_and_clear_quit() { break 'main_loop; }
+        if signal::check_and_clear_quit() {
+            break 'main_loop;
+        }
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear();
@@ -698,7 +782,10 @@ fn run_daemon_loop(
         for sid in attach.accept_pending() {
             let mut s = ui::BasicSink::with_sink_id(sid);
             let (c, r) = attach.session_size(sid).unwrap_or((80, 24));
-            s.set_term_size(ui::TermSize { columns: c, rows: r });
+            s.set_term_size(ui::TermSize {
+                columns: c,
+                rows: r,
+            });
             sinks.insert(sid, s);
             // 新投影终端是空屏：置 needs_relayout → 渲染重算布局真相 + force_full（【S5】原"清 prev_rects"）
             engine.needs_relayout = true;
@@ -747,19 +834,47 @@ fn run_daemon_loop(
         let ids = attach.sink_ids();
         if ids.is_empty() {
             void_sink.set_term_size(ui::TermSize { columns, rows });
-            if daemon_sink_pass(&mut engine, &style_engine, &mut attach, &mut void_sink, 0,
-                                columns, rows, scroll_step, &mut relayout_tick, &mut up_events,
-                                &mut frame_out, &mut void_layout, &mut detached)? {
+            if daemon_sink_pass(
+                &mut engine,
+                &style_engine,
+                &mut attach,
+                &mut void_sink,
+                0,
+                columns,
+                rows,
+                scroll_step,
+                &mut relayout_tick,
+                &mut up_events,
+                &mut frame_out,
+                &mut void_layout,
+                &mut detached,
+            )? {
                 break 'main_loop;
             }
         } else {
             for sid in ids {
-                let Some(sink) = sinks.get_mut(&sid) else { continue };
+                let Some(sink) = sinks.get_mut(&sid) else {
+                    continue;
+                };
                 let (cols_x, rows_x) = attach.session_size(sid).unwrap_or((80, 24));
-                let lc = sink_layouts.entry(sid).or_insert_with(SinkLayoutCache::empty);
-                if daemon_sink_pass(&mut engine, &style_engine, &mut attach, sink, sid,
-                                    cols_x, rows_x, scroll_step, &mut relayout_tick, &mut up_events,
-                                    &mut frame_out, lc, &mut detached)? {
+                let lc = sink_layouts
+                    .entry(sid)
+                    .or_insert_with(SinkLayoutCache::empty);
+                if daemon_sink_pass(
+                    &mut engine,
+                    &style_engine,
+                    &mut attach,
+                    sink,
+                    sid,
+                    cols_x,
+                    rows_x,
+                    scroll_step,
+                    &mut relayout_tick,
+                    &mut up_events,
+                    &mut frame_out,
+                    lc,
+                    &mut detached,
+                )? {
                     break 'main_loop;
                 }
             }
@@ -845,7 +960,10 @@ fn daemon_sink_pass(
                 engine.layout.window_rect_overrides.clear();
                 engine.layout.window_rect_overrides_dims = (0, 0);
             }
-            sink.set_term_size(ui::TermSize { columns: c, rows: r });
+            sink.set_term_size(ui::TermSize {
+                columns: c,
+                rows: r,
+            });
             engine.prev_term_size = (c, r);
             engine.needs_relayout = true;
             engine.mark_all_dirty();
@@ -975,7 +1093,11 @@ fn daemon_sink_pass(
 
 /// daemon 唯一的 shutdown 例程：unlink IPC socket → 清 attach → 注销注册表。
 /// 谁调用主循环退出，谁就走这里；panic 路径另有 hook 里的兜底清理（同一批路径）。
-fn daemon_shutdown(ipc_server: &ipc::IpcServer, attach: &mut attach::AttachServer, daemon_key: &str) {
+fn daemon_shutdown(
+    ipc_server: &ipc::IpcServer,
+    attach: &mut attach::AttachServer,
+    daemon_key: &str,
+) {
     let _ = std::fs::remove_file(&ipc_server.socket_path);
     attach.cleanup();
     let _ = registry::remove(daemon_key, std::process::id());
@@ -1006,13 +1128,19 @@ fn cmd_ls() -> Result<(), Box<dyn std::error::Error>> {
 /// （unlink socket + 清 attach + 注销注册表条目）。轮询确认退出，超时报错。
 fn cmd_kill(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     let entry = registry::lookup_alive(key)?.ok_or_else(|| {
-        format!("[stree-kill] 没有活着的 daemon '{}'（用 stree ls 查看）", key)
+        format!(
+            "[stree-kill] 没有活着的 daemon '{}'（用 stree ls 查看）",
+            key
+        )
     })?;
     let rc = unsafe { libc::kill(entry.pid as libc::pid_t, libc::SIGTERM) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    println!("[stree-kill] 已向 '{}' (pid {}) 发送 SIGTERM，等待退出…", key, entry.pid);
+    println!(
+        "[stree-kill] 已向 '{}' (pid {}) 发送 SIGTERM，等待退出…",
+        key, entry.pid
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
         // socket 被 daemon_shutdown unlink（或进程已死）→ ping 失败即收口完成
@@ -1025,6 +1153,6 @@ fn cmd_kill(key: &str) -> Result<(), Box<dyn std::error::Error>> {
     Err(format!(
         "[stree-kill] '{}' (pid {}) 5s 内未完成收口（信号已送达？日志见运行目录）",
         key, entry.pid
-    ).into())
+    )
+    .into())
 }
-

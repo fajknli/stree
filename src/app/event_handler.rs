@@ -1,11 +1,11 @@
 // src/app/event_handler.rs
+use crate::app::data_loader::is_empty_command;
 use crate::app::engine::write::{FocusIntent, SearchIntent};
+use crate::app::view::ViewContent;
 use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
-use crate::layout::{WindowRect, BorderStyle};
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind, MouseButton};
-use crate::app::data_loader::is_empty_command;
-use crate::app::view::ViewContent;
+use crate::layout::{BorderStyle, WindowRect};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 impl Engine {
     /// 处理单个键盘事件，返回 true 表示请求退出程序
@@ -20,7 +20,9 @@ impl Engine {
         columns: u16,
         rows: u16,
     ) -> bool {
-        if key.kind != crossterm::event::KeyEventKind::Press { return false; }
+        if key.kind != crossterm::event::KeyEventKind::Press {
+            return false;
+        }
 
         if self.drag.resize_target.is_some() {
             if key.code == KeyCode::Esc {
@@ -29,18 +31,25 @@ impl Engine {
             return false;
         }
 
-        if self.last_error.is_some() { self.last_error = None; }
+        if self.last_error.is_some() {
+            self.last_error = None;
+        }
 
         // 1. 构建 Keymap 继承链
         let active_keymaps_owned = self.get_active_keymaps(sink);
-        let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
+        let active_keymaps: Vec<Option<&str>> =
+            active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
         // 2. 查找按键绑定
-        let mut binding_opt = self.prepare_key_binding_args_keymap(sink, &active_keymaps, key, columns, rows);
+        let mut binding_opt =
+            self.prepare_key_binding_args_keymap(sink, &active_keymaps, key, columns, rows);
 
         // 3. 输入框激活时的防穿透逻辑
         if !self.overlay_stack.is_empty() {
-            let has_scoped_binding = self.key_bindings.get_keymap_strict(&active_keymaps, key).is_some();
+            let has_scoped_binding = self
+                .key_bindings
+                .get_keymap_strict(&active_keymaps, key)
+                .is_some();
             if !has_scoped_binding {
                 binding_opt = None; // 丢弃全局绑定，让它掉进 handle_input_key
             }
@@ -63,7 +72,9 @@ impl Engine {
                         if self.is_daemon {
                             return true; // 通知 daemon 主循环退出 → 统一 daemon_shutdown
                         }
-                        self.set_status_notice("__DAEMON_EXIT__ 仅限 daemon 使用；前台退出请用 __EXIT__");
+                        self.set_status_notice(
+                            "__DAEMON_EXIT__ 仅限 daemon 使用；前台退出请用 __EXIT__",
+                        );
                     }
                     InternalCommand::Esc => {
                         self.handle_esc_action(sink, all_rects, columns, rows);
@@ -78,7 +89,14 @@ impl Engine {
                         if let Some(_layer) = self.overlay_stack.last().cloned() {
                             if let Some((input_name, result)) = self.handle_input_key(*key) {
                                 // 【重构】调用提取的方法
-                                self.handle_input_key_result(sink, &input_name, result, all_rects, columns, rows);
+                                self.handle_input_key_result(
+                                    sink,
+                                    &input_name,
+                                    result,
+                                    all_rects,
+                                    columns,
+                                    rows,
+                                );
                             }
                         } else {
                             self.toggle_expand(sink);
@@ -94,7 +112,9 @@ impl Engine {
                     InternalCommand::ScrollLeft => self.scroll_left(sink),
                     InternalCommand::ScrollRight => self.scroll_right(sink),
                     InternalCommand::ScrollHalfUp => self.scroll_half_page(sink, true, all_rects),
-                    InternalCommand::ScrollHalfDown => self.scroll_half_page(sink, false, all_rects),
+                    InternalCommand::ScrollHalfDown => {
+                        self.scroll_half_page(sink, false, all_rects)
+                    }
                     InternalCommand::CycleLayer => self.cycle_layer(sink, all_rects),
                     InternalCommand::FocusLeft => self.focus_direction(sink, "left", all_rects),
                     InternalCommand::FocusRight => self.focus_direction(sink, "right", all_rects),
@@ -115,14 +135,28 @@ impl Engine {
                     }
                 }
             } else {
-                crate::runner::execute_binding(self, sink, &full_cmd_args, is_silent, columns, rows);
+                crate::runner::execute_binding(
+                    self,
+                    sink,
+                    &full_cmd_args,
+                    is_silent,
+                    columns,
+                    rows,
+                );
             }
         } else {
             // 未查到绑定的按键
             if let Some(_layer) = self.overlay_stack.last().cloned() {
                 if let Some((input_name, result)) = self.handle_input_key(*key) {
                     // 【重构】调用提取的方法
-                    self.handle_input_key_result(sink, &input_name, result, all_rects, columns, rows);
+                    self.handle_input_key_result(
+                        sink,
+                        &input_name,
+                        result,
+                        all_rects,
+                        columns,
+                        rows,
+                    );
                 }
             }
         }
@@ -142,9 +176,19 @@ impl Engine {
         scroll_step: u8,
         layout_changed: bool,
     ) {
-        if !self.mouse.enabled { return; }
+        if !self.mouse.enabled {
+            return;
+        }
 
-        self.handle_mouse_event_inner(sink, mouse_event, all_rects, columns, rows, scroll_step, layout_changed);
+        self.handle_mouse_event_inner(
+            sink,
+            mouse_event,
+            all_rects,
+            columns,
+            rows,
+            scroll_step,
+            layout_changed,
+        );
 
         // 【S3】鼠标点击/滚轮可能改变 selected_idx/v_scroll，统一重算焦点 Tree。
         // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
@@ -177,7 +221,14 @@ impl Engine {
 
         // 1. 悬停获取焦点
         if matches!(mouse_event.kind, MouseEventKind::Moved) {
-            if self.handle_mouse_hover(sink, mouse_event, &sorted_rects, layout_changed, columns, rows) {
+            if self.handle_mouse_hover(
+                sink,
+                mouse_event,
+                &sorted_rects,
+                layout_changed,
+                columns,
+                rows,
+            ) {
                 return;
             }
         }
@@ -186,10 +237,13 @@ impl Engine {
         if matches!(mouse_event.kind, MouseEventKind::Up(_)) {
             // 只处理窗口调整
             if self.drag.resize_target.is_some() {
-                if let Some(crate::app::DragTarget::ResizeFloating(_, _)) = &self.drag.resize_target {
+                if let Some(crate::app::DragTarget::ResizeFloating(_, _)) = &self.drag.resize_target
+                {
                     // 【P5b】浮窗收尾：最终几何折算画布百分比 + 清锚点/overrides（内含 mark_all_dirty）
                     self.commit_floating_drag(columns, rows);
-                } else if let Some(crate::app::DragTarget::ResizeEdge(_, _, _)) = &self.drag.resize_target {
+                } else if let Some(crate::app::DragTarget::ResizeEdge(_, _, _)) =
+                    &self.drag.resize_target
+                {
                     let has_dragged = self.drag.last_col != self.drag.start_col
                         || self.drag.last_row != self.drag.start_row;
                     if has_dragged {
@@ -217,15 +271,23 @@ impl Engine {
         let mut hit_floating_inside = false;
 
         if let MouseEventKind::Down(MouseButton::Left) = mouse_event.kind {
-            let (edge_hit, inside) = self.layout.check_floating_edge_hit(mouse_event.column, mouse_event.row, all_rects);
+            let (edge_hit, inside) =
+                self.layout
+                    .check_floating_edge_hit(mouse_event.column, mouse_event.row, all_rects);
             hit_floating_inside = inside;
 
             if let Some((win_name, edge_mask, init_x, init_y, w, h)) = edge_hit {
                 // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
-                self.apply_focus(FocusIntent::Write { sink, target: Some(win_name.clone()) });
+                self.apply_focus(FocusIntent::Write {
+                    sink,
+                    target: Some(win_name.clone()),
+                });
                 self.mark_dirty(&win_name);
 
-                self.drag.resize_target = Some(crate::app::DragTarget::ResizeFloating(win_name.clone(), edge_mask));
+                self.drag.resize_target = Some(crate::app::DragTarget::ResizeFloating(
+                    win_name.clone(),
+                    edge_mask,
+                ));
                 self.drag.start_col = mouse_event.column;
                 self.drag.start_row = mouse_event.row;
                 self.drag.last_col = mouse_event.column;
@@ -238,7 +300,9 @@ impl Engine {
             }
         }
 
-        if hit_floating_edge { return; }
+        if hit_floating_edge {
+            return;
+        }
 
         let mut hit_edge = None;
         if !hit_floating_inside {
@@ -257,8 +321,9 @@ impl Engine {
 
         let mut in_intersection = false;
         for &(x, y) in &self.drag.cached_intersections {
-            if (mouse_event.column == x || mouse_event.column == x - 1) &&
-               (mouse_event.row == y || mouse_event.row == y - 1) {
+            if (mouse_event.column == x || mouse_event.column == x - 1)
+                && (mouse_event.row == y || mouse_event.row == y - 1)
+            {
                 in_intersection = true;
                 break;
             }
@@ -272,14 +337,29 @@ impl Engine {
                     let dir = edge.direction;
 
                     // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
-                    self.apply_focus(FocusIntent::Write { sink, target: Some(primary_id.clone()) });
+                    self.apply_focus(FocusIntent::Write {
+                        sink,
+                        target: Some(primary_id.clone()),
+                    });
                     self.mark_dirty(&primary_id);
 
-                    let r1 = self.layout.get_node_current_bbox(&primary_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
-                    let r2 = self.layout.get_node_current_bbox(&neighbor_id, columns, rows).map(|(r, _)| r).unwrap_or_default();
+                    let r1 = self
+                        .layout
+                        .get_node_current_bbox(&primary_id, columns, rows)
+                        .map(|(r, _)| r)
+                        .unwrap_or_default();
+                    let r2 = self
+                        .layout
+                        .get_node_current_bbox(&neighbor_id, columns, rows)
+                        .map(|(r, _)| r)
+                        .unwrap_or_default();
 
                     self.drag.is_restructured = false;
-                    self.drag.resize_target = Some(crate::app::DragTarget::ResizeEdge(primary_id, neighbor_id, dir));
+                    self.drag.resize_target = Some(crate::app::DragTarget::ResizeEdge(
+                        primary_id,
+                        neighbor_id,
+                        dir,
+                    ));
                     self.drag.start_col = mouse_event.column;
                     self.drag.start_row = mouse_event.row;
                     self.drag.last_col = mouse_event.column;
@@ -295,7 +375,8 @@ impl Engine {
         // 清理越界或已松开的 View 内容拖拽
         if let Some(drag_name) = &self.drag.content_drag_view {
             let mut still_in_content = false;
-            if let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == drag_name) {
+            if let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == drag_name)
+            {
                 let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
                 let left_offset = if *border == BorderStyle::Box { 1 } else { 0 };
                 let top_offset = if *border != BorderStyle::None { 1 } else { 0 };
@@ -308,7 +389,8 @@ impl Engine {
                 if mouse_event.column >= content_rect.start_col
                     && mouse_event.column < content_rect.start_col + content_rect.width
                     && mouse_event.row >= content_rect.start_row
-                    && mouse_event.row < content_rect.start_row + content_rect.height {
+                    && mouse_event.row < content_rect.start_row + content_rect.height
+                {
                     still_in_content = true;
                 }
             }
@@ -322,13 +404,22 @@ impl Engine {
     }
     // 【新增】判断是否为搜索输入框
     fn is_search_input(&self, name: &str) -> bool {
-        self.components.get(name)
+        self.components
+            .get(name)
             .map(|c| matches!(c, Component::Input(i) if i.is_search))
             .unwrap_or(false)
     }
 
     // 【新增】提取输入结果处理逻辑
-    fn handle_input_key_result(&mut self, sink: u64, input_name: &str, result: crate::app::input::InputKeyResult, all_rects: &[(WindowRect, String, BorderStyle, usize)], columns: u16, rows: u16) {
+    fn handle_input_key_result(
+        &mut self,
+        sink: u64,
+        input_name: &str,
+        result: crate::app::input::InputKeyResult,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)],
+        columns: u16,
+        rows: u16,
+    ) {
         match result {
             crate::app::input::InputKeyResult::Submitted(text) => {
                 // 移除多余的 & 符号
@@ -353,9 +444,10 @@ impl Engine {
                     // （SearchIntent::Write），「选中跳到首项」是它的派生步骤（S13）；
                     // 本来就没有搜索时什么都不动。
                     if let Some(focused_name) = self.focused_view_of(sink) {
-
                         let result = self.apply_search(SearchIntent::Write {
-                            sink, tree: focused_name.clone(), query: String::new(),
+                            sink,
+                            tree: focused_name.clone(),
+                            query: String::new(),
                         });
                         if result.applied > 0 {
                             self.pending_selection_changed = Some(focused_name);
@@ -374,7 +466,13 @@ impl Engine {
             crate::app::input::InputKeyResult::Updated => {
                 if self.is_search_input(input_name) {
                     // 移除多余的 & 符号
-                    if let Some(buffer) = self.components.get(input_name).map(|c| if let Component::Input(i) = c { i.buffer.clone() } else { String::new() }) {
+                    if let Some(buffer) = self.components.get(input_name).map(|c| {
+                        if let Component::Input(i) = c {
+                            i.buffer.clone()
+                        } else {
+                            String::new()
+                        }
+                    }) {
                         self.search_focused_tree(sink, &buffer, columns, rows);
                     }
                 }
@@ -388,8 +486,14 @@ impl Engine {
             }
         }
     }
-    pub fn prepare_key_binding_args_keymap(&self, sink: u64, keymaps: &[Option<&str>], key: &crossterm::event::KeyEvent, term_width: u16, term_height: u16) -> Option<(Vec<String>, bool)> {
-
+    pub fn prepare_key_binding_args_keymap(
+        &self,
+        sink: u64,
+        keymaps: &[Option<&str>],
+        key: &crossterm::event::KeyEvent,
+        term_width: u16,
+        term_height: u16,
+    ) -> Option<(Vec<String>, bool)> {
         let (cmd_template_args, is_silent) = self.key_bindings.get_keymap(keymaps, key)?;
 
         // 【P1-1】绑定查找与占位符上下文解耦：无 Tree 的布局也能触发内部命令。
@@ -402,7 +506,9 @@ impl Engine {
             // ——"j/k 高亮在动、命令永远打第一项"的病根。
             let tn = tree_name.as_deref().unwrap();
             let (sel_id, _) = self.tree_selection_of(tn);
-            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
+            let sel = sel_id
+                .as_deref()
+                .and_then(|id| t.dataset.entity_map.get(id));
             let (ids, paths) = self.get_target_strings(tn);
             (sel, ids, paths)
         } else {
@@ -414,9 +520,22 @@ impl Engine {
 
         // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
         let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
-        let ctx = Self::build_exec_context(selected_entity, &ids_str, &paths_str, &window_name, &w_str, &h_str, "", None);
+        let ctx = Self::build_exec_context(
+            selected_entity,
+            &ids_str,
+            &paths_str,
+            &window_name,
+            &w_str,
+            &h_str,
+            "",
+            None,
+        );
         let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
-        if is_empty_command(&full_cmd_args) { None } else { Some((full_cmd_args, *is_silent)) }
+        if is_empty_command(&full_cmd_args) {
+            None
+        } else {
+            Some((full_cmd_args, *is_silent))
+        }
     }
     /// 提取 Esc 键的处理逻辑，降低 handle_key_event 圈复杂度
     fn handle_esc_action(
@@ -441,7 +560,9 @@ impl Engine {
             }
             if !hid_layer {
                 let mut cleared_search = false;
-                let tree_names: Vec<String> = self.components.iter()
+                let tree_names: Vec<String> = self
+                    .components
+                    .iter()
                     .filter(|(_, c)| matches!(c, Component::Tree(_)))
                     .map(|(name, _)| name.clone())
                     .collect();
@@ -449,7 +570,9 @@ impl Engine {
                     // Esc 清搜索：写事件 origin 端的数据面（SearchIntent::Write），
                     // 「选中跳到首项」是它的派生步骤（S14）；没有搜索可清的树什么都不动。
                     let result = self.apply_search(SearchIntent::Write {
-                        sink, tree: name.clone(), query: String::new(),
+                        sink,
+                        tree: name.clone(),
+                        query: String::new(),
                     });
                     if result.applied > 0 {
                         self.pending_selection_changed = Some(name);
@@ -480,7 +603,9 @@ impl Engine {
         self.drag.last_row = mouse_event.row;
 
         // 【新增】如果是浮动窗口拖拽，直接在此处计算并应用尺寸
-        if let Some(crate::app::DragTarget::ResizeFloating(name, mask)) = &self.drag.resize_target.clone() {
+        if let Some(crate::app::DragTarget::ResizeFloating(name, mask)) =
+            &self.drag.resize_target.clone()
+        {
             // 必须使用 i32 计算 delta，因为可以向左/向上拖动
             let delta_x = self.drag.last_col as i32 - self.drag.start_col as i32;
             let delta_y = self.drag.last_row as i32 - self.drag.start_row as i32;
@@ -490,18 +615,22 @@ impl Engine {
             let mut new_w = self.drag.initial_width as i32;
             let mut new_h = self.drag.initial_height as i32;
 
-            if mask & 1 != 0 { // Left
+            if mask & 1 != 0 {
+                // Left
                 new_x += delta_x;
                 new_w -= delta_x;
             }
-            if mask & 2 != 0 { // Right
+            if mask & 2 != 0 {
+                // Right
                 new_w += delta_x;
             }
-            if mask & 4 != 0 { // Top
+            if mask & 4 != 0 {
+                // Top
                 new_y += delta_y;
                 new_h -= delta_y;
             }
-            if mask & 8 != 0 { // Bottom
+            if mask & 8 != 0 {
+                // Bottom
                 new_h += delta_y;
             }
 
@@ -511,12 +640,24 @@ impl Engine {
             const MIN_W: i32 = 2;
             const MIN_H: i32 = 2;
 
-            if new_w < MIN_W { new_w = MIN_W; }
-            if new_h < MIN_H { new_h = MIN_H; }
-            if new_x < 0 { new_x = 0; }
-            if new_y < 0 { new_y = 0; }
-            if new_x + new_w > term_w { new_w = term_w - new_x; }
-            if new_y + new_h > term_h { new_h = term_h - new_y; }
+            if new_w < MIN_W {
+                new_w = MIN_W;
+            }
+            if new_h < MIN_H {
+                new_h = MIN_H;
+            }
+            if new_x < 0 {
+                new_x = 0;
+            }
+            if new_y < 0 {
+                new_y = 0;
+            }
+            if new_x + new_w > term_w {
+                new_w = term_w - new_x;
+            }
+            if new_y + new_h > term_h {
+                new_h = term_h - new_y;
+            }
 
             let final_x = new_x as u16;
             let final_y = new_y as u16;
@@ -526,13 +667,16 @@ impl Engine {
             // 覆盖窗口本身的尺寸声明
             self.layout.window_rect_overrides.insert(
                 name.clone(),
-                crate::layout::WindowSize::Absolute2D(final_w, final_h)
+                crate::layout::WindowSize::Absolute2D(final_w, final_h),
             );
 
             // 覆盖画布尺寸（维持锚点）
             let name_clone = name.clone();
             for layer in &mut self.layout.layout_layers {
-                if crate::app::engine::layout::LayoutEngine::layout_contains_window(layer, &name_clone) {
+                if crate::app::engine::layout::LayoutEngine::layout_contains_window(
+                    layer,
+                    &name_clone,
+                ) {
                     layer.runtime_rect_override = Some(crate::layout::WindowRect {
                         start_col: final_x,
                         start_row: final_y,
@@ -552,7 +696,9 @@ impl Engine {
             Some(crate::app::DragTarget::ResizeFloating(ref name, _)) => name.clone(),
             _ => return,
         };
-        if columns == 0 || rows == 0 { return; }
+        if columns == 0 || rows == 0 {
+            return;
+        }
         for layer in &mut self.layout.layout_layers {
             if crate::app::engine::layout::LayoutEngine::layout_contains_window(layer, &target) {
                 if let Some(r) = layer.runtime_rect_override {
@@ -586,15 +732,20 @@ impl Engine {
         scroll_step: u8,
     ) {
         for (rect, name, border, _z) in sorted_rects.iter() {
-            let in_x = mouse_event.column >= rect.start_col && mouse_event.column < rect.start_col + rect.width;
-            let in_y = mouse_event.row >= rect.start_row && mouse_event.row < rect.start_row + rect.height;
-            if !in_x || !in_y { continue; }
+            let in_x = mouse_event.column >= rect.start_col
+                && mouse_event.column < rect.start_col + rect.width;
+            let in_y =
+                mouse_event.row >= rect.start_row && mouse_event.row < rect.start_row + rect.height;
+            if !in_x || !in_y {
+                continue;
+            }
 
             if let Some(Component::StatusBar(_)) = self.components.get(name) {
                 continue;
             }
 
-            let is_press = matches!(mouse_event.kind,
+            let is_press = matches!(
+                mouse_event.kind,
                 MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
             );
 
@@ -633,25 +784,51 @@ impl Engine {
 
             match self.components.get(name) {
                 Some(Component::Tree(_)) => {
-                    let click_to_fire = if let Some(Component::Tree(t)) = self.components.get(name) { t.click_to_fire } else { false };
-                    let (_target_idx, clicked_id, _visible_len, tree_name) =
-                    if let Some(Component::Tree(t)) = self.components.get(name) {
-                        // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
-                        let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
-                        let max_rows = inner_h as usize;
-                        let top_offset = match border { BorderStyle::None => 0, _ => 1 };
-                        // 【S6】v_scroll 用 per-sink 演示态（components 为不可变借用，&self 读安全）
-                        let old_v = self.tree_v_scroll_of(name);
-                        // 【P8】基准行取本端生效选中（原读 t.selected_idx 全局字段）
-                        let (_, sel_idx_eff) = self.tree_selection_of(name);
-                        let scroll_offset = crate::ui::calc_scroll_offset(sel_idx_eff, t.visible_ids.len(), max_rows, old_v);
-                        let target_idx = scroll_offset + mouse_event.row.saturating_sub(rect.start_row.saturating_add(top_offset)) as usize;
-                        let is_valid_click = target_idx < t.visible_ids.len();
-                        let clicked_id = if is_valid_click { Some(t.visible_ids[target_idx].clone()) } else { None };
-                        (target_idx, clicked_id, t.visible_ids.len(), name.to_string())
+                    let click_to_fire = if let Some(Component::Tree(t)) = self.components.get(name)
+                    {
+                        t.click_to_fire
                     } else {
-                        (0, None, 0, String::new())
+                        false
                     };
+                    let (_target_idx, clicked_id, _visible_len, tree_name) =
+                        if let Some(Component::Tree(t)) = self.components.get(name) {
+                            // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
+                            let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
+                            let max_rows = inner_h as usize;
+                            let top_offset = match border {
+                                BorderStyle::None => 0,
+                                _ => 1,
+                            };
+                            // 【S6】v_scroll 用 per-sink 演示态（components 为不可变借用，&self 读安全）
+                            let old_v = self.tree_v_scroll_of(name).unwrap_or(0);
+                            // 【P8】基准行取本端生效选中（原读 t.selected_idx 全局字段）
+                            let (_, sel_idx_eff) = self.tree_selection_of(name);
+                            let scroll_offset = crate::ui::calc_scroll_offset(
+                                sel_idx_eff,
+                                t.visible_ids.len(),
+                                max_rows,
+                                old_v,
+                            );
+                            let target_idx = scroll_offset
+                                + mouse_event
+                                    .row
+                                    .saturating_sub(rect.start_row.saturating_add(top_offset))
+                                    as usize;
+                            let is_valid_click = target_idx < t.visible_ids.len();
+                            let clicked_id = if is_valid_click {
+                                Some(t.visible_ids[target_idx].clone())
+                            } else {
+                                None
+                            };
+                            (
+                                target_idx,
+                                clicked_id,
+                                t.visible_ids.len(),
+                                name.to_string(),
+                            )
+                        } else {
+                            (0, None, 0, String::new())
+                        };
 
                     match mouse_event.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
@@ -659,8 +836,11 @@ impl Engine {
                                 let now = std::time::Instant::now();
 
                                 // 【修复】增加面板校验，name 是 &String，要转成 &str 比较
-                                let same_pane = self.mouse.last_clicked_pane.as_deref() == Some(name.as_str());
-                                let is_double_click = self.mouse.last_click_time
+                                let same_pane =
+                                    self.mouse.last_clicked_pane.as_deref() == Some(name.as_str());
+                                let is_double_click = self
+                                    .mouse
+                                    .last_click_time
                                     .map_or(false, |t| now.duration_since(t).as_millis() < 300)
                                     && same_pane
                                     && self.mouse.last_clicked_id.as_deref() == Some(cid.as_str());
@@ -695,8 +875,12 @@ impl Engine {
                                 }
                             }
                         }
-                        MouseEventKind::ScrollUp => { self.scroll_target_up(sink, name, scroll_step as usize); }
-                        MouseEventKind::ScrollDown => { self.scroll_target_down(sink, name, scroll_step as usize); }
+                        MouseEventKind::ScrollUp => {
+                            self.scroll_target_up(sink, name, scroll_step as usize);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.scroll_target_down(sink, name, scroll_step as usize);
+                        }
                         MouseEventKind::Up(_) => {
                             self.drag.resize_target = None;
                             self.mark_dirty(&tree_name);
@@ -733,7 +917,9 @@ impl Engine {
                         && mouse_event.row < content_rect.start_row + content_rect.height;
 
                     // 检查 per-sink 内容是否为纯文本 (Sixel/Pixels 不允许拖拽)
-                    let is_text = self.sinks.get_active()
+                    let is_text = self
+                        .sinks
+                        .get_active()
                         .and_then(|pvs| pvs.view_data.get(name))
                         .map(|slot| matches!(slot.content, ViewContent::Text(_)))
                         .unwrap_or(false);
@@ -744,8 +930,12 @@ impl Engine {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 // 直接通过 sinks 获取当前投影的滚动偏移
                                 let pvs = self.sinks.get_active();
-                                let current_v = pvs.and_then(|p| p.view_scroll.get(name).copied()).unwrap_or(0);
-                                let current_h = pvs.and_then(|p| p.view_h_scroll.get(name).copied()).unwrap_or(0);
+                                let current_v = pvs
+                                    .and_then(|p| p.view_scroll.get(name).copied())
+                                    .unwrap_or(0);
+                                let current_h = pvs
+                                    .and_then(|p| p.view_h_scroll.get(name).copied())
+                                    .unwrap_or(0);
 
                                 self.drag.content_drag_view = Some(name.clone());
                                 self.drag.content_drag_start_col = mouse_event.column;
@@ -757,28 +947,51 @@ impl Engine {
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 if self.drag.content_drag_view.as_deref() == Some(name) {
                                     // 1. 计算鼠标移动的 Delta (行和列)
-                                    let delta_row = mouse_event.row as i32 - self.drag.content_drag_start_row as i32;
-                                    let delta_col = mouse_event.column as i32 - self.drag.content_drag_start_col as i32;
+                                    let delta_row = mouse_event.row as i32
+                                        - self.drag.content_drag_start_row as i32;
+                                    let delta_col = mouse_event.column as i32
+                                        - self.drag.content_drag_start_col as i32;
 
                                     // 2. 映射到滚动偏移 (向上/向左拖拽 = 增加 scroll offset)
-                                    let new_v = (self.drag.content_drag_start_v_scroll as i32 - delta_row).max(0) as usize;
-                                    let new_h = (self.drag.content_drag_start_h_scroll as i32 - delta_col).max(0) as usize;
+                                    let new_v = (self.drag.content_drag_start_v_scroll as i32
+                                        - delta_row)
+                                        .max(0)
+                                        as usize;
+                                    let new_h = (self.drag.content_drag_start_h_scroll as i32
+                                        - delta_col)
+                                        .max(0)
+                                        as usize;
 
                                     // 3. 获取当前投影状态和尺寸
                                     let pvs = self.sinks.get_active().unwrap();
-                                    let max_rows = pvs.view_rect.get(name).map(|(_, h)| *h as usize).unwrap_or(0);
-                                    let max_cols = pvs.view_rect.get(name).map(|(w, _)| *w as usize).unwrap_or(0);
+                                    let max_rows = pvs
+                                        .view_rect
+                                        .get(name)
+                                        .map(|(_, h)| *h as usize)
+                                        .unwrap_or(0);
+                                    let max_cols = pvs
+                                        .view_rect
+                                        .get(name)
+                                        .map(|(w, _)| *w as usize)
+                                        .unwrap_or(0);
 
                                     // 4. 垂直边界钳制 (按总行数计算)
-                                    let total_lines = pvs.view_data.get(name)
+                                    let total_lines = pvs
+                                        .view_data
+                                        .get(name)
                                         .map(|slot| match &slot.content {
-                                            crate::app::view::ViewContent::Text(text) => text.lines().count(),
+                                            crate::app::view::ViewContent::Text(text) => {
+                                                text.lines().count()
+                                            }
                                             _ => 1,
-                                        }).unwrap_or(1);
+                                        })
+                                        .unwrap_or(1);
                                     let max_v = total_lines.saturating_sub(max_rows);
 
                                     // 5. 水平边界钳制 (按缓存的最宽行计算，O(1) 零开销！)
-                                    let max_content_width = pvs.view_data.get(name)
+                                    let max_content_width = pvs
+                                        .view_data
+                                        .get(name)
                                         .map(|slot| slot.max_line_width)
                                         .unwrap_or(0);
                                     let max_h = max_content_width.saturating_sub(max_cols);
@@ -788,8 +1001,14 @@ impl Engine {
                                     let clamped_h = new_h.min(max_h);
 
                                     // 7. 写入 per-sink 演示态并标记脏区
-                                    self.sinks.active_pvs_mut().view_scroll.insert(name.clone(), clamped_v);
-                                    self.sinks.active_pvs_mut().view_h_scroll.insert(name.clone(), clamped_h);
+                                    self.sinks
+                                        .active_pvs_mut()
+                                        .view_scroll
+                                        .insert(name.clone(), clamped_v);
+                                    self.sinks
+                                        .active_pvs_mut()
+                                        .view_h_scroll
+                                        .insert(name.clone(), clamped_h);
                                     self.mark_dirty(name);
                                     return; // 拦截事件，阻止传递给其他逻辑
                                 }
@@ -800,8 +1019,12 @@ impl Engine {
 
                     // 原有的滚轮逻辑保持不变
                     match mouse_event.kind {
-                        MouseEventKind::ScrollUp => { self.scroll_target_up(sink, name, scroll_step as usize); }
-                        MouseEventKind::ScrollDown => { self.scroll_target_down(sink, name, scroll_step as usize); }
+                        MouseEventKind::ScrollUp => {
+                            self.scroll_target_up(sink, name, scroll_step as usize);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.scroll_target_down(sink, name, scroll_step as usize);
+                        }
                         _ => {}
                     }
                 }
@@ -821,14 +1044,20 @@ impl Engine {
         columns: u16,
         rows: u16,
     ) -> bool {
-        if layout_changed { return true; }
+        if layout_changed {
+            return true;
+        }
         for (rect, name, _, _) in sorted_rects.iter() {
-            let in_x = mouse_event.column >= rect.start_col && mouse_event.column < rect.start_col + rect.width;
-            let in_y = mouse_event.row >= rect.start_row && mouse_event.row < rect.start_row + rect.height;
+            let in_x = mouse_event.column >= rect.start_col
+                && mouse_event.column < rect.start_col + rect.width;
+            let in_y =
+                mouse_event.row >= rect.start_row && mouse_event.row < rect.start_row + rect.height;
 
             if in_x && in_y {
                 // 【修改】扩展免疫防线：StatusBar 和 开启了 no_hover 的组件均不抢夺焦点
-                if self.is_hover_immune(name) || self.is_unfocusable(name) { break; }
+                if self.is_hover_immune(name) || self.is_unfocusable(name) {
+                    break;
+                }
 
                 // 【P9】同点击路径：悬停夺焦是本端操作，写走 set_focus_for_active_sink，
                 // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）

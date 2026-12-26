@@ -1,10 +1,10 @@
 // src/exec/mod.rs
 
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 const MAX_LINE_CHARS: usize = 500;
 const MAX_TOTAL_BYTES: usize = 1024 * 1024 * 4;
@@ -13,7 +13,9 @@ const MAX_TOTAL_BYTES: usize = 1024 * 1024 * 4;
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL); }
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
     }
 }
 
@@ -33,7 +35,9 @@ pub fn replace_placeholders_in_args(
             }
         }
 
-        if res.contains(' ') && (arg.contains("{ids}") || arg.contains("{paths}") || arg.contains("{drag_paths}")) {
+        if res.contains(' ')
+            && (arg.contains("{ids}") || arg.contains("{paths}") || arg.contains("{drag_paths}"))
+        {
             full_args.extend(crate::config::split_args(&res));
         } else {
             full_args.push(res);
@@ -56,14 +60,15 @@ pub fn execute_command_shell(
 pub fn execute_command_args(
     cmd_args: &[String],
     max_lines: usize,
-    child_pid: Arc<Mutex<Option<u32>>>
+    child_pid: Arc<Mutex<Option<u32>>>,
 ) -> std::io::Result<(i32, Vec<u8>, bool)> {
     if cmd_args.is_empty() {
         return Ok((0, Vec::new(), false));
     }
 
     let mut command = Command::new(&cmd_args[0]);
-    command.args(&cmd_args[1..])
+    command
+        .args(&cmd_args[1..])
         .env("FORCE_COLOR", "1")
         .env("CLICOLOR_FORCE", "1")
         .stdin(Stdio::null())
@@ -86,7 +91,9 @@ pub fn execute_command_args(
             for line in reader.lines().flatten() {
                 stderr_buf.push_str(&line);
                 stderr_buf.push('\n');
-                if stderr_buf.len() > 8192 { break; }
+                if stderr_buf.len() > 8192 {
+                    break;
+                }
             }
         }
         stderr_buf
@@ -120,16 +127,24 @@ pub fn execute_command_args(
     let code = status.code().unwrap_or(-1);
 
     if code != 0 && stdout_buf.is_empty() && !stderr_buf.trim().is_empty() {
-        return Ok((code, format!("[ERR] {}\n", stderr_buf.trim()).into_bytes(), false));
+        return Ok((
+            code,
+            format!("[ERR] {}\n", stderr_buf.trim()).into_bytes(),
+            false,
+        ));
     }
 
     Ok((code, stdout_buf, is_graphic))
 }
 
 pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::Result<String> {
-    let Some(cmd) = hook_cmd else { return Ok(String::new()); };
+    let Some(cmd) = hook_cmd else {
+        return Ok(String::new());
+    };
     let cmd = cmd.trim();
-    if cmd.is_empty() { return Ok(String::new()); }
+    if cmd.is_empty() {
+        return Ok(String::new());
+    }
 
     let output = if is_shell {
         Command::new("sh")
@@ -140,7 +155,9 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::R
             .output()?
     } else {
         let parts = crate::config::split_args(cmd);
-        if parts.is_empty() { return Ok(String::new()); }
+        if parts.is_empty() {
+            return Ok(String::new());
+        }
         Command::new(&parts[0])
             .args(&parts[1..])
             .stdin(Stdio::null())
@@ -154,7 +171,11 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::R
         // （实测案例：脚本 dot-source _common.sh 时 `: > mark_pool` 落在被删目录上，
         //   dash 特殊内建重定向失败 → 整脚本 exit 2，stderr 第一行就写着病因）。
         // 状态栏空间有限：错误串整体截到 300 字符。
-        let mut msg = format!("reload-hook 退出码非零: {:?} (cmd: {})", output.status.code(), cmd);
+        let mut msg = format!(
+            "reload-hook 退出码非零: {:?} (cmd: {})",
+            output.status.code(),
+            cmd
+        );
         let err_tail: String = String::from_utf8_lossy(&output.stderr)
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -172,7 +193,9 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::R
         if msg.len() > 300 {
             // 状态栏一行放不下；按字符边界截，避免多字节中文被切出 panic
             let mut cut = 297;
-            while cut > 0 && !msg.is_char_boundary(cut) { cut -= 1; }
+            while cut > 0 && !msg.is_char_boundary(cut) {
+                cut -= 1;
+            }
             msg.truncate(cut);
             msg.push_str("...");
         }
@@ -184,13 +207,17 @@ pub fn execute_reload_hook(hook_cmd: Option<&str>, is_shell: bool) -> std::io::R
 
 /// 【P12a】extra_env：调用方按按键来源端注入的附加环境变量（如 STREE_CLIENT_KEY）。
 /// 空切片 = 与旧版逐位一致（不引入任何新环境变量）。
-pub fn execute_command_silent(cmd_args: &[String], extra_env: &[(&str, String)]) -> std::io::Result<i32> {
+pub fn execute_command_silent(
+    cmd_args: &[String],
+    extra_env: &[(&str, String)],
+) -> std::io::Result<i32> {
     if cmd_args.is_empty() {
         return Ok(0);
     }
 
     let mut command = Command::new(&cmd_args[0]);
-    command.args(&cmd_args[1..])
+    command
+        .args(&cmd_args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -220,17 +247,29 @@ fn parse_graphic_output(
     }
 
     if let Some(pos) = full_bytes.iter().position(|&b| b == b'\n') {
-        let graphic_bytes = full_bytes[pos+1..].to_vec();
+        let graphic_bytes = full_bytes[pos + 1..].to_vec();
 
         let mut filtered_bytes = Vec::with_capacity(graphic_bytes.len());
         let mut i = 0;
         while i < graphic_bytes.len() {
             // 【核心修复】过滤掉 OSC 序列 (\x1b] ... \x07 或 \x1b\\)，防止干扰终端状态 (如 foot 的光标位置)
-            if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b']' {
+            if graphic_bytes[i] == 0x1b
+                && i + 1 < graphic_bytes.len()
+                && graphic_bytes[i + 1] == b']'
+            {
                 i += 2;
                 while i < graphic_bytes.len() {
-                    if graphic_bytes[i] == 0x07 { i += 1; break; }
-                    if graphic_bytes[i] == 0x1b && i + 1 < graphic_bytes.len() && graphic_bytes[i+1] == b'\\' { i += 2; break; }
+                    if graphic_bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if graphic_bytes[i] == 0x1b
+                        && i + 1 < graphic_bytes.len()
+                        && graphic_bytes[i + 1] == b'\\'
+                    {
+                        i += 2;
+                        break;
+                    }
                     i += 1;
                 }
             } else {
@@ -288,7 +327,9 @@ fn parse_text_output(
     }
 
     if truncated_lines > 0 {
-        text_buf.push_str(&format!("\n... [stree: output truncated due to limits] ...\n"));
+        text_buf.push_str(&format!(
+            "\n... [stree: output truncated due to limits] ...\n"
+        ));
     }
     Ok(text_buf.into_bytes())
 }

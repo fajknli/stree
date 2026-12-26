@@ -1,16 +1,16 @@
 // src/layout/parser.rs
 
-use crate::{log_warn, log_error};
 use super::{
-    Anchor, BorderStyle, Coord, Direction, Layout, LayoutLayer, LayoutNode, WindowSize,
-    default_layout, generate_container_id_pub,
+    default_layout, generate_container_id_pub, Anchor, BorderStyle, Coord, Direction, Layout,
+    LayoutLayer, LayoutNode, WindowSize,
 };
+use crate::{log_error, log_warn};
 
 /// 解析百分比字符串为万分比 u16 (0-10000)
 fn parse_percent_to_mille(s: &str) -> Option<u16> {
     if let Some(dot) = s.find('.') {
         let int_part = s[..dot].parse::<u16>().unwrap_or(0);
-        let frac_part = &s[dot+1..];
+        let frac_part = &s[dot + 1..];
         // 取前两位小数，不足补0
         let mut chars = frac_part.chars();
         let c1 = chars.next().unwrap_or('0');
@@ -30,7 +30,9 @@ impl Layout {
             return default_layout();
         }
         if let Some(layer) = parse_anchored_layer(s, 0) {
-            return Layout { layers: vec![layer] };
+            return Layout {
+                layers: vec![layer],
+            };
         }
         match parse_node(s) {
             Some(node) => Layout {
@@ -60,7 +62,9 @@ pub fn parse_layouts(layout_args: &[String]) -> Layout {
     let mut layers = Vec::new();
     for (i, arg) in layout_args.iter().enumerate() {
         let s = arg.trim();
-        if s.is_empty() { continue; }
+        if s.is_empty() {
+            continue;
+        }
         if let Some(mut layer) = parse_anchored_layer(s, i) {
             layer.z_index = i;
             layers.push(layer);
@@ -129,7 +133,10 @@ fn parse_anchored_layer(s: &str, z_index: usize) -> Option<LayoutLayer> {
 
 fn parse_coord_value(s: &str) -> Option<Coord> {
     if let Some(pct_str) = s.strip_suffix('%') {
-        pct_str.parse::<u16>().ok().map(|v| Coord::Percent(v.min(100)))
+        pct_str
+            .parse::<u16>()
+            .ok()
+            .map(|v| Coord::Percent(v.min(100)))
     } else {
         s.parse::<u16>().ok().map(Coord::Pixels)
     }
@@ -290,7 +297,7 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
         let sz = if let Some(comma_pos) = size_str.find(',') {
             // 优先处理包含逗号的二维尺寸
             let w_str = size_str[..comma_pos].trim();
-            let h_str = size_str[comma_pos+1..].trim();
+            let h_str = size_str[comma_pos + 1..].trim();
             if let (Some(w_pct), Some(h_pct)) = (w_str.strip_suffix('%'), h_str.strip_suffix('%')) {
                 match (parse_percent_to_mille(w_pct), parse_percent_to_mille(h_pct)) {
                     (Some(w), Some(h)) => Some(WindowSize::Percent2D(w, h)),
@@ -363,20 +370,32 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
         let n = rest_after_border[colon_pos + 1..].trim().to_string();
         // 【还债】窗口名吞嵌套语法的静默降级：名字里出现布局语法字符
         // （括号/逗号/未闭合容器）几乎必然是写错了，明确报错而不是吞成窗口名。
-        if n.contains('(') || n.contains('[') || n.contains(')') || n.contains(']') || n.contains(',') {
-            log_error!("窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'", n, s);
+        if n.contains('(')
+            || n.contains('[')
+            || n.contains(')')
+            || n.contains(']')
+            || n.contains(',')
+        {
+            log_error!(
+                "窗口名 '{}' 含布局语法字符，疑似表达式未闭合或嵌套写法错误: '{}'",
+                n,
+                s
+            );
             return None;
         }
         n
     } else {
-        format!("area_{}", match &size {
-            Some(WindowSize::Percent(p)) => format!("{}pct", p),
-            Some(WindowSize::Absolute(n)) => format!("{}abs", n),
-            Some(WindowSize::Absolute2D(w, h)) => format!("{}x{}", w, h),
-            Some(WindowSize::Percent2D(w, h)) => format!("{}x{}pct", w, h),
-            Some(WindowSize::Auto(n)) => format!("auto_{}", n), // 【修复】补全 Auto 的分支
-            None => "unnamed".to_string(),
-        })
+        format!(
+            "area_{}",
+            match &size {
+                Some(WindowSize::Percent(p)) => format!("{}pct", p),
+                Some(WindowSize::Absolute(n)) => format!("{}abs", n),
+                Some(WindowSize::Absolute2D(w, h)) => format!("{}x{}", w, h),
+                Some(WindowSize::Percent2D(w, h)) => format!("{}x{}pct", w, h),
+                Some(WindowSize::Auto(n)) => format!("auto_{}", n), // 【修复】补全 Auto 的分支
+                None => "unnamed".to_string(),
+            }
+        )
     };
 
     if name.is_empty() {
@@ -384,7 +403,13 @@ fn parse_window(s: &str) -> Option<LayoutNode> {
         return None;
     }
 
-    Some(LayoutNode::Window { name, size, border, border_chars: None, draggable })
+    Some(LayoutNode::Window {
+        name,
+        size,
+        border,
+        border_chars: None,
+        draggable,
+    })
 }
 
 /// 向后兼容的单字符串解析入口
@@ -395,12 +420,17 @@ pub fn parse_layout(s: &str) -> Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{calc_window_rects};
+    use crate::layout::calc_window_rects;
 
     #[test]
     fn test_parse_percentage() {
         let node = parse_window("area(50%):Main").unwrap();
-        if let LayoutNode::Window { size, draggable: false, .. } = node {
+        if let LayoutNode::Window {
+            size,
+            draggable: false,
+            ..
+        } = node
+        {
             assert_eq!(size, Some(WindowSize::Percent(5000))); // 50% -> 5000
         } else {
             panic!("Expected Window node");
@@ -410,7 +440,12 @@ mod tests {
     #[test]
     fn test_parse_absolute() {
         let node = parse_window("area(3):Status").unwrap();
-        if let LayoutNode::Window { size, draggable: false, .. } = node {
+        if let LayoutNode::Window {
+            size,
+            draggable: false,
+            ..
+        } = node
+        {
             assert_eq!(size, Some(WindowSize::Absolute(3)));
         } else {
             panic!("Expected Window node");
@@ -420,7 +455,12 @@ mod tests {
     #[test]
     fn test_parse_border_none() {
         let node = parse_window("area(1)[none]:Status").unwrap();
-        if let LayoutNode::Window { border, draggable: false, .. } = node {
+        if let LayoutNode::Window {
+            border,
+            draggable: false,
+            ..
+        } = node
+        {
             assert_eq!(border, BorderStyle::None);
         } else {
             panic!("Expected Window node");
@@ -431,7 +471,14 @@ mod tests {
     fn test_flexbox_remainder_handling() {
         let layout_str = "horizontal(area(33%)[none]:A, area(33%)[none]:B, area(33%)[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
+        let rects = calc_window_rects(
+            &layout.layers,
+            100,
+            10,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            true,
+        );
 
         assert_eq!(rects.len(), 3);
 
@@ -448,7 +495,14 @@ mod tests {
     fn test_undeclared_nodes_share_remaining() {
         let layout_str = "horizontal(area(50%)[none]:A, area[none]:B, area[none]:C)";
         let layout = Layout::parse(layout_str);
-        let rects = calc_window_rects(&layout.layers, 100, 10, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
+        let rects = calc_window_rects(
+            &layout.layers,
+            100,
+            10,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            true,
+        );
 
         assert_eq!(rects.len(), 3);
         assert_eq!(rects[0].0.width, 50);
@@ -478,10 +532,20 @@ mod tests {
         let layout = parse_layouts(&layouts);
         assert_eq!(layout.layers.len(), 2);
 
-        let rects = calc_window_rects(&layout.layers, 100, 50, &std::collections::HashMap::new(), &std::collections::HashMap::new(), true);
+        let rects = calc_window_rects(
+            &layout.layers,
+            100,
+            50,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            true,
+        );
         assert_eq!(rects.len(), 3);
 
-        let popup = rects.iter().find(|(_, name, _, _)| name == "Popup").unwrap();
+        let popup = rects
+            .iter()
+            .find(|(_, name, _, _)| name == "Popup")
+            .unwrap();
         assert_eq!(popup.0.start_col, 10);
         assert_eq!(popup.0.start_row, 5);
         assert_eq!(popup.0.width, 20);

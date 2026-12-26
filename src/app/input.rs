@@ -41,7 +41,12 @@ impl InputState {
 
     pub fn insert_char(&mut self, c: char) {
         let char_pos = self.cursor;
-        let byte_pos: usize = self.buffer.chars().take(char_pos).map(|ch| ch.len_utf8()).sum();
+        let byte_pos: usize = self
+            .buffer
+            .chars()
+            .take(char_pos)
+            .map(|ch| ch.len_utf8())
+            .sum();
         self.buffer.insert(byte_pos, c);
         self.cursor += 1;
     }
@@ -49,19 +54,39 @@ impl InputState {
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             self.cursor -= 1;
-            let byte_pos: usize = self.buffer.chars().take(self.cursor).map(|ch| ch.len_utf8()).sum();
-            let next_byte_pos = byte_pos + self.buffer[byte_pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            let byte_pos: usize = self
+                .buffer
+                .chars()
+                .take(self.cursor)
+                .map(|ch| ch.len_utf8())
+                .sum();
+            let next_byte_pos = byte_pos
+                + self.buffer[byte_pos..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(0);
             self.buffer.replace_range(byte_pos..next_byte_pos, "");
         }
     }
 
-    pub fn move_left(&mut self) { if self.cursor > 0 { self.cursor -= 1; } }
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
     pub fn move_right(&mut self) {
         let char_count = self.buffer.chars().count();
-        if self.cursor < char_count { self.cursor += 1; }
+        if self.cursor < char_count {
+            self.cursor += 1;
+        }
     }
-    pub fn move_home(&mut self) { self.cursor = 0; }
-    pub fn move_end(&mut self) { self.cursor = self.buffer.chars().count(); }
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+    pub fn move_end(&mut self) {
+        self.cursor = self.buffer.chars().count();
+    }
 
     pub fn clear(&mut self) {
         self.buffer.clear();
@@ -80,7 +105,12 @@ impl InputState {
 
     // 删除从光标到行尾的内容
     pub fn kill_to_end(&mut self) {
-        let byte_pos: usize = self.buffer.chars().take(self.cursor).map(|ch| ch.len_utf8()).sum();
+        let byte_pos: usize = self
+            .buffer
+            .chars()
+            .take(self.cursor)
+            .map(|ch| ch.len_utf8())
+            .sum();
         self.buffer.truncate(byte_pos);
     }
 
@@ -89,21 +119,31 @@ impl InputState {
         let chars: Vec<char> = self.buffer.chars().collect();
         let mut i = self.cursor;
         // 先跳过当前单词的剩余部分
-        while i < chars.len() && !chars[i].is_whitespace() { i += 1; }
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
         // 再跳过中间的空格
-        while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
         self.cursor = i;
     }
 
     // 向后跳一个单词 (Alt+b)
     pub fn move_word_backward(&mut self) {
         let chars: Vec<char> = self.buffer.chars().collect();
-        if self.cursor == 0 { return; }
+        if self.cursor == 0 {
+            return;
+        }
         let mut i = self.cursor - 1;
         // 先跳过光标前面的空格
-        while i > 0 && chars[i].is_whitespace() { i -= 1; }
+        while i > 0 && chars[i].is_whitespace() {
+            i -= 1;
+        }
         // 再跳过当前单词
-        while i > 0 && !chars[i-1].is_whitespace() { i -= 1; }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
         // 如果停在0且chars[0]不是空格，说明到头了
         if i == 0 && !chars[0].is_whitespace() {
             self.cursor = 0;

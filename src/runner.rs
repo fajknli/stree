@@ -1,7 +1,11 @@
 // src/runner.rs
 
 use crate::app::Engine;
-use crossterm::{terminal, ExecutableCommand, cursor, event::{EnableMouseCapture, DisableMouseCapture}};
+use crossterm::{
+    cursor,
+    event::{DisableMouseCapture, EnableMouseCapture},
+    terminal, ExecutableCommand,
+};
 use std::io::{stdout, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -48,7 +52,8 @@ pub fn execute_binding(
             }
 
             // 2. 处理命令主体：确保每个参数都被正确引用，防止空格导致参数错位
-            let cmd_body = full_cmd_args.iter()
+            let cmd_body = full_cmd_args
+                .iter()
                 .map(|a| shell_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -77,8 +82,7 @@ pub fn execute_binding(
         // 也能拿到 STREE_CLIENT_KEY）；无身份（前台/void）→ 空切片，环境与旧版逐位一致。
         let status = {
             let mut cmd = Command::new(&full_cmd_args[0]);
-            cmd.args(&full_cmd_args[1..])
-                .stdin(Stdio::null());
+            cmd.args(&full_cmd_args[1..]).stdin(Stdio::null());
             for (k, v) in engine.client_key_env_of(origin) {
                 cmd.env(k, v);
             }
@@ -88,7 +92,10 @@ pub fn execute_binding(
         match status {
             Ok(s) => {
                 if !s.success() {
-                    engine.last_error = Some(format!("Command exited with code {}", s.code().unwrap_or(-1)));
+                    engine.last_error = Some(format!(
+                        "Command exited with code {}",
+                        s.code().unwrap_or(-1)
+                    ));
                 }
             }
             Err(e) => {
@@ -159,7 +166,10 @@ pub fn execute_binding(
         match status {
             Ok(s) => {
                 if !s.success() {
-                    engine.last_error = Some(format!("Command exited with code {}", s.code().unwrap_or(-1)));
+                    engine.last_error = Some(format!(
+                        "Command exited with code {}",
+                        s.code().unwrap_or(-1)
+                    ));
                 }
             }
             Err(e) => {

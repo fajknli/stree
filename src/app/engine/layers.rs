@@ -19,9 +19,9 @@
 // 搬运时保持先后顺序。
 // ============================================================================
 
-use crate::app::{Engine, Focus};
 use crate::app::engine::layout::LayoutEngine;
 use crate::app::engine::write::{BroadcastScope, FocusIntent};
+use crate::app::{Engine, Focus};
 
 impl Engine {
     // 【新增】提取的统一图层应用逻辑
@@ -32,7 +32,9 @@ impl Engine {
         // 图层切换无事件 origin：切前快照读活动端生效焦点（切换后用于比对/恢复）。
         let prev_focus = self.focused_view_of(self.sinks.active);
         let layer = &mut self.layout.layout_layers[layer_idx];
-        if layer.visible == visible { return; }
+        if layer.visible == visible {
+            return;
+        }
         layer.visible = visible;
 
         if visible {
@@ -46,14 +48,20 @@ impl Engine {
             }
         } else {
             if let Focus::Component(curr_name) = &self.focus.current.clone() {
-                let layer_contains_curr = LayoutEngine::layout_contains_window(&self.layout.layout_layers[layer_idx], curr_name);
+                let layer_contains_curr = LayoutEngine::layout_contains_window(
+                    &self.layout.layout_layers[layer_idx],
+                    curr_name,
+                );
                 if layer_contains_curr {
                     let mut restored = false;
                     // 【focus-fix】优先恢复本端开层前的生效焦点 (仍可见才恢复);
                     // 全局 focus_history 是 operator 层的, TAB 只写本端覆盖层,
                     // 从它弹出来的是 TAB 之前的旧窗口。
                     if let Some(prev) = self.overlay_return_focus.remove(&self.sinks.active) {
-                        let still_visible = self.layout.layout_layers.iter().any(|l| l.visible && LayoutEngine::layout_contains_window(l, &prev));
+                        let still_visible =
+                            self.layout.layout_layers.iter().any(|l| {
+                                l.visible && LayoutEngine::layout_contains_window(l, &prev)
+                            });
                         if still_visible {
                             // 与下方同款走 set_focus: operator 级恢复, 清本端覆盖层
                             self.set_focus(&prev);
@@ -62,7 +70,9 @@ impl Engine {
                     }
                     if !restored {
                         while let Some(prev_name) = self.focus_history.pop() {
-                            let is_visible = self.layout.layout_layers.iter().any(|l| l.visible && LayoutEngine::layout_contains_window(l, &prev_name));
+                            let is_visible = self.layout.layout_layers.iter().any(|l| {
+                                l.visible && LayoutEngine::layout_contains_window(l, &prev_name)
+                            });
                             if is_visible {
                                 // 【P9】走 set_focus（与 783/801 同款）：恢复属 operator 级结构变更，
                                 // 直写全局字段会留下各端覆盖层（恢复后本端还盯着旧窗）
@@ -83,7 +93,9 @@ impl Engine {
 
         // 【附录 B 的 F6】布局变化后的焦点校验：各端覆盖若已不在任何可见层里，回到全局焦点。
         // 上面的恢复逻辑只处理全局焦点；其他端的覆盖可能仍指向刚被隐藏的层。
-        self.apply_focus(FocusIntent::Revalidate { scope: BroadcastScope::All });
+        self.apply_focus(FocusIntent::Revalidate {
+            scope: BroadcastScope::All,
+        });
 
         self.mark_all_dirty();
         self.needs_relayout = true;
@@ -99,7 +111,9 @@ impl Engine {
         }
         if found_idx.is_none() {
             if let Ok(idx) = name.parse::<usize>() {
-                if idx < self.layout.layout_layers.len() { found_idx = Some(idx); }
+                if idx < self.layout.layout_layers.len() {
+                    found_idx = Some(idx);
+                }
             }
         }
         if let Some(idx) = found_idx {
@@ -110,11 +124,17 @@ impl Engine {
 
     /// 图层或窗口名（也接受图层序号）对应的图层下标；找不到返回 None。
     pub(in crate::app) fn layer_index_of(&self, name: &str) -> Option<usize> {
-        let found = self.layout.layout_layers.iter()
+        let found = self
+            .layout
+            .layout_layers
+            .iter()
             .position(|layer| LayoutEngine::layout_contains_window(layer, name));
         match found {
             Some(idx) => Some(idx),
-            None => name.parse::<usize>().ok().filter(|idx| *idx < self.layout.layout_layers.len()),
+            None => name
+                .parse::<usize>()
+                .ok()
+                .filter(|idx| *idx < self.layout.layout_layers.len()),
         }
     }
 

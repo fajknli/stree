@@ -108,11 +108,19 @@ impl TreePartition {
     /// id 在分区数据集 → 选中该 id（可见跟行 / 不可见 idx 原地）；不在 → 回退可见项。
     pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
         if self.dataset.entity_map.contains_key(id) {
-            let idx = self.visible_ids.iter().position(|v| v == id).unwrap_or(cur_idx);
+            let idx = self
+                .visible_ids
+                .iter()
+                .position(|v| v == id)
+                .unwrap_or(cur_idx);
             (Some(id.to_string()), idx)
         } else {
             let new_len = self.visible_ids.len();
-            let idx = if cur_idx >= new_len && new_len > 0 { new_len - 1 } else { cur_idx };
+            let idx = if cur_idx >= new_len && new_len > 0 {
+                new_len - 1
+            } else {
+                cur_idx
+            };
             (self.visible_ids.get(idx).cloned(), idx)
         }
     }
@@ -135,15 +143,15 @@ pub struct TreeState {
     pub source_cmd: Option<String>,
     pub shell: bool,
     pub relations_path: Option<String>,
-    pub click_to_fire: bool,   // click: 前缀
-    pub focus_to_fire: bool,   // focus: 前缀
+    pub click_to_fire: bool,          // click: 前缀
+    pub focus_to_fire: bool,          // focus: 前缀
     pub search_query: Option<String>, // 搜索状态
     pub h_scroll: usize,
     // 【S6】v_scroll 已迁 Engine.sink_view_states（每投影视图状态）；渲染只读，回写收口
     // 在 recalc_tree_scroll / scroll_half_page（均走当前活动投影的 context）。
     pub title_override: Option<String>, // 动态边框标题
-    pub no_hover: bool, // 免疫鼠标悬停夺焦
-    pub no_focus: bool, // 【新增】完全不可聚焦
+    pub no_hover: bool,                 // 免疫鼠标悬停夺焦
+    pub no_focus: bool,                 // 【新增】完全不可聚焦
     pub search_scope: String,
     pub keymap: String,
 }
@@ -220,12 +228,20 @@ impl TreeState {
     /// 返回 (新选中 id, 新 idx)。Engine 层 per-sink 导航与全局 select_id 共用本契约。
     pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
         if self.dataset.entity_map.contains_key(id) {
-            let idx = self.visible_ids.iter().position(|v| v == id).unwrap_or(cur_idx);
+            let idx = self
+                .visible_ids
+                .iter()
+                .position(|v| v == id)
+                .unwrap_or(cur_idx);
             (Some(id.to_string()), idx)
         } else {
             // 【修复 Bug #12】契约延续：不存在/不可见时不强行跳第一项
             let new_len = self.visible_ids.len();
-            let idx = if cur_idx >= new_len && new_len > 0 { new_len - 1 } else { cur_idx };
+            let idx = if cur_idx >= new_len && new_len > 0 {
+                new_len - 1
+            } else {
+                cur_idx
+            };
             (self.visible_ids.get(idx).cloned(), idx)
         }
     }
@@ -270,7 +286,9 @@ mod tests {
             path: "/root.md".into(),
             tags: "live".into(),
         });
-        dataset.entity_map.insert("U-01".into(), dataset.entities[0].clone());
+        dataset
+            .entity_map
+            .insert("U-01".into(), dataset.entities[0].clone());
 
         let root_tree = vec![TreeNode::new(dataset.entities[0].clone(), 0)];
 

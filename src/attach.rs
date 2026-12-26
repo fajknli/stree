@@ -26,13 +26,15 @@
 // - CURR/PREV buffer 尺寸不符时自动重建（ui/mod.rs L81/L168）：投影 resize 后布局/缓冲自愈。
 
 use crate::log_warn;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind, MouseButton, EnableMouseCapture, DisableMouseCapture};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::{cursor, terminal, ExecutableCommand};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::time::Duration;
 use std::sync::mpsc;
-
+use std::time::Duration;
 
 use crate::ui::RenderSink; // 【2a 步骤 4b】发送侧光标状态随 sink（last_sent_show）
 
@@ -40,17 +42,17 @@ pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_TYPE_FULL: u8 = 1;
 pub const FRAME_TYPE_DIFF: u8 = 2;
 pub const FRAME_TYPE_REJECT: u8 = 3; // 拒绝新投影：payload = 原因文本，客户端显示后干净退出
-pub const FRAME_TYPE_RUN: u8 = 4;    // 【P10/E】交互命令下发：payload = 命令串，客户端本地挂起 TUI 执行
+pub const FRAME_TYPE_RUN: u8 = 4; // 【P10/E】交互命令下发：payload = 命令串，客户端本地挂起 TUI 执行
 
 const UP_TYPE_KEY: u8 = 1;
 const UP_TYPE_RESIZE: u8 = 2;
 const UP_TYPE_SYNC: u8 = 3; // 客户端检测到断号/换 epoch 时请求全量重同步
 const UP_TYPE_MOUSE: u8 = 4; // 【P4→P11】鼠标上行：Down/Drag/Up/垂直滚轮 + Moved 悬停（跨格节流）
 const UP_TYPE_EXECDONE: u8 = 5; // 【P10/E】客户端本地交互命令执行完毕回执（无载荷）
-// 【P12a】客户端身份上行：[6][len u16 LE][client_key UTF-8]。客户端连接后首条消息发送；
-// daemon 登记sid ↔ client_key 映射 —— per-sink 持久分区（cwd 等）以 client_key 为键，
-// 重连换 sid 不失忆。旧客户端不发此消息（daemon 按 None 兜底）；旧 daemon 未知类型
-// 逐字节自愈丢弃，紧随其后的真实 Resize 会校正任何误解析。
+                                // 【P12a】客户端身份上行：[6][len u16 LE][client_key UTF-8]。客户端连接后首条消息发送；
+                                // daemon 登记sid ↔ client_key 映射 —— per-sink 持久分区（cwd 等）以 client_key 为键，
+                                // 重连换 sid 不失忆。旧客户端不发此消息（daemon 按 None 兜底）；旧 daemon 未知类型
+                                // 逐字节自愈丢弃，紧随其后的真实 Resize 会校正任何误解析。
 const UP_TYPE_HELLO: u8 = 6;
 const MAX_CLIENT_KEY_LEN: usize = 64;
 
@@ -139,7 +141,12 @@ fn decode_key(payload: &[u8]) -> Option<KeyEvent> {
         n @ 16..=27 => KeyCode::F(n - 15),
         _ => return None,
     };
-    Some(KeyEvent { code, modifiers, kind, state: KeyEventState::NONE })
+    Some(KeyEvent {
+        code,
+        modifiers,
+        kind,
+        state: KeyEventState::NONE,
+    })
 }
 
 fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
@@ -200,7 +207,12 @@ fn decode_mouse(payload: &[u8]) -> Option<MouseEvent> {
     };
     let column = u16::from_le_bytes([payload[2], payload[3]]);
     let row = u16::from_le_bytes([payload[4], payload[5]]);
-    Some(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+    Some(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
 }
 
 // ============================================================
@@ -211,11 +223,11 @@ fn decode_mouse(payload: &[u8]) -> Option<MouseEvent> {
 pub struct ClientSession {
     pub sink_id: u64,
     stream: UnixStream,
-    read_acc: Vec<u8>,   // 上行字节累积器（非阻塞读 → 按消息切）
-    epoch: u32,          // 沿用 v1：每次新投影接入 +1（首个接入 = 1）
-    seq: u32,            // 本 epoch 内帧序号
-    pending_full: bool,  // 新投影 / @sync → 下一帧标 Full
-    pub cols: u16,       // 该端上报尺寸（首帧 Resize 上报前默认 80x24）
+    read_acc: Vec<u8>,  // 上行字节累积器（非阻塞读 → 按消息切）
+    epoch: u32,         // 沿用 v1：每次新投影接入 +1（首个接入 = 1）
+    seq: u32,           // 本 epoch 内帧序号
+    pending_full: bool, // 新投影 / @sync → 下一帧标 Full
+    pub cols: u16,      // 该端上报尺寸（首帧 Resize 上报前默认 80x24）
     pub rows: u16,
     pub client_key: Option<String>, // 【P12a】该端稳定身份（HELLO 上行登记；旧客户端 = None）
 
@@ -255,7 +267,12 @@ pub struct AttachServer {
 fn write_all_nonblocking(stream: &mut UnixStream, mut data: &[u8]) -> std::io::Result<()> {
     while !data.is_empty() {
         match stream.write(data) {
-            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ))
+            }
             Ok(n) => data = &data[n..],
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // 内核缓冲区满，让出 CPU，1ms 后重试。
@@ -299,7 +316,10 @@ impl AttachServer {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     if self.clients.len() >= Self::MAX_SINKS {
-                        let payload = format!("too many attached projections (max {}); detach one first", Self::MAX_SINKS);
+                        let payload = format!(
+                            "too many attached projections (max {}); detach one first",
+                            Self::MAX_SINKS
+                        );
                         let mut frame = Vec::with_capacity(14 + payload.len());
                         frame.push(FRAME_VERSION);
                         frame.push(FRAME_TYPE_REJECT);
@@ -322,8 +342,11 @@ impl AttachServer {
 
                     // In src/attach.rs, inside accept_pending
 
-                    let (tx, rx): (mpsc::SyncSender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) = mpsc::sync_channel(10);
-                    let stream_clone = stream.try_clone().expect("Failed to clone stream for writer");
+                    let (tx, rx): (mpsc::SyncSender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+                        mpsc::sync_channel(10);
+                    let stream_clone = stream
+                        .try_clone()
+                        .expect("Failed to clone stream for writer");
 
                     // Spawn dedicated write thread
                     let handle = std::thread::spawn(move || {
@@ -337,19 +360,22 @@ impl AttachServer {
                         }
                     });
 
-                    self.clients.insert(id, ClientSession {
-                        sink_id: id,
-                        stream,
-                        read_acc: Vec::new(),
-                        epoch,
-                        seq: 0,
-                        pending_full: true,
-                        cols: 80,
-                        rows: 24,
-                        client_key: None,
-                        tx, // 这里现在会匹配 SyncSender<Vec<u8>>
-                        write_thread: Some(handle),
-                    });
+                    self.clients.insert(
+                        id,
+                        ClientSession {
+                            sink_id: id,
+                            stream,
+                            read_acc: Vec::new(),
+                            epoch,
+                            seq: 0,
+                            pending_full: true,
+                            cols: 80,
+                            rows: 24,
+                            client_key: None,
+                            tx, // 这里现在会匹配 SyncSender<Vec<u8>>
+                            write_thread: Some(handle),
+                        },
+                    );
                     // 【4b】新终端光标状态未知，随 sink 复位 —— BasicSink::default() 的
                     // last_sent_show 本就是 false（调用方建 sink 时天然满足）
                     new_ids.push(id);
@@ -369,15 +395,23 @@ impl AttachServer {
         for id in ids {
             let mut died = false;
             {
-                let Some(sess) = self.clients.get_mut(&id) else { continue };
+                let Some(sess) = self.clients.get_mut(&id) else {
+                    continue;
+                };
                 let mut tmp = [0u8; 4096];
                 loop {
                     match sess.stream.read(&mut tmp) {
-                        Ok(0) => { died = true; break; }
+                        Ok(0) => {
+                            died = true;
+                            break;
+                        }
                         Ok(n) => sess.read_acc.extend_from_slice(&tmp[..n]),
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => { died = true; break; }
+                        Err(_) => {
+                            died = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -385,7 +419,9 @@ impl AttachServer {
                 dead.push(id);
                 continue;
             }
-            let Some(sess) = self.clients.get_mut(&id) else { continue };
+            let Some(sess) = self.clients.get_mut(&id) else {
+                continue;
+            };
             let mut consumed = 0usize;
             while sess.read_acc.len() - consumed >= 1 {
                 let t = sess.read_acc[consumed];
@@ -399,7 +435,9 @@ impl AttachServer {
                         if sess.read_acc.len() - consumed < msg_len {
                             break;
                         }
-                        if let Some(k) = decode_key(&sess.read_acc[consumed + 1..consumed + msg_len]) {
+                        if let Some(k) =
+                            decode_key(&sess.read_acc[consumed + 1..consumed + msg_len])
+                        {
                             events.push(UpEvent::Upstream(id, UpMsg::Key(k)));
                         }
                         consumed += msg_len;
@@ -408,8 +446,14 @@ impl AttachServer {
                         if sess.read_acc.len() - consumed < 5 {
                             break;
                         }
-                        let cols = u16::from_le_bytes([sess.read_acc[consumed + 1], sess.read_acc[consumed + 2]]);
-                        let rows = u16::from_le_bytes([sess.read_acc[consumed + 3], sess.read_acc[consumed + 4]]);
+                        let cols = u16::from_le_bytes([
+                            sess.read_acc[consumed + 1],
+                            sess.read_acc[consumed + 2],
+                        ]);
+                        let rows = u16::from_le_bytes([
+                            sess.read_acc[consumed + 3],
+                            sess.read_acc[consumed + 4],
+                        ]);
                         sess.cols = cols;
                         sess.rows = rows;
                         events.push(UpEvent::Upstream(id, UpMsg::Resize(cols, rows)));
@@ -480,12 +524,14 @@ impl AttachServer {
         events
     }
 
-
     /// 【@sync】该端是否有挂起的"需要全量帧"请求（不清标记）。
     /// 调用方（run_daemon_loop 逐 sink 段）据此在渲染前置 engine.needs_relayout，
     /// 让 render_all 走 force_full 产出整屏字节；标记本身仍由 send_frame 消费以贴 FULL 标签。
     pub fn needs_full(&self, sink_id: u64) -> bool {
-        self.clients.get(&sink_id).map(|s| s.pending_full).unwrap_or(false)
+        self.clients
+            .get(&sink_id)
+            .map(|s| s.pending_full)
+            .unwrap_or(false)
     }
 
     /// 该端当前上报尺寸（首帧 Resize 上报前为默认 80x24）。
@@ -496,7 +542,9 @@ impl AttachServer {
     /// 【P10/E】RUN 帧下发：attach 键触发的非静默绑定 → 来源端本地交互执行。
     /// 控制帧不占 seq（客户端在序号检查前消费）；客户端退出后回执 UP_TYPE_EXECDONE。
     pub fn send_run_frame(&mut self, sink_id: u64, cmd: &str) -> bool {
-        let Some(sess) = self.clients.get_mut(&sink_id) else { return false };
+        let Some(sess) = self.clients.get_mut(&sink_id) else {
+            return false;
+        };
         let payload = cmd.as_bytes();
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(FRAME_VERSION);
@@ -550,7 +598,11 @@ impl AttachServer {
             return; // 空转帧过滤
         }
 
-        let frame_type = if sess.pending_full { FRAME_TYPE_FULL } else { FRAME_TYPE_DIFF };
+        let frame_type = if sess.pending_full {
+            FRAME_TYPE_FULL
+        } else {
+            FRAME_TYPE_DIFF
+        };
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(FRAME_VERSION);
         frame.push(frame_type);
@@ -580,8 +632,12 @@ impl AttachServer {
             }
         }
 
-        sink.set_last_sent_show(payload.len() >= CURSOR_SHOW_SEQ.len()
-            && payload.windows(CURSOR_SHOW_SEQ.len()).any(|w| w == CURSOR_SHOW_SEQ));
+        sink.set_last_sent_show(
+            payload.len() >= CURSOR_SHOW_SEQ.len()
+                && payload
+                    .windows(CURSOR_SHOW_SEQ.len())
+                    .any(|w| w == CURSOR_SHOW_SEQ),
+        );
     }
 
     /// 【语义修正 v2.1】指定投影请求退出（__EXIT__）：只断开该端，其余会话与监听不受扰；
@@ -594,7 +650,8 @@ impl AttachServer {
     }
 
     pub fn cleanup(&mut self) {
-        for (_, s) in std::mem::take(&mut self.clients) { // 移除了 mut
+        for (_, s) in std::mem::take(&mut self.clients) {
+            // 移除了 mut
             let _ = s.stream.shutdown(std::net::Shutdown::Both);
             // Drop the sender to close the channel, then join the thread
             drop(s.tx);
@@ -610,7 +667,6 @@ impl AttachServer {
 // 投影客户端（stree attach <key>）
 // ============================================================
 
-
 /// 【P12a】HELLO 上行编码：[6][len u16 LE][client_key UTF-8]。
 fn encode_hello(key: &str) -> Vec<u8> {
     let mut buf = Vec::with_capacity(3 + key.len());
@@ -620,12 +676,20 @@ fn encode_hello(key: &str) -> Vec<u8> {
     buf
 }
 
-pub fn run_attach_client(key: &str, session_name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_attach_client(
+    key: &str,
+    session_name: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let entry = crate::registry::lookup_alive(key)?.ok_or_else(|| {
-        format!("[stree-attach] no alive daemon with key '{}'. Run 'stree ls'.", key)
+        format!(
+            "[stree-attach] no alive daemon with key '{}'. Run 'stree ls'.",
+            key
+        )
     })?;
     if entry.attach_sock.is_empty() {
-        return Err("[stree-attach] daemon 未开放 attach socket（旧版 daemon？请重启 daemon）".into());
+        return Err(
+            "[stree-attach] daemon 未开放 attach socket（旧版 daemon？请重启 daemon）".into(),
+        );
     }
 
     let stream = UnixStream::connect(&entry.attach_sock)?;
@@ -636,7 +700,11 @@ pub fn run_attach_client(key: &str, session_name: Option<&str>) -> Result<(), Bo
     // 3. 默认：每次生成全新随机 key (完全独立，杜绝状态污染)
     let client_key = session_name
         .map(|s| s.to_string())
-        .or_else(|| std::env::var("STREE_CLIENT_KEY").ok().filter(|k| !k.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("STREE_CLIENT_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+        })
         .unwrap_or_else(|| {
             format!(
                 "c-{:016x}-{:x}",
@@ -654,9 +722,13 @@ pub fn run_attach_client(key: &str, session_name: Option<&str>) -> Result<(), Bo
     // (注：随机生成的 key 仅含 a-z, 0-9, '-'，天然通过此校验)
     if client_key.is_empty()
         || client_key.len() > 64
-        || !client_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || !client_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err("[stree-attach] --session/STREE_CLIENT_KEY 仅允许 a-zA-Z0-9_-，长度 1-64".into());
+        return Err(
+            "[stree-attach] --session/STREE_CLIENT_KEY 仅允许 a-zA-Z0-9_-，长度 1-64".into(),
+        );
     }
 
     // 【P12a】身份先行：HELLO 是连接后首条消息（在尺寸上报前）。
@@ -719,9 +791,8 @@ fn attach_main_loop(
                     // 【@sync】把 epoch/seq 一起交给主循环做断号检测
                     let fepoch = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
                     let fseq = u32::from_be_bytes([header[6], header[7], header[8], header[9]]);
-                    let len = u32::from_be_bytes([
-                        header[10], header[11], header[12], header[13],
-                    ]) as usize;
+                    let len = u32::from_be_bytes([header[10], header[11], header[12], header[13]])
+                        as usize;
                     if len > MAX_PAYLOAD {
                         let _ = tx.send((0, 0, 0, None));
                         break;
@@ -783,7 +854,9 @@ fn attach_main_loop(
                     let deliver = if matches!(m.kind, MouseEventKind::Moved) {
                         let cell = (m.column, m.row);
                         let fresh = last_hover_cell != Some(cell);
-                        if fresh { last_hover_cell = Some(cell); }
+                        if fresh {
+                            last_hover_cell = Some(cell);
+                        }
                         fresh
                     } else {
                         if !matches!(m.kind, MouseEventKind::Drag(_)) {
@@ -815,7 +888,9 @@ fn attach_main_loop(
                         let _ = out.execute(terminal::LeaveAlternateScreen);
                         let _ = out.execute(cursor::Show);
                         let _ = out.flush();
-                        let _ = std::process::Command::new("sh").arg("-c").arg(&cmd)
+                        let _ = std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(&cmd)
                             .env("STREE_CLIENT_KEY", client_key) // 【P12a】本地交互执行同样带端身份
                             .status();
                         let _ = terminal::enable_raw_mode();

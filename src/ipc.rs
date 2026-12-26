@@ -17,10 +17,10 @@
 //   值不得含 '|' —— 唯一生产者是本文件的 encode_meta，出口处拒绝。
 //   meta_len = 0 即无 meta。
 
-use crate::{log_warn, log_error};
+use crate::{log_error, log_warn};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
-use std::io::{Read, Write, BufRead, IsTerminal};
 
 const MAX_DATA_SIZE: usize = 512 * 1024; // 512KB 硬上限
 const TARGET_MAX_SIZE: usize = 128;
@@ -28,9 +28,9 @@ const META_MAX_SIZE: usize = 1024;
 // 【B-fix】非阻塞 fd 上 SO_RCVTIMEO/SO_SNDTIMEO 是空操作（O_NONBLOCK 优先，read 立即
 // EAGAIN），原 IPC_READ_TIMEOUT / IPC_WRITE_TIMEOUT 删除。"主循环不阻塞"改由
 // 非阻塞读 + 每 tick 读预算保证，不再靠超时兜。
-const IPC_MAX_CONNS: usize = 32;                 // 活连接上限（防 FD 耗尽）
-const IPC_READ_BUDGET: usize = 4 * 1024 * 1024;  // 单连接单 tick 读上限（防洪泛饿死主循环）
-const IPC_ACC_MAX: usize = 2 * MAX_DATA_SIZE;    // 单连接累积上限（超 = 洪泛/畸形 → 断开）
+const IPC_MAX_CONNS: usize = 32; // 活连接上限（防 FD 耗尽）
+const IPC_READ_BUDGET: usize = 4 * 1024 * 1024; // 单连接单 tick 读上限（防洪泛饿死主循环）
+const IPC_ACC_MAX: usize = 2 * MAX_DATA_SIZE; // 单连接累积上限（超 = 洪泛/畸形 → 断开）
 
 /// 同帧原子提交的 meta（由 meta 键值对串解析而来）。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -55,7 +55,9 @@ impl FrameMeta {
         let (a, b) = s.split_once('x')?;
         let w: u16 = a.trim().parse().ok()?;
         let h: u16 = b.trim().parse().ok()?;
-        if w == 0 || h == 0 { return None; }
+        if w == 0 || h == 0 {
+            return None;
+        }
         Some((w, h))
     }
 }
@@ -89,23 +91,38 @@ pub fn parse_meta(s: &str) -> FrameMeta {
 
 /// meta 键值对串编码（CLI 唯一生产者出口）。值含 '|' 无法编码 → 拒绝；
 /// select 空 id → 拒绝。返回 Err 带明确原因，CLI 报错退出，不发出残帧。
-pub fn encode_meta(sink: Option<&str>, select: Option<&str>, title: Option<&str>, stream: Option<&str>) -> Result<String, String> {
+pub fn encode_meta(
+    sink: Option<&str>,
+    select: Option<&str>,
+    title: Option<&str>,
+    stream: Option<&str>,
+) -> Result<String, String> {
     let mut pairs: Vec<String> = Vec::new();
     if let Some(s) = sink.filter(|s| !s.is_empty()) {
-        if s.contains('|') { return Err("--sink 值含 '|'，无法编码".into()); }
+        if s.contains('|') {
+            return Err("--sink 值含 '|'，无法编码".into());
+        }
         pairs.push(format!("sink={s}"));
     }
     if let Some(id) = select {
-        if id.is_empty() { return Err("--after-select 不能为空".into()); }
-        if id.contains('|') { return Err("--after-select 值含 '|'，无法编码".into()); }
+        if id.is_empty() {
+            return Err("--after-select 不能为空".into());
+        }
+        if id.contains('|') {
+            return Err("--after-select 值含 '|'，无法编码".into());
+        }
         pairs.push(format!("select={id}"));
     }
     if let Some(t) = title {
-        if t.contains('|') { return Err("--after-title 值含 '|'，无法编码".into()); }
+        if t.contains('|') {
+            return Err("--after-title 值含 '|'，无法编码".into());
+        }
         pairs.push(format!("title={t}"));
     }
     if let Some(s) = stream.filter(|s| !s.is_empty()) {
-        if s.contains('|') { return Err("--stream 值含 '|'，无法编码".into()); }
+        if s.contains('|') {
+            return Err("--stream 值含 '|'，无法编码".into());
+        }
         pairs.push(format!("stream={s}"));
     }
     let meta = pairs.join("|");
@@ -144,8 +161,16 @@ pub fn b64_encode(src: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64[(n >> 18) as usize & 63] as char);
         out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -163,22 +188,34 @@ pub fn b64_decode(src: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes: Vec<u8> = src.bytes().filter(|&b| b != b'\n' && b != b'\r').collect();
-    if bytes.len() % 4 != 0 { return None; }
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     for q in bytes.chunks(4) {
         let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
-        if pad > 2 { return None; }
+        if pad > 2 {
+            return None;
+        }
         let mut n: u32 = 0;
         for (i, &c) in q.iter().enumerate() {
             let v = if c == b'=' {
-                if i < 2 { return None; }   // '=' 只能出现在末两位
+                if i < 2 {
+                    return None;
+                } // '=' 只能出现在末两位
                 0
-            } else { val(c)? };
+            } else {
+                val(c)?
+            };
             n = (n << 6) | v;
         }
         out.push((n >> 16) as u8);
-        if pad < 2 { out.push((n >> 8) as u8); }
-        if pad < 1 { out.push(n as u8); }
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
     }
     Some(out)
 }
@@ -192,7 +229,9 @@ pub fn b64_decode(src: &str) -> Option<Vec<u8>> {
 /// 16 字节头通常整块到，但几 KB 的 payload 必然分裂，30fps 真跑必坏。
 fn slice_frame(acc: &[u8], at: usize) -> Result<Option<(IpcFrame, usize)>, ()> {
     let rest = &acc[at..];
-    if rest.len() < 16 { return Ok(None); }
+    if rest.len() < 16 {
+        return Ok(None);
+    }
 
     let target_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
     let data_len = u64::from_be_bytes([
@@ -200,14 +239,18 @@ fn slice_frame(acc: &[u8], at: usize) -> Result<Option<(IpcFrame, usize)>, ()> {
     ]) as usize;
     let meta_len = u32::from_be_bytes([rest[12], rest[13], rest[14], rest[15]]) as usize;
 
-    if target_len == 0 || target_len > TARGET_MAX_SIZE
-        || data_len > MAX_DATA_SIZE || meta_len > META_MAX_SIZE
+    if target_len == 0
+        || target_len > TARGET_MAX_SIZE
+        || data_len > MAX_DATA_SIZE
+        || meta_len > META_MAX_SIZE
     {
         return Err(());
     }
 
     let total = 16 + target_len + data_len + meta_len;
-    if rest.len() < total { return Ok(None); }   // 半包：不消费任何字节
+    if rest.len() < total {
+        return Ok(None);
+    } // 半包：不消费任何字节
 
     let t_end = 16 + target_len;
     let d_end = t_end + data_len;
@@ -249,7 +292,11 @@ impl IpcServer {
         let listener = UnixListener::bind(&socket_path)?;
         listener.set_nonblocking(true)?;
 
-        Ok(Self { socket_path, listener, conns: Vec::new() })
+        Ok(Self {
+            socket_path,
+            listener,
+            conns: Vec::new(),
+        })
     }
 
     /// 【B-fix】每 tick：收新连接 → 逐连接非阻塞 drain → 增量切帧 → 合并应用。
@@ -274,7 +321,10 @@ impl IpcServer {
                     }
                     let _ = stream.set_nonblocking(true);
                     // 不设读写超时：非阻塞 fd 上是空操作（见常量区注）
-                    self.conns.push(IpcConn { stream, acc: Vec::new() });
+                    self.conns.push(IpcConn {
+                        stream,
+                        acc: Vec::new(),
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
@@ -301,13 +351,24 @@ where
     let mut budget = 0usize;
     let mut tmp = [0u8; 8192];
     loop {
-        if budget >= IPC_READ_BUDGET { break; }
+        if budget >= IPC_READ_BUDGET {
+            break;
+        }
         match conn.stream.read(&mut tmp) {
-            Ok(0) => { died = true; break; }   // EOF：仍处理 acc 里的完整帧再断
-            Ok(n) => { conn.acc.extend_from_slice(&tmp[..n]); budget += n; }
+            Ok(0) => {
+                died = true;
+                break;
+            } // EOF：仍处理 acc 里的完整帧再断
+            Ok(n) => {
+                conn.acc.extend_from_slice(&tmp[..n]);
+                budget += n;
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => { died = true; break; }
+            Err(_) => {
+                died = true;
+                break;
+            }
         }
     }
 
@@ -328,8 +389,11 @@ where
                     close = true;
                 }
             }
-            Ok(None) => break,                 // 半包：留 acc 等下 tick
-            Err(()) => { bad = true; break; }  // 坏头：长度不可信，无法自愈
+            Ok(None) => break, // 半包：留 acc 等下 tick
+            Err(()) => {
+                bad = true;
+                break;
+            } // 坏头：长度不可信，无法自愈
         }
     }
     conn.acc.drain(..consumed);
@@ -338,7 +402,9 @@ where
         log_warn!("IPC 累积超限（畸形半包），断开该连接");
         return false;
     }
-    for (_, frame) in latest { let _ = handler(&frame); }
+    for (_, frame) in latest {
+        let _ = handler(&frame);
+    }
 
     if bad {
         let _ = conn.stream.write_all(b"ERROR: Invalid header");
@@ -367,7 +433,10 @@ pub fn run_ctrl_command(
         Some(k) => match crate::registry::lookup_alive(k) {
             Ok(Some(e)) => e.sock,
             Ok(None) => {
-                eprintln!("[stree-ctl] Error: no alive daemon with key '{}'. Run 'stree ls'.", k);
+                eprintln!(
+                    "[stree-ctl] Error: no alive daemon with key '{}'. Run 'stree ls'.",
+                    k
+                );
                 std::process::exit(2);
             }
             Err(e) => {
@@ -387,7 +456,10 @@ pub fn run_ctrl_command(
     let mut stream = match UnixStream::connect(&socket_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[stree-ctl] Error: Connection refused. Is stree running? ({})", e);
+            eprintln!(
+                "[stree-ctl] Error: Connection refused. Is stree running? ({})",
+                e
+            );
             std::process::exit(3);
         }
     };
@@ -398,11 +470,14 @@ pub fn run_ctrl_command(
     if follow || pixels.is_some() || nul {
         let dims = match pixels {
             Some(s) => {
-                let (a, b) = s.split_once('x')
+                let (a, b) = s
+                    .split_once('x')
                     .ok_or("--pixels 格式应为 WxH，例如 40x40")?;
                 let w: u16 = a.trim().parse().map_err(|_| "--pixels 宽非法")?;
                 let h: u16 = b.trim().parse().map_err(|_| "--pixels 高非法")?;
-                if w == 0 || h == 0 { return Err("--pixels 宽高必须 > 0".into()); }
+                if w == 0 || h == 0 {
+                    return Err("--pixels 宽高必须 > 0".into());
+                }
                 Some((w, h))
             }
             None => None,
@@ -410,19 +485,31 @@ pub fn run_ctrl_command(
         // meta 由引擎自造的整数拼接，值不含 '|'，追加安全（基础串远小于 META_MAX_SIZE）
         let mut meta = encode_meta(sink, None, None, Some("1"))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        if let Some((w, h)) = dims { meta.push_str(&format!("|pixels={w}x{h}")); }
+        if let Some((w, h)) = dims {
+            meta.push_str(&format!("|pixels={w}x{h}"));
+        }
 
         let mut stdin = std::io::stdin().lock();
         if let Some((w, h)) = dims {
             let n = w as usize * h as usize * 4;
             if n > MAX_DATA_SIZE / 2 {
-                return Err(format!("--pixels {w}x{h} 过大（base64 后超 {MAX_DATA_SIZE} 字节上限）").into());
+                return Err(format!(
+                    "--pixels {w}x{h} 过大（base64 后超 {MAX_DATA_SIZE} 字节上限）"
+                )
+                .into());
             }
             let mut buf = vec![0u8; n];
             loop {
-                if stdin.read_exact(&mut buf).is_err() { break; }   // EOF/半帧 → 干净退出
+                if stdin.read_exact(&mut buf).is_err() {
+                    break;
+                } // EOF/半帧 → 干净退出
                 let data = b64_encode(&buf);
-                if stream.write_all(&encode_frame(target, &data, &meta)).is_err() { break; }
+                if stream
+                    .write_all(&encode_frame(target, &data, &meta))
+                    .is_err()
+                {
+                    break;
+                }
             }
         } else if nul {
             // 【Phase2 --nul】多行文本帧：以 \0 为帧边界（对齐 find -print0 / xargs -0 惯例）。
@@ -435,10 +522,19 @@ pub fn run_ctrl_command(
                     Ok(_) => {}
                     Err(_) => break,
                 }
-                if buf.last() == Some(&b'\0') { buf.pop(); }
-                if buf.is_empty() { continue; } // 连续分隔符 = 空帧，跳过
+                if buf.last() == Some(&b'\0') {
+                    buf.pop();
+                }
+                if buf.is_empty() {
+                    continue;
+                } // 连续分隔符 = 空帧，跳过
                 let data = String::from_utf8_lossy(&buf);
-                if stream.write_all(&encode_frame(target, &data, &meta)).is_err() { break; }
+                if stream
+                    .write_all(&encode_frame(target, &data, &meta))
+                    .is_err()
+                {
+                    break;
+                }
             }
         } else {
             // 文本流默认行分隔：一行一帧（适合单行状态/计数/进度）
@@ -451,7 +547,12 @@ pub fn run_ctrl_command(
                     Err(_) => break,
                 }
                 let data = line.trim_end_matches('\n');
-                if stream.write_all(&encode_frame(target, data, &meta)).is_err() { break; }
+                if stream
+                    .write_all(&encode_frame(target, data, &meta))
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
         let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -461,7 +562,9 @@ pub fn run_ctrl_command(
     // 【小修】交互终端直接跑 update 时不再挂死等 EOF：无管道输入就发空数据
     let mut data = String::new();
     if !std::io::stdin().is_terminal() {
-        std::io::stdin().take(MAX_DATA_SIZE as u64).read_to_string(&mut data)?;
+        std::io::stdin()
+            .take(MAX_DATA_SIZE as u64)
+            .read_to_string(&mut data)?;
     }
 
     // meta 编码：任一参数非法 → 报错退出（不发出残帧）
@@ -479,7 +582,10 @@ pub fn run_ctrl_command(
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
     if response.as_slice() != b"OK" {
-        eprintln!("[stree-ctl] Error from engine: {}", String::from_utf8_lossy(&response));
+        eprintln!(
+            "[stree-ctl] Error from engine: {}",
+            String::from_utf8_lossy(&response)
+        );
         std::process::exit(4);
     }
 
@@ -488,7 +594,13 @@ pub fn run_ctrl_command(
 
 /// 通用客户端：连 sock、发一帧、读回应答（服务端回 "OK" 或 "ERROR: ..."）。
 /// sink 参数编码为 meta 的 sink= 键。与 run_ctrl_command 同一种帧，同一套读写。
-pub fn send_frame(socket_path: &str, target: &str, data: &str, sink: Option<&str>, timeout: Duration) -> std::io::Result<String> {
+pub fn send_frame(
+    socket_path: &str,
+    target: &str,
+    data: &str,
+    sink: Option<&str>,
+    timeout: Duration,
+) -> std::io::Result<String> {
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -512,7 +624,10 @@ mod tests {
     /// 纯字节切帧（不再需要 socket）：完整帧 → Some，且恰好消费整帧
     fn feed(bytes: &[u8]) -> IpcFrame {
         match slice_frame(bytes, 0) {
-            Ok(Some((f, n))) => { assert_eq!(n, bytes.len(), "应恰好消费整帧"); f }
+            Ok(Some((f, n))) => {
+                assert_eq!(n, bytes.len(), "应恰好消费整帧");
+                f
+            }
             _ => panic!("slice_frame 应切出完整帧"),
         }
     }
@@ -585,7 +700,10 @@ mod tests {
     fn half_packet_waits_without_consuming() {
         let bytes = encode_frame("Wave", &"~".repeat(5000), "stream=1");
         for cut in [1usize, 8, 15, 16, 17, 100, 4096, bytes.len() - 1] {
-            assert!(matches!(slice_frame(&bytes[..cut], 0), Ok(None)), "cut={cut} 应判半包");
+            assert!(
+                matches!(slice_frame(&bytes[..cut], 0), Ok(None)),
+                "cut={cut} 应判半包"
+            );
         }
         let f = feed(&bytes);
         assert_eq!(f.target, "Wave");
@@ -606,11 +724,14 @@ mod tests {
             at = next;
         }
         assert_eq!(at, buf.len());
-        assert_eq!(got, vec![
-            ("A".to_string(), "1".to_string()),
-            ("B".to_string(), "22".to_string()),
-            ("C".to_string(), "333".to_string()),
-        ]);
+        assert_eq!(
+            got,
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "22".to_string()),
+                ("C".to_string(), "333".to_string()),
+            ]
+        );
     }
 
     /// 【B-fix 回归③】连接级：流帧 latest-wins 合并；一次性帧回 OK 并断开。
@@ -618,16 +739,23 @@ mod tests {
     fn pump_conn_coalesces_stream_and_replies_oneshot() {
         let (mut w, r) = UnixStream::pair().unwrap();
         r.set_nonblocking(true).unwrap();
-        let mut conn = IpcConn { stream: r, acc: Vec::new() };
+        let mut conn = IpcConn {
+            stream: r,
+            acc: Vec::new(),
+        };
 
         // 同 target 三帧 + 另一 target 一帧 → 只应用 2 帧（各 target 最后一帧）
         for d in ["f1", "f2", "f3"] {
             w.write_all(&encode_frame("Wave", d, "stream=1")).unwrap();
         }
-        w.write_all(&encode_frame("Other", "o1", "stream=1")).unwrap();
+        w.write_all(&encode_frame("Other", "o1", "stream=1"))
+            .unwrap();
         let mut seen: Vec<String> = Vec::new();
         {
-            let mut h = |f: &IpcFrame| { seen.push(format!("{}={}", f.target, f.data)); false };
+            let mut h = |f: &IpcFrame| {
+                seen.push(format!("{}={}", f.target, f.data));
+                false
+            };
             assert!(pump_conn(&mut conn, &mut h), "流连接应保持");
         }
         seen.sort();
@@ -638,7 +766,10 @@ mod tests {
         w.write_all(&encode_frame("T", "d", "")).unwrap();
         let mut seen2: Vec<String> = Vec::new();
         {
-            let mut h2 = |f: &IpcFrame| { seen2.push(f.data.clone()); true };
+            let mut h2 = |f: &IpcFrame| {
+                seen2.push(f.data.clone());
+                true
+            };
             assert!(!pump_conn(&mut conn, &mut h2), "一次性连接应移除");
         }
         assert_eq!(seen2, vec!["d".to_string()]);

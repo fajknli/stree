@@ -1,28 +1,28 @@
 // src/app/mod.rs
 
-pub mod view;
-pub mod statusbar;
-pub mod input;
-pub mod tree;
-pub mod navigation;
 pub mod data_loader;
 pub mod drag_surgery;
-pub mod metrics;
-pub mod overlay;
-pub mod event_handler;
 pub mod engine;
+pub mod event_handler;
+pub mod input;
+pub mod metrics;
+pub mod navigation;
+pub mod overlay;
+pub mod statusbar;
+pub mod tree;
+pub mod view;
 
-pub use view::ViewState;
-pub use statusbar::StatusBarState;
 pub use input::InputState;
+pub use statusbar::StatusBarState;
 pub use tree::TreeState;
+pub use view::ViewState;
 
 use crate::config::BindConfig;
 use crate::layout::{self, WindowRect};
 use crate::protocol::Dataset;
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
-use std::sync::mpsc::{Sender, Receiver};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Focus {
@@ -83,8 +83,8 @@ pub enum InternalCommand {
     FocusUp,
     FocusDown,
     CycleLayer,
-    CloseOverlay(String),  // 新增
-    CloseTopOverlay,       // 新增
+    CloseOverlay(String), // 新增
+    CloseTopOverlay,      // 新增
     Noop,
     ScrollLeft,
     ScrollRight,
@@ -94,7 +94,9 @@ pub enum InternalCommand {
 
 impl InternalCommand {
     pub fn from_args(args: &[String]) -> Option<Self> {
-        if args.is_empty() { return None; }
+        if args.is_empty() {
+            return None;
+        }
         let cmd = args[0].as_str();
         let val = args.get(1).cloned();
         match (cmd, val) {
@@ -184,7 +186,8 @@ pub struct SignalState {
     // None 表示"从未发过"；节流窗口内不发也不记键 → flush 每帧尾沿兜底重试，最终值必达。
     // 【P8】键随投影分桶（active_sink）：双端各自选中互不吞并 —— 共享单键时两端选中不同
     // 会让去重键逐帧翻转，select 事件洪泛（去重彻底失效）。
-    pub last_emitted_select_key: std::collections::HashMap<u64, Option<(String, Option<String>, String, String)>>,
+    pub last_emitted_select_key:
+        std::collections::HashMap<u64, Option<(String, Option<String>, String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,21 +206,20 @@ pub struct EngineConfig {
     pub ui_colors: String,
 }
 
-
 /// 【S6】每投影演示态：滚动位置与最近一次布局矩形随"观看者"（sink）走，不再存进组件。
 /// 数据内容（逻辑态）在 Engine.components 里被所有投影共享；而"滚到哪了 / 上次多大多大"
 /// 是观看者的属性。v1 单投影：key = 0（前台与 daemon 各自进程内唯一 BasicSink::default()）。
 /// Phase 2 多投影：每客户端 sink 一个 key，互不污染 —— S1/S3 的尺寸污染残留在此收口。
 #[derive(Default, Debug)]
 pub struct ProjectionViewState {
-    pub tree_v_scroll: HashMap<String, usize>,          // 原 TreeState.v_scroll
-    pub view_scroll: HashMap<String, usize>,            // 原 ViewState.scroll_offset
-    pub view_rect: HashMap<String, (u16, u16)>,         // 原 ViewState.rect_width / rect_height
-    pub tree_h_scroll: HashMap<String, usize>,          // 【P7】原 TreeState.h_scroll：水平滚动随投影
-    pub view_h_scroll: HashMap<String, usize>,          // 【P7】原 ViewState.h_scroll
-    pub focused: Option<String>,                        // 【P7】本端焦点覆盖：Some = 本端自己点/导航的焦点；None = 跟随全局 operator 焦点
+    pub tree_v_scroll: HashMap<String, usize>, // 原 TreeState.v_scroll
+    pub view_scroll: HashMap<String, usize>,   // 原 ViewState.scroll_offset
+    pub view_rect: HashMap<String, (u16, u16)>, // 原 ViewState.rect_width / rect_height
+    pub tree_h_scroll: HashMap<String, usize>, // 【P7】原 TreeState.h_scroll：水平滚动随投影
+    pub view_h_scroll: HashMap<String, usize>, // 【P7】原 ViewState.h_scroll
+    pub focused: Option<String>, // 【P7】本端焦点覆盖：Some = 本端自己点/导航的焦点；None = 跟随全局 operator 焦点
     pub tree_selected: HashMap<String, Option<String>>, // 【P8】本端选中覆盖（key 存在 = 本端已自主选中；None = 本端显式空选）；无 key = 跟随全局组件字段
-    pub tree_selected_idx: HashMap<String, usize>,      // 【P8】覆盖配套 idx（Bug #12 契约：不可见选中时 idx 原地，供后续导航）
+    pub tree_selected_idx: HashMap<String, usize>, // 【P8】覆盖配套 idx（Bug #12 契约：不可见选中时 idx 原地，供后续导航）
     pub view_data: HashMap<String, crate::app::view::ViewSlot>, // 【P10】本端视图内容槽：content/cached_id/loading/图形脏标/PID 随端独立
 }
 
@@ -286,8 +288,8 @@ pub struct Engine {
     pub async_view_rx: Receiver<(u64, String, Option<String>, Vec<u8>, bool)>,
     pub async_reload_tx: Sender<(String, std::io::Result<String>)>,
     pub async_reload_rx: Receiver<(String, std::io::Result<String>)>,
-    pub async_exec_tx: Sender<()>,       // 【新增】异步脚本执行完成通知
-    pub async_exec_rx: Receiver<()>,     // 【新增】异步脚本执行完成接收
+    pub async_exec_tx: Sender<()>,   // 【新增】异步脚本执行完成通知
+    pub async_exec_rx: Receiver<()>, // 【新增】异步脚本执行完成接收
     pub attach_run_tx: Option<Sender<(u64, String)>>, // 【P10/E】RUN 帧请求通道（daemon 循环装配；None = 无 attach 场景）
     /// 【P12a】sid → client_key（attach HELLO 登记）。client_key = 客户端首次 attach 生成、
     /// 落盘复用的稳定身份：cwd 等 per-sink 持久分区以它为键，重连换 sid 不失忆。
@@ -304,7 +306,7 @@ pub struct Engine {
     pub ui_theme: crate::style::UiTheme,
     pub focus_history: Vec<String>,
     pub overlay_return_focus: HashMap<u64, String>, // 【focus-fix】各端开浮层前的生效焦点, 关层恢复用
-    pub overlay_stack: Vec<OverlayLayer>, // 【新增】统一覆盖栈
+    pub overlay_stack: Vec<OverlayLayer>,           // 【新增】统一覆盖栈
     pub custom_vars: HashMap<String, String>,
     /// 进程形态标志：true = --daemon 无头模式。
     /// 用于动词分派（__EXIT__ / __DAEMON_EXIT__）与 runner 的终端操作门控。
@@ -316,7 +318,9 @@ pub struct Engine {
     pub layout: crate::app::engine::layout::LayoutEngine,
 }
 
-fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize, bool, bool, &str) {
+fn parse_view_tree_prefixes(
+    cfg_str: &str,
+) -> (bool, bool, String, String, usize, bool, bool, &str) {
     let mut no_hover = false;
     let mut no_focus = false;
     let mut search_scope = "all".to_string();
@@ -328,23 +332,31 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
 
     loop {
         if let Some(stripped) = rest.strip_prefix("nohover:") {
-            no_hover = true; rest = stripped.trim();
+            no_hover = true;
+            rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("nofocus:") {
-            no_focus = true; rest = stripped.trim();
+            no_focus = true;
+            rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("dragscroll:") {
-            dragscroll = true; rest = stripped.trim();
+            dragscroll = true;
+            rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("shell:") {
-            is_shell = true; rest = stripped.trim();
+            is_shell = true;
+            rest = stripped.trim();
         } else if let Some(stripped) = rest.strip_prefix("search-scope:") {
             if let Some(end_idx) = stripped.find(':') {
                 search_scope = stripped[..end_idx].to_string();
                 rest = stripped[end_idx + 1..].trim();
-            } else { break; }
+            } else {
+                break;
+            }
         } else if let Some(stripped) = rest.strip_prefix("keymap:") {
             if let Some(end_idx) = stripped.find(':') {
                 keymap = stripped[..end_idx].to_string();
                 rest = stripped[end_idx + 1..].trim();
-            } else { break; }
+            } else {
+                break;
+            }
         } else if let Some(stripped) = rest.strip_prefix("tabwidth:") {
             // 【新增】Tree 也会剥掉它但不用（TreeState 无此字段）；View 才消费
             if let Some(end_idx) = stripped.find(':') {
@@ -358,7 +370,16 @@ fn parse_view_tree_prefixes(cfg_str: &str) -> (bool, bool, String, String, usize
             break;
         }
     }
-    (no_hover, no_focus, search_scope, keymap, tab_width.max(1), dragscroll, is_shell, rest)
+    (
+        no_hover,
+        no_focus,
+        search_scope,
+        keymap,
+        tab_width.max(1),
+        dragscroll,
+        is_shell,
+        rest,
+    )
 }
 
 fn parse_component_prefixes(cfg: &str) -> (bool, bool, bool, &str) {
@@ -422,7 +443,16 @@ impl Engine {
         let mut first_tree_name = None;
 
         for t_cfg in trees {
-            let (no_hover, no_focus, search_scope, keymap, _tab_width, _dragscroll, shell, rest_cfg) = parse_view_tree_prefixes(&t_cfg);
+            let (
+                no_hover,
+                no_focus,
+                search_scope,
+                keymap,
+                _tab_width,
+                _dragscroll,
+                shell,
+                rest_cfg,
+            ) = parse_view_tree_prefixes(&t_cfg);
             let (click_to_fire, focus_to_fire, nomark, rest) = parse_component_prefixes(rest_cfg);
             let markable = !nomark;
             let parts: Vec<&str> = rest.splitn(2, ':').collect();
@@ -443,7 +473,8 @@ impl Engine {
                             match crate::protocol::parse_entities(std::io::Cursor::new(stdout)) {
                                 Ok(mut ds) => {
                                     ds.relations = global_relations.clone();
-                                    ds.child_index = crate::protocol::build_child_index(&ds.relations);
+                                    ds.child_index =
+                                        crate::protocol::build_child_index(&ds.relations);
                                     ds
                                 }
                                 Err(e) => {
@@ -497,40 +528,47 @@ impl Engine {
         }
 
         for v_cfg in views {
-            let (no_hover, no_focus, _search_scope, keymap, tab_width, dragscroll, shell, rest_cfg) = parse_view_tree_prefixes(&v_cfg);
+            let (no_hover, no_focus, _search_scope, keymap, tab_width, dragscroll, shell, rest_cfg) =
+                parse_view_tree_prefixes(&v_cfg);
 
             // 【tabwidth】View 专属前缀：剥离 tabwidth:N（Tree 不认，故不塞进共用解析函数）
             let parts: Vec<&str> = rest_cfg.splitn(2, ':').collect();
             let name = parts[0].to_string();
             let cmd = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
-            components.insert(name, Component::View(ViewState {
-                cmd_template: cmd,
-                content: crate::app::view::ViewContent::Empty,
-                cached_entity_id: None,
-                h_scroll: 0,
-                is_loading: false,
-                no_hover,
-                no_focus,
-                graphic_dirty: false,
-                needs_graphic_clear: false,
-                last_graphic_proto: None,
-                keymap,
-                tab_width,
-                dragscroll,
-                shell,
-            }));
+            components.insert(
+                name,
+                Component::View(ViewState {
+                    cmd_template: cmd,
+                    content: crate::app::view::ViewContent::Empty,
+                    cached_entity_id: None,
+                    h_scroll: 0,
+                    is_loading: false,
+                    no_hover,
+                    no_focus,
+                    graphic_dirty: false,
+                    needs_graphic_clear: false,
+                    last_graphic_proto: None,
+                    keymap,
+                    tab_width,
+                    dragscroll,
+                    shell,
+                }),
+            );
         }
 
         for s_cfg in statusbars {
             let parts: Vec<&str> = s_cfg.splitn(2, ':').collect();
             let name = parts[0].to_string();
             let fmt = parts.get(1).map(|s| s.to_string()).unwrap_or_default();
-            components.insert(name, Component::StatusBar(StatusBarState {
-                format_template: fmt,
-                message: None,
-                message_expire: None,
-                current_text: String::new(),
-            }));
+            components.insert(
+                name,
+                Component::StatusBar(StatusBarState {
+                    format_template: fmt,
+                    message: None,
+                    message_expire: None,
+                    current_text: String::new(),
+                }),
+            );
         }
 
         for i_cfg in inputs {
@@ -557,7 +595,7 @@ impl Engine {
                 if let Some(close_bracket) = name_part.find(']') {
                     if close_bracket > open_bracket {
                         let n = name_part[..open_bracket].to_string();
-                        let t = name_part[open_bracket+1..close_bracket].to_string();
+                        let t = name_part[open_bracket + 1..close_bracket].to_string();
                         (n, Some(t))
                     } else {
                         (name_part, None)
@@ -569,7 +607,11 @@ impl Engine {
                 (name_part, None)
             };
 
-            let prefix = parts.get(1).filter(|s| !s.is_empty()).map(|s| s.to_string()).unwrap_or_else(|| ":".to_string());
+            let prefix = parts
+                .get(1)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| ":".to_string());
             let on_submit_raw = parts.get(2).map(|s| s.to_string());
 
             let (is_silent, on_submit) = if let Some(ref cmd) = on_submit_raw {
@@ -591,14 +633,14 @@ impl Engine {
             components.insert(name, Component::Input(input_state));
         }
 
-        let focused = first_tree_name.clone()
+        let focused = first_tree_name
+            .clone()
             .map(|n| Focus::Component(n))
             .unwrap_or(Focus::None);
 
         let (tx, rx) = std::sync::mpsc::channel();
         let (rtx, rrx) = std::sync::mpsc::channel();
         let (etx, erx) = std::sync::mpsc::channel(); // 【新增】
-
 
         let mut engine = Self {
             components,
@@ -609,7 +651,7 @@ impl Engine {
             drag: DragState::default(),
             focus: FocusState {
                 current: focused.clone(),
-                main_tree_name: first_tree_name.clone(),  // ← 加 clone
+                main_tree_name: first_tree_name.clone(), // ← 加 clone
             },
             mouse: MouseState {
                 enabled: mouse_enabled,
@@ -630,8 +672,8 @@ impl Engine {
             async_view_rx: rx,
             async_reload_tx: rtx,
             async_reload_rx: rrx,
-            async_exec_tx: etx,   // 【新增】
-            async_exec_rx: erx,   // 【新增】
+            async_exec_tx: etx, // 【新增】
+            async_exec_rx: erx, // 【新增】
             attach_run_tx: None,
             sink_client_keys: HashMap::new(),
             tree_partition_scratch: None,
@@ -667,17 +709,40 @@ impl Engine {
 
         engine
     }
-
 }
 
 // 这条改动同时惠及 argv 模式和 shell 模式——argv 模式下多几个单引号无害（split_args 会剥掉），shell 模式下是必须的。
 pub fn quote_if_needed(s: &str) -> String {
     // 只在含 shell 元字符时才加引号；单引号包裹，内部单引号转义
     let needs_quote = s.is_empty()
-        || s.chars().any(|c| matches!(c,
-            ' ' | '\t' | '\n' | '\'' | '"' | '$' | '`' | '\\' | ';' | '|' | '&' |
-            '(' | ')' | '<' | '>' | '*' | '?' | '[' | ']' | '{' | '}' | '!' | '#' | '~'
-        ));
+        || s.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t'
+                    | '\n'
+                    | '\''
+                    | '"'
+                    | '$'
+                    | '`'
+                    | '\\'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '!'
+                    | '#'
+                    | '~'
+            )
+        });
     if needs_quote {
         format!("'{}'", s.replace('\'', "'\\''"))
     } else {

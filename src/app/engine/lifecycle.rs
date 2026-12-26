@@ -15,9 +15,9 @@
 //     显式 async_exec_tx 发送方在用，语义保持原样等待后续审计。
 // ============================================================================
 
-use crate::log_warn;
 use crate::app::view::GraphicProto;
 use crate::app::{Component, Engine, VOID_SINK};
+use crate::log_warn;
 
 impl Engine {
     /// 统一消费异步通道，收口 main.rs 的零散逻辑
@@ -28,7 +28,13 @@ impl Engine {
                 Ok(stdout) => {
                     // 【P12b】reload 结果只落全局数据面（分层原则：reload 不碰分区，
                     // 分区由脚本推送自愈）—— sink 传空串走全局路径
-                    self.handle_ipc_update(&tree_name, &stdout, &crate::ipc::FrameMeta::default(), columns, rows);
+                    self.handle_ipc_update(
+                        &tree_name,
+                        &stdout,
+                        &crate::ipc::FrameMeta::default(),
+                        columns,
+                        rows,
+                    );
                 }
                 Err(e) => {
                     self.last_error = Some(format!("Reload failed for {}: {}", tree_name, e));
@@ -115,7 +121,10 @@ impl Engine {
     /// 但异步更新写的是 per-sink ViewSlot，两者脱节会导致 is_loading 卡 true
     /// → 冻结魔法锁死旧高度 → UI 崩溃。
     fn sync_view_state_from_slot(&mut self, view_name: &str) {
-        let slot_content = self.sinks.states.values()
+        let slot_content = self
+            .sinks
+            .states
+            .values()
             .filter_map(|s| s.view_data.get(view_name))
             .map(|slot| (slot.is_loading, &slot.content))
             .next();
@@ -123,14 +132,20 @@ impl Engine {
             if let Some(Component::View(v)) = self.components.get_mut(view_name) {
                 v.is_loading = is_loading;
                 v.content = match content {
-                    crate::app::view::ViewContent::Text(t) =>
-                        crate::app::view::ViewContent::Text(t.clone()),
-                    crate::app::view::ViewContent::Graphic(_) =>
-                        crate::app::view::ViewContent::Graphic(Vec::new()),
-                    crate::app::view::ViewContent::Pixels { w, h, .. } =>
-                        crate::app::view::ViewContent::Pixels { w: *w, h: *h, rgba: Vec::new() },
-                    crate::app::view::ViewContent::Empty =>
-                        crate::app::view::ViewContent::Empty,
+                    crate::app::view::ViewContent::Text(t) => {
+                        crate::app::view::ViewContent::Text(t.clone())
+                    }
+                    crate::app::view::ViewContent::Graphic(_) => {
+                        crate::app::view::ViewContent::Graphic(Vec::new())
+                    }
+                    crate::app::view::ViewContent::Pixels { w, h, .. } => {
+                        crate::app::view::ViewContent::Pixels {
+                            w: *w,
+                            h: *h,
+                            rgba: Vec::new(),
+                        }
+                    }
+                    crate::app::view::ViewContent::Empty => crate::app::view::ViewContent::Empty,
                 };
             }
         }
@@ -138,13 +153,23 @@ impl Engine {
 
     /// 统一接收并处理异步视图更新，收口 main.rs 的零散逻辑
     pub fn process_async_view_updates(&mut self, columns: u16, rows: u16) {
-        while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) = self.async_view_rx.try_recv() {
+        while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) =
+            self.async_view_rx.try_recv()
+        {
             // 【P10】结果写回"发起端"的槽（内容随端独立）；过期结果由 cached 比对丢弃
             let accepted = {
-                let slot = self.sinks.states.entry(sid).or_default().view_data.entry(view_name.clone()).or_default();
+                let slot = self
+                    .sinks
+                    .states
+                    .entry(sid)
+                    .or_default()
+                    .view_data
+                    .entry(view_name.clone())
+                    .or_default();
                 slot.is_loading = false;
-                if slot.cached_entity_id != target_id { false } else {
-
+                if slot.cached_entity_id != target_id {
+                    false
+                } else {
                     // 【修复】检测内容是否真的改变了，防止相同图片重复渲染导致卡顿！
                     let changed = match &slot.content {
                         crate::app::view::ViewContent::Graphic(old_bytes) => {
@@ -160,12 +185,12 @@ impl Engine {
 
                     if changed {
                         // 【修复缺失的代码】在这里检测是否从图片切换到了非图片
-                        let was_graphic = matches!(slot.content, crate::app::view::ViewContent::Graphic(_));
+                        let was_graphic =
+                            matches!(slot.content, crate::app::view::ViewContent::Graphic(_));
                         let will_be_graphic = is_graphic;
 
                         if was_graphic && !will_be_graphic {
                             slot.needs_graphic_clear = true; // 触发物理擦除旧图片像素！
-
                         }
 
                         if is_graphic {
@@ -188,33 +213,41 @@ impl Engine {
                             let text = String::from_utf8_lossy(&content_bytes).to_string();
 
                             // 核心逻辑 计算并缓存最大行宽 (O(N) 仅在此处执行一次)
-                            let max_w = text.lines().map(|line| {
-                                let mut width = 0;
-                                let mut chars = line.chars().peekable();
+                            let max_w = text
+                                .lines()
+                                .map(|line| {
+                                    let mut width = 0;
+                                    let mut chars = line.chars().peekable();
 
-                                while let Some(c) = chars.next() {
-                                    if c == '\x1b' {
-                                        // 健壮地跳过 ANSI 转义序列 (如 \x1b[38;2;255;0;0m)
-                                        if chars.peek() == Some(&'[') {
-                                            chars.next(); // 消耗 '['
-                                            while let Some(ec) = chars.next() {
-                                                // ANSI 序列以 '@' 到 '~' 之间的字符结束
-                                                if ec >= '@' && ec <= '~' {
-                                                    break;
+                                    while let Some(c) = chars.next() {
+                                        if c == '\x1b' {
+                                            // 健壮地跳过 ANSI 转义序列 (如 \x1b[38;2;255;0;0m)
+                                            if chars.peek() == Some(&'[') {
+                                                chars.next(); // 消耗 '['
+                                                while let Some(ec) = chars.next() {
+                                                    // ANSI 序列以 '@' 到 '~' 之间的字符结束
+                                                    if ec >= '@' && ec <= '~' {
+                                                        break;
+                                                    }
                                                 }
                                             }
+                                        } else if c == '\t' {
+                                            // Tab 宽度计算：补齐到下一个 tab_width 的倍数
+                                            let rem = width % slot.tab_width;
+                                            width += if rem == 0 {
+                                                slot.tab_width
+                                            } else {
+                                                slot.tab_width - rem
+                                            };
+                                        } else {
+                                            // 轻量级宽度估算：ASCII 占 1，非 ASCII (如中文/Emoji) 占 2
+                                            width += if c.is_ascii() { 1 } else { 2 };
                                         }
-                                    } else if c == '\t' {
-                                        // Tab 宽度计算：补齐到下一个 tab_width 的倍数
-                                        let rem = width % slot.tab_width;
-                                        width += if rem == 0 { slot.tab_width } else { slot.tab_width - rem };
-                                    } else {
-                                        // 轻量级宽度估算：ASCII 占 1，非 ASCII (如中文/Emoji) 占 2
-                                        width += if c.is_ascii() { 1 } else { 2 };
                                     }
-                                }
-                                width
-                            }).max().unwrap_or(0);
+                                    width
+                                })
+                                .max()
+                                .unwrap_or(0);
 
                             slot.content = crate::app::view::ViewContent::Text(text);
                             slot.max_line_width = max_w; // 写入缓存 拖拽时直接读取
@@ -238,7 +271,9 @@ impl Engine {
         // 如果之前有因加载中而被挂起的更新，现在重新触发
         // 【P10】挂起项按 (端, 视图) 记账；重触发仍走活动端上下文（与旧单次广播口径一致）
         if !self.pending_view_reload.is_empty() {
-            let names: Vec<String> = self.pending_view_reload.iter()
+            let names: Vec<String> = self
+                .pending_view_reload
+                .iter()
                 .map(|(_, vname)| vname.clone())
                 .collect();
             for vname in &names {
@@ -260,7 +295,7 @@ impl Engine {
             // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
             // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
             // 【I8】初始化没有事件来源：不带任何端的身份
-        self.emit(VOID_SINK, "init", columns, rows, false);
+            self.emit(VOID_SINK, "init", columns, rows, false);
         }
     }
 }
@@ -276,11 +311,12 @@ fn detect_graphic_proto(bytes: &[u8]) -> Option<GraphicProto> {
         if bytes[i] == 0x1b {
             match bytes[i + 1] {
                 b'P' => return Some(GraphicProto::Sixel),
-                b'G' if i + 2 < bytes.len() && bytes[i + 2] == b'_' => return Some(GraphicProto::Kitty),
+                b'G' if i + 2 < bytes.len() && bytes[i + 2] == b'_' => {
+                    return Some(GraphicProto::Kitty)
+                }
                 _ => {}
             }
         }
     }
     None
 }
-

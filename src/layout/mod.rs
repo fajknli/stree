@@ -51,7 +51,7 @@ pub enum WindowSize {
     Absolute(u16),
     Absolute2D(u16, u16),
     Percent2D(u16, u16), // 【新增】二维百分比
-    Auto(u16), // 【新增】自适应高度，参数为 fallback 默认行数
+    Auto(u16),           // 【新增】自适应高度，参数为 fallback 默认行数
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +123,9 @@ pub fn calc_window_rects(
     }
 
     for layer in layers {
-        if !layer.visible { continue; }
+        if !layer.visible {
+            continue;
+        }
 
         // 【新增】优先使用运行时拖拽覆盖（浮动窗口专用）
         // 【P4】受 dims 戳门控（use_runtime_rect）：拖拽中非戳端忽略画布锚点；
@@ -134,10 +136,16 @@ pub fn calc_window_rects(
             // 【P5b】提交百分比 → 本端画布 cells（提交端画布上逐 cell 往返精确；他端按比例）。
             // 防小画布越界：起点钳到画布内，尺寸保底 1。
             WindowRect {
-                start_col: ((fx * term_width as f64).round() as u16).min(term_width.saturating_sub(1)),
-                start_row: ((fy * term_height as f64).round() as u16).min(term_height.saturating_sub(1)),
-                width: ((fw * term_width as f64).round() as u16).max(1).min(term_width.max(1)),
-                height: ((fh * term_height as f64).round() as u16).max(1).min(term_height.max(1)),
+                start_col: ((fx * term_width as f64).round() as u16)
+                    .min(term_width.saturating_sub(1)),
+                start_row: ((fy * term_height as f64).round() as u16)
+                    .min(term_height.saturating_sub(1)),
+                width: ((fw * term_width as f64).round() as u16)
+                    .max(1)
+                    .min(term_width.max(1)),
+                height: ((fh * term_height as f64).round() as u16)
+                    .max(1)
+                    .min(term_height.max(1)),
             }
         } else {
             match &layer.anchor {
@@ -177,7 +185,6 @@ pub fn calc_window_rects(
     all_rects
 }
 
-
 // 纯粹的 Flexbox 空间分配算法（最大余数法）
 // 纯粹的 Flexbox 空间分配算法（最大余数法）
 fn compute_rects(
@@ -187,7 +194,9 @@ fn compute_rects(
     overrides: &std::collections::HashMap<String, WindowSize>,
 ) {
     match node {
-        LayoutNode::Window { name, border, size, .. } => {
+        LayoutNode::Window {
+            name, border, size, ..
+        } => {
             let mut final_rect = rect;
 
             // 【终极修复】必须优先使用 overrides 中的尺寸！
@@ -195,18 +204,23 @@ fn compute_rects(
 
             match effective_size {
                 Some(WindowSize::Absolute2D(w, h)) => {
-                    final_rect.width = w;   // 去掉 * 号
-                    final_rect.height = h;  // 去掉 * 号
+                    final_rect.width = w; // 去掉 * 号
+                    final_rect.height = h; // 去掉 * 号
                 }
                 Some(WindowSize::Percent2D(w, h)) => {
-                    final_rect.width = (w as u32 * rect.width as u32 / 10000) as u16;   // 去掉 * 号
-                    final_rect.height = (h as u32 * rect.height as u32 / 10000) as u16;  // 去掉 * 号
+                    final_rect.width = (w as u32 * rect.width as u32 / 10000) as u16; // 去掉 * 号
+                    final_rect.height = (h as u32 * rect.height as u32 / 10000) as u16;
+                    // 去掉 * 号
                 }
                 _ => {}
             }
             rects.push((final_rect, name.clone(), *border));
         }
-        LayoutNode::Container { direction, children, .. } => {
+        LayoutNode::Container {
+            direction,
+            children,
+            ..
+        } => {
             if children.len() == 1 {
                 if let LayoutNode::Container { .. } = &children[0] {
                     compute_rects(&children[0], rect, rects, overrides);
@@ -227,9 +241,19 @@ fn compute_rects(
 
             for child in children.iter() {
                 let border_extra = match child {
-                    LayoutNode::Window { border: BorderStyle::Box, .. } => 2,
-                    LayoutNode::Window { border: BorderStyle::Line, .. } => {
-                        if *direction == Direction::Vertical { 1 } else { 0 }
+                    LayoutNode::Window {
+                        border: BorderStyle::Box,
+                        ..
+                    } => 2,
+                    LayoutNode::Window {
+                        border: BorderStyle::Line,
+                        ..
+                    } => {
+                        if *direction == Direction::Vertical {
+                            1
+                        } else {
+                            0
+                        }
                     }
                     _ => 0,
                 };
@@ -242,7 +266,11 @@ fn compute_rects(
                         absolute_content_len = absolute_content_len.saturating_add(n);
                     }
                     Some(WindowSize::Absolute2D(w, h)) => {
-                        let main_axis_len = if *direction == Direction::Horizontal { w } else { h };
+                        let main_axis_len = if *direction == Direction::Horizontal {
+                            w
+                        } else {
+                            h
+                        };
                         absolute_content_len = absolute_content_len.saturating_add(main_axis_len);
                     }
                     Some(WindowSize::Percent(p)) => {
@@ -256,28 +284,64 @@ fn compute_rects(
 
             let available_for_content = total_len.saturating_sub(total_border_overhead);
             let flex_len = available_for_content.saturating_sub(absolute_content_len);
-            let pct_base = if undeclared_count > 0 && declared_pct_sum <= 10000 { 10000 } else { declared_pct_sum.max(1) };
+            let pct_base = if undeclared_count > 0 && declared_pct_sum <= 10000 {
+                10000
+            } else {
+                declared_pct_sum.max(1)
+            };
 
             let mut content_sizes: Vec<u16> = vec![0; children.len()];
 
             // ================ Phase 1: 基础整数分配 ================
-            phase1_base_allocation(children, overrides, *direction, flex_len, pct_base, &mut content_sizes);
+            phase1_base_allocation(
+                children,
+                overrides,
+                *direction,
+                flex_len,
+                pct_base,
+                &mut content_sizes,
+            );
 
             // ================ Phase 2: 为 undeclared 节点分配公平份额 ================
             if undeclared_count > 0 {
-                phase2_undeclared_sharing(children, overrides, flex_len, undeclared_count, &mut content_sizes);
+                phase2_undeclared_sharing(
+                    children,
+                    overrides,
+                    flex_len,
+                    undeclared_count,
+                    &mut content_sizes,
+                );
             }
 
             // ================ Phase 3: 最大余数法分配全局余数 ================
-            phase3_remainder_distribution(children, overrides, *direction, flex_len, pct_base, undeclared_count, declared_pct_sum, &mut content_sizes);
+            phase3_remainder_distribution(
+                children,
+                overrides,
+                *direction,
+                flex_len,
+                pct_base,
+                undeclared_count,
+                declared_pct_sum,
+                &mut content_sizes,
+            );
 
             // ================ 物理坐标计算 ================
             let mut physical_sizes: Vec<u16> = Vec::with_capacity(children.len());
             for (i, child) in children.iter().enumerate() {
                 let border_extra = match child {
-                    LayoutNode::Window { border: BorderStyle::Box, .. } => 2,
-                    LayoutNode::Window { border: BorderStyle::Line, .. } => {
-                        if *direction == Direction::Vertical { 1 } else { 0 }
+                    LayoutNode::Window {
+                        border: BorderStyle::Box,
+                        ..
+                    } => 2,
+                    LayoutNode::Window {
+                        border: BorderStyle::Line,
+                        ..
+                    } => {
+                        if *direction == Direction::Vertical {
+                            1
+                        } else {
+                            0
+                        }
                     }
                     _ => 0,
                 };
@@ -312,10 +376,16 @@ fn compute_rects(
     }
 }
 
-fn get_child_size(child: &LayoutNode, overrides: &std::collections::HashMap<String, WindowSize>) -> Option<WindowSize> {
+fn get_child_size(
+    child: &LayoutNode,
+    overrides: &std::collections::HashMap<String, WindowSize>,
+) -> Option<WindowSize> {
     match child {
         LayoutNode::Window { name, size, .. } => overrides.get(name).copied().or(*size),
-        LayoutNode::Container { id, percent, .. } => overrides.get(id).copied().or(percent.map(WindowSize::Percent)),
+        LayoutNode::Container { id, percent, .. } => overrides
+            .get(id)
+            .copied()
+            .or(percent.map(WindowSize::Percent)),
     }
 }
 
@@ -332,10 +402,16 @@ fn phase1_base_allocation(
         let s = match child_size {
             Some(WindowSize::Absolute(n)) | Some(WindowSize::Auto(n)) => n,
             Some(WindowSize::Absolute2D(w, h)) => {
-                if direction == Direction::Horizontal { w } else { h }
+                if direction == Direction::Horizontal {
+                    w
+                } else {
+                    h
+                }
             }
             Some(WindowSize::Percent(p)) => {
-                if pct_base == 0 { 0 } else {
+                if pct_base == 0 {
+                    0
+                } else {
                     (flex_len as u32 * p as u32 / pct_base as u32) as u16
                 }
             }
@@ -352,10 +428,16 @@ fn phase2_undeclared_sharing(
     undeclared_count: u16,
     content_sizes: &mut [u16],
 ) {
-    let declared_allocated: u16 = children.iter().enumerate()
+    let declared_allocated: u16 = children
+        .iter()
+        .enumerate()
         .filter_map(|(i, child)| {
             let child_size = get_child_size(child, overrides);
-            if matches!(child_size, Some(WindowSize::Percent(_))) { Some(content_sizes[i]) } else { None }
+            if matches!(child_size, Some(WindowSize::Percent(_))) {
+                Some(content_sizes[i])
+            } else {
+                None
+            }
         })
         .sum();
 
@@ -385,12 +467,21 @@ fn phase3_remainder_distribution(
     declared_pct_sum: u16,
     content_sizes: &mut [u16],
 ) {
-    let non_absolute_sum: u16 = children.iter().enumerate()
+    let non_absolute_sum: u16 = children
+        .iter()
+        .enumerate()
         .filter_map(|(i, child)| {
             let child_size = get_child_size(child, overrides);
-            if !matches!(child_size, Some(WindowSize::Absolute(_)) | Some(WindowSize::Absolute2D(_, _)) | Some(WindowSize::Auto(_))) {
+            if !matches!(
+                child_size,
+                Some(WindowSize::Absolute(_))
+                    | Some(WindowSize::Absolute2D(_, _))
+                    | Some(WindowSize::Auto(_))
+            ) {
                 Some(content_sizes[i])
-            } else { None }
+            } else {
+                None
+            }
         })
         .sum();
     let remainder = flex_len.saturating_sub(non_absolute_sum) as usize;
@@ -405,15 +496,24 @@ fn phase3_remainder_distribution(
         let mut fractional_parts: Vec<(usize, u64)> = Vec::new();
         for (i, child) in children.iter().enumerate() {
             let child_size = get_child_size(child, overrides);
-            if !matches!(child_size, Some(WindowSize::Absolute(_)) | Some(WindowSize::Absolute2D(_, _)) | Some(WindowSize::Auto(_))) {
+            if !matches!(
+                child_size,
+                Some(WindowSize::Absolute(_))
+                    | Some(WindowSize::Absolute2D(_, _))
+                    | Some(WindowSize::Auto(_))
+            ) {
                 let exact_x10000: u64 = match child_size {
                     Some(WindowSize::Percent(p)) => {
-                        if pct_base == 0 { 0 } else {
+                        if pct_base == 0 {
+                            0
+                        } else {
                             flex_len as u64 * p as u64 * 10000 / pct_base as u64
                         }
                     }
                     None => {
-                        if pct_base == 0 { 0 } else {
+                        if pct_base == 0 {
+                            0
+                        } else {
                             flex_len as u64 * undeclared_each_pct as u64 * 10000 / pct_base as u64
                         }
                     }
@@ -433,7 +533,9 @@ fn phase3_remainder_distribution(
         let distributed = fractional_parts.len().min(remainder);
         let leftover = remainder - distributed;
         if leftover > 0 {
-            if let Some(last) = content_sizes.last_mut() { *last += leftover as u16; }
+            if let Some(last) = content_sizes.last_mut() {
+                *last += leftover as u16;
+            }
         }
     }
 }
@@ -441,7 +543,10 @@ fn phase3_remainder_distribution(
 /// 计算给定物理矩形和边框样式下的纯内容区尺寸
 pub fn content_size(rect: &WindowRect, border: BorderStyle) -> (u16, u16) {
     let (oh_x, oh_y) = border.overhead();
-    (rect.width.saturating_sub(oh_x), rect.height.saturating_sub(oh_y))
+    (
+        rect.width.saturating_sub(oh_x),
+        rect.height.saturating_sub(oh_y),
+    )
 }
 
 pub fn default_layout() -> Layout {
@@ -467,12 +572,16 @@ pub fn default_layout() -> Layout {
 /// 将布局 AST 转换为紧凑的字符串表示
 pub fn layout_ast_to_string(node: &LayoutNode) -> String {
     match node {
-        LayoutNode::Window { name, size, border, .. } => {
+        LayoutNode::Window {
+            name, size, border, ..
+        } => {
             let size_str = match size {
                 Some(WindowSize::Percent(p)) => format!("{}%", *p as f64 / 100.0),
                 Some(WindowSize::Absolute(n)) => format!("{}", n),
                 Some(WindowSize::Absolute2D(w, h)) => format!("{}x{}", w, h),
-                Some(WindowSize::Percent2D(w, h)) => format!("{:.0}%x{:.0}%", *w as f64 / 100.0, *h as f64 / 100.0),
+                Some(WindowSize::Percent2D(w, h)) => {
+                    format!("{:.0}%x{:.0}%", *w as f64 / 100.0, *h as f64 / 100.0)
+                }
                 Some(WindowSize::Auto(n)) => format!("auto:{}", n), // 【新增】
                 None => String::new(),
             };
@@ -487,7 +596,11 @@ pub fn layout_ast_to_string(node: &LayoutNode) -> String {
                 format!("area({}){}:{}", size_str, border_str, name)
             }
         }
-        LayoutNode::Container { direction, children, .. } => {
+        LayoutNode::Container {
+            direction,
+            children,
+            ..
+        } => {
             let dir_str = match direction {
                 Direction::Horizontal => "H",
                 Direction::Vertical => "V",

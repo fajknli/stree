@@ -38,15 +38,15 @@
 // parse_component_prefixes、quote_if_needed。
 // ============================================================================
 
-pub mod state;
-pub mod partitions;
-pub mod layout;
-pub mod layers;
-pub mod signals;
 pub mod helpers;
+pub mod layers;
+pub mod layout;
 pub mod lifecycle;
-pub mod write;
+pub mod partitions;
+pub mod signals;
+pub mod state;
 pub mod transactions;
+pub mod write;
 
 // characterization 测试集中放这里：它们需要构造完整 Engine（走 Engine::new），
 // 独立成文件避免污染生产代码的阅读动线。

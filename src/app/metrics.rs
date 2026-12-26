@@ -6,7 +6,12 @@ use std::collections::HashMap;
 
 impl Engine {
     /// 预计算状态栏文本，在渲染前调用
-    pub fn update_status_bars(&mut self, term_width: u16, term_height: u16, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
+    pub fn update_status_bars(
+        &mut self,
+        term_width: u16,
+        term_height: u16,
+        all_rects: &[(WindowRect, String, BorderStyle, usize)],
+    ) {
         let mut m: HashMap<String, String> = HashMap::new();
         self.collect_metrics_into(term_width, term_height, all_rects, &mut m);
 
@@ -20,9 +25,13 @@ impl Engine {
                 let mut status_text = s.format_template.clone();
                 let show_msg = if let Some(expire) = s.message_expire {
                     std::time::Instant::now() < expire
-                } else { false };
+                } else {
+                    false
+                };
                 if show_msg {
-                    if let Some(msg) = &s.message { status_text = msg.clone(); }
+                    if let Some(msg) = &s.message {
+                        status_text = msg.clone();
+                    }
                 }
 
                 for (key, val) in m.iter() {
@@ -45,32 +54,67 @@ impl Engine {
 
         // --- 1. 树拓扑与图谱层 ---
         // 【P8】生效焦点树 + 本端生效选中（原 get_focused_tree_state 全局焦点 + 组件字段）
-        let tree_state = self.get_active_tree_name().and_then(|tn| {
-            self.components.get(&tn).map(|c| (tn, c))
-        });
+        let tree_state = self
+            .get_active_tree_name()
+            .and_then(|tn| self.components.get(&tn).map(|c| (tn, c)));
         if let Some((tn, Component::Tree(t))) = tree_state {
             let (sel_id, sel_idx) = self.tree_selection_of(&tn);
-            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
+            let sel = sel_id
+                .as_deref()
+                .and_then(|id| t.dataset.entity_map.get(id));
             m.insert("visible".into(), t.visible_ids.len().to_string());
             m.insert("total".into(), t.dataset.entities.len().to_string());
             m.insert("expanded".into(), t.expanded_ids.len().to_string());
             m.insert("roots".into(), t.root_tree.len().to_string());
             m.insert("relations".into(), t.dataset.relations.len().to_string());
             m.insert("idx".into(), (sel_idx + 1).to_string());
-            m.insert("depth".into(), t.visible_depths.get(sel_idx).map(|d| d.to_string()).unwrap_or_else(|| "0".into()));
+            m.insert(
+                "depth".into(),
+                t.visible_depths
+                    .get(sel_idx)
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "0".into()),
+            );
             m.insert("search".into(), t.search_query.clone().unwrap_or_default());
             m.insert("id".into(), sel_id.clone().unwrap_or_default());
-            m.insert("display".into(), sel.map(|e| e.display.clone()).unwrap_or_default());
-            m.insert("path".into(), sel.map(|e| e.path.clone()).unwrap_or_default());
-            m.insert("tags".into(), sel.map(|e| e.tags.clone()).unwrap_or_default());
-            m.insert("trees".into(), self.components.values().filter(|c| matches!(c, Component::Tree(_))).count().to_string());
+            m.insert(
+                "display".into(),
+                sel.map(|e| e.display.clone()).unwrap_or_default(),
+            );
+            m.insert(
+                "path".into(),
+                sel.map(|e| e.path.clone()).unwrap_or_default(),
+            );
+            m.insert(
+                "tags".into(),
+                sel.map(|e| e.tags.clone()).unwrap_or_default(),
+            );
+            m.insert(
+                "trees".into(),
+                self.components
+                    .values()
+                    .filter(|c| matches!(c, Component::Tree(_)))
+                    .count()
+                    .to_string(),
+            );
             m.insert("markable".into(), if t.markable { "Y" } else { "N" }.into());
             // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影；
             // 【P8】树定位键统一用生效树名（原 match focus.current）
             let tree_key = tn;
-            m.insert("scroll_v".into(), self.sinks.states.get(&self.sinks.active)
-                .and_then(|p| p.tree_v_scroll.get(&tree_key)).copied().unwrap_or(0).to_string());
-            m.insert("scroll_h".into(), self.tree_h_scroll_of(&tree_key).to_string());
+            m.insert(
+                "scroll_v".into(),
+                self.sinks
+                    .states
+                    .get(&self.sinks.active)
+                    .and_then(|p| p.tree_v_scroll.get(&tree_key))
+                    .copied()
+                    .unwrap_or(0)
+                    .to_string(),
+            );
+            m.insert(
+                "scroll_h".into(),
+                self.tree_h_scroll_of(&tree_key).unwrap_or(0).to_string(),
+            );
         }
 
         // --- 2. 预览窗与 I/O 层 ---
@@ -85,12 +129,23 @@ impl Engine {
                 // 【fix】加载态/内容/cached_id 读本端槽（P10）：组件字段是渲染期草稿区，
                 // 帧外恒 Empty/false —— buffer_kb/view_max_v/cached_id/loading 原恒 0/空。
                 let slot = self.view_slot_of(self.sinks.active, name);
-                if slot.map(|s| s.is_loading).unwrap_or(v.is_loading) { loading_count += 1; }
+                if slot.map(|s| s.is_loading).unwrap_or(v.is_loading) {
+                    loading_count += 1;
+                }
                 if focused_name.as_deref() == Some(name.as_str()) {
-                    let (rw, rh) = sink_pvs.and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0));
-                    let sv = sink_pvs.and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0);
+                    let (rw, rh) = sink_pvs
+                        .and_then(|p| p.view_rect.get(name))
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let sv = sink_pvs
+                        .and_then(|p| p.view_scroll.get(name))
+                        .copied()
+                        .unwrap_or(0);
                     m.insert("view_v".into(), sv.to_string());
-                    m.insert("view_h".into(), self.view_h_scroll_of(name).to_string());
+                    m.insert(
+                        "view_h".into(),
+                        self.view_h_scroll_of(name).unwrap_or(0).to_string(),
+                    );
                     m.insert("view_w".into(), rw.to_string());
                     m.insert("view_h_px".into(), rh.to_string());
 
@@ -103,51 +158,113 @@ impl Engine {
                     m.insert("buffer_kb".into(), (buffer_len / 1024).to_string());
 
                     // 与导航钳制同口径：本端槽真实行数 - rect 高
-                    m.insert("view_max_v".into(),
-                        self.view_content_lines(name).saturating_sub(rh as usize).to_string());
+                    m.insert(
+                        "view_max_v".into(),
+                        self.view_content_lines(name)
+                            .saturating_sub(rh as usize)
+                            .to_string(),
+                    );
                     m.insert("view_cmd".into(), v.cmd_template.clone());
-                    m.insert("cached_id".into(),
-                        slot.and_then(|s| s.cached_entity_id.clone()).unwrap_or_default());
+                    m.insert(
+                        "cached_id".into(),
+                        slot.and_then(|s| s.cached_entity_id.clone())
+                            .unwrap_or_default(),
+                    );
                 }
             }
         }
         m.insert("loading".into(), loading_count.to_string());
-        m.insert("views".into(), self.components.values().filter(|c| matches!(c, Component::View(_))).count().to_string());
+        m.insert(
+            "views".into(),
+            self.components
+                .values()
+                .filter(|c| matches!(c, Component::View(_)))
+                .count()
+                .to_string(),
+        );
 
         // --- 3. 布局与渲染引擎层 ---
-        m.insert("layers".into(), self.layout.layout_layers.iter().filter(|l| l.visible).count().to_string());
+        m.insert(
+            "layers".into(),
+            self.layout
+                .layout_layers
+                .iter()
+                .filter(|l| l.visible)
+                .count()
+                .to_string(),
+        );
         m.insert("windows".into(), all_rects.len().to_string());
-        m.insert("containers".into(), crate::layout::get_container_count().to_string());
-        m.insert("overrides".into(), self.layout.window_rect_overrides.len().to_string());
+        m.insert(
+            "containers".into(),
+            crate::layout::get_container_count().to_string(),
+        );
+        m.insert(
+            "overrides".into(),
+            self.layout.window_rect_overrides.len().to_string(),
+        );
         m.insert("dirty".into(), self.dirty_components.len().to_string());
         m.insert("edges".into(), self.drag.cached_edges.len().to_string());
-        m.insert("intersections".into(), self.drag.cached_intersections.len().to_string());
+        m.insert(
+            "intersections".into(),
+            self.drag.cached_intersections.len().to_string(),
+        );
         m.insert("cols".into(), term_width.to_string());
         m.insert("rows".into(), term_height.to_string());
         m.insert("prev_cols".into(), self.prev_term_size.0.to_string());
         m.insert("prev_rows".into(), self.prev_term_size.1.to_string());
 
-        let ast_str = self.layout.layout_layers.iter()
+        let ast_str = self
+            .layout
+            .layout_layers
+            .iter()
             .find(|l| l.visible)
             .map(|l| {
                 let s = layout_ast_to_string(&l.root);
-                if s.chars().count() > 60 { format!("{}...", s.chars().take(57).collect::<String>()) } else { s }
+                if s.chars().count() > 60 {
+                    format!("{}...", s.chars().take(57).collect::<String>())
+                } else {
+                    s
+                }
             })
             .unwrap_or_default();
         m.insert("ast".into(), ast_str);
 
         // --- 4. 交互与焦点层 ---
         // 采集无事件上下文：读活动端（与上方 focused_name 同源）。
-        m.insert("focus".into(), self.focused_view_of(self.sinks.active).unwrap_or_else(|| "None".into()));
+        m.insert(
+            "focus".into(),
+            self.focused_view_of(self.sinks.active)
+                .unwrap_or_else(|| "None".into()),
+        );
         m.insert("history".into(), self.focus_history.len().to_string());
-        m.insert("drag".into(), if self.drag.resize_target.is_some() { "RESIZE" } else { "" }.into());
-        m.insert("input".into(), if self.has_active_input() { "INPUT" } else { "" }.into());
+        m.insert(
+            "drag".into(),
+            if self.drag.resize_target.is_some() {
+                "RESIZE"
+            } else {
+                ""
+            }
+            .into(),
+        );
+        m.insert(
+            "input".into(),
+            if self.has_active_input() { "INPUT" } else { "" }.into(),
+        );
         m.insert("pending".into(), self.pending_view_reload.len().to_string());
-        m.insert("mouse".into(), if self.mouse.enabled { "ON" } else { "OFF" }.into());
+        m.insert(
+            "mouse".into(),
+            if self.mouse.enabled { "ON" } else { "OFF" }.into(),
+        );
 
         // --- 5. 系统与通信层 ---
-        m.insert("ipc_sock".into(), std::env::var("STREE_SOCK").unwrap_or_default());
+        m.insert(
+            "ipc_sock".into(),
+            std::env::var("STREE_SOCK").unwrap_or_default(),
+        );
         m.insert("pid".into(), std::process::id().to_string());
-        m.insert("init".into(), if self.is_initialized { "INIT" } else { "" }.into());
+        m.insert(
+            "init".into(),
+            if self.is_initialized { "INIT" } else { "" }.into(),
+        );
     }
 }

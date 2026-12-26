@@ -51,7 +51,13 @@ pub fn path_in_runtime(name: &str) -> std::io::Result<std::path::PathBuf> {
 /// daemon key → 安全文件名片段：只保留字母数字与 -_. ，其余替换为 '_'。
 pub fn sanitize_key(key: &str) -> String {
     key.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

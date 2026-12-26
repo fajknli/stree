@@ -32,16 +32,28 @@ impl BindConfig {
             signal_bindings: HashMap::new(),
         };
         let defaults = vec![
-            ("q", "__EXIT__"), ("esc", "__CLOSE_TOP_OVERLAY__"),
+            ("q", "__EXIT__"),
+            ("esc", "__CLOSE_TOP_OVERLAY__"),
             ("tab", "__CYCLE_LAYER__"),
-            ("up", "__UP__"), ("k", "__UP__"), ("down", "__DOWN__"), ("j", "__DOWN__"),
-            ("left", "__EXPAND__"), ("h", "__EXPAND__"), ("right", "__EXPAND__"), ("l", "__EXPAND__"),
-            ("g", "__TOP__"), ("G", "__BOTTOM__"),
-            ("H", "__SCROLL_LEFT__"), ("L", "__SCROLL_RIGHT__"),
-            ("ctrl-d", "__SCROLL_HALF_DOWN__"), ("ctrl-u", "__SCROLL_HALF_UP__"),
+            ("up", "__UP__"),
+            ("k", "__UP__"),
+            ("down", "__DOWN__"),
+            ("j", "__DOWN__"),
+            ("left", "__EXPAND__"),
+            ("h", "__EXPAND__"),
+            ("right", "__EXPAND__"),
+            ("l", "__EXPAND__"),
+            ("g", "__TOP__"),
+            ("G", "__BOTTOM__"),
+            ("H", "__SCROLL_LEFT__"),
+            ("L", "__SCROLL_RIGHT__"),
+            ("ctrl-d", "__SCROLL_HALF_DOWN__"),
+            ("ctrl-u", "__SCROLL_HALF_UP__"),
             ("enter", "__ENTER__"),
-            ("ctrl-h", "__FOCUS_LEFT__"), ("ctrl-l", "__FOCUS_RIGHT__"),
-            ("ctrl-k", "__FOCUS_UP__"), ("ctrl-j", "__FOCUS_DOWN__"),
+            ("ctrl-h", "__FOCUS_LEFT__"),
+            ("ctrl-l", "__FOCUS_RIGHT__"),
+            ("ctrl-k", "__FOCUS_UP__"),
+            ("ctrl-j", "__FOCUS_DOWN__"),
         ];
 
         let global_map = config.bindings.entry(None).or_default();
@@ -66,7 +78,9 @@ impl BindConfig {
                         map.insert(key, (args, is_silent));
                     }
                     ParsedBinding::Signal(scope, signal_name, args, is_silent) => {
-                        config.signal_bindings.insert((scope, signal_name), (args, is_silent));
+                        config
+                            .signal_bindings
+                            .insert((scope, signal_name), (args, is_silent));
                     }
                 }
             }
@@ -108,7 +122,11 @@ impl BindConfig {
         None
     }
 
-    pub fn get_signal_binding(&self, window_name: Option<&str>, signal: &str) -> Option<&(Vec<String>, bool)> {
+    pub fn get_signal_binding(
+        &self,
+        window_name: Option<&str>,
+        signal: &str,
+    ) -> Option<&(Vec<String>, bool)> {
         if let Some(win) = window_name {
             let local_key = (Some(win.to_string()), signal.to_string());
             if let Some(binding) = self.signal_bindings.get(&local_key) {
@@ -119,7 +137,11 @@ impl BindConfig {
         self.signal_bindings.get(&global_key)
     }
 
-    pub fn get_scoped_strict(&self, scope: Option<&str>, key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
+    pub fn get_scoped_strict(
+        &self,
+        scope: Option<&str>,
+        key: &KeyEvent,
+    ) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
 
@@ -145,7 +167,11 @@ impl BindConfig {
         None
     }
 
-    pub fn get_keymap(&self, keymaps: &[Option<&str>], key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
+    pub fn get_keymap(
+        &self,
+        keymaps: &[Option<&str>],
+        key: &KeyEvent,
+    ) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
 
@@ -153,7 +179,9 @@ impl BindConfig {
             if let KeyCode::Char(c) = code {
                 if c.is_ascii_alphabetic() {
                     modifiers = KeyModifiers::NONE;
-                    if c.is_ascii_lowercase() { code = KeyCode::Char(c.to_ascii_uppercase()); }
+                    if c.is_ascii_lowercase() {
+                        code = KeyCode::Char(c.to_ascii_uppercase());
+                    }
                 }
             }
         }
@@ -170,7 +198,11 @@ impl BindConfig {
         None
     }
 
-    pub fn get_keymap_strict(&self, keymaps: &[Option<&str>], key: &KeyEvent) -> Option<&(Vec<String>, bool)> {
+    pub fn get_keymap_strict(
+        &self,
+        keymaps: &[Option<&str>],
+        key: &KeyEvent,
+    ) -> Option<&(Vec<String>, bool)> {
         let mut code = key.code;
         let mut modifiers = key.modifiers;
 
@@ -178,7 +210,9 @@ impl BindConfig {
             if let KeyCode::Char(c) = code {
                 if c.is_ascii_alphabetic() {
                     modifiers = KeyModifiers::NONE;
-                    if c.is_ascii_lowercase() { code = KeyCode::Char(c.to_ascii_uppercase()); }
+                    if c.is_ascii_lowercase() {
+                        code = KeyCode::Char(c.to_ascii_uppercase());
+                    }
                 }
             }
         }
@@ -197,7 +231,11 @@ impl BindConfig {
         None
     }
 
-    pub fn get_signal_binding_keymap(&self, keymaps: &[Option<&str>], signal: &str) -> Option<&(Vec<String>, bool)> {
+    pub fn get_signal_binding_keymap(
+        &self,
+        keymaps: &[Option<&str>],
+        signal: &str,
+    ) -> Option<&(Vec<String>, bool)> {
         for &map_name in keymaps {
             let map_key = map_name.map(|s| s.to_string());
             let key = (map_key, signal.to_string());
@@ -215,7 +253,9 @@ impl BindConfig {
 
 fn parse_binding(input: &str) -> Option<ParsedBinding> {
     let trimmed = input.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
 
     let eq_pos = trimmed.find('=')?;
     let left_side = trimmed[..eq_pos].trim();
@@ -268,7 +308,8 @@ fn parse_binding(input: &str) -> Option<ParsedBinding> {
 fn parse_key_desc(desc: &str) -> Option<KeyEvent> {
     let lower = desc.to_lowercase();
 
-    let (modifier, key_part_original) = if lower.starts_with("ctrl-") || lower.starts_with("ctrl+") {
+    let (modifier, key_part_original) = if lower.starts_with("ctrl-") || lower.starts_with("ctrl+")
+    {
         (KeyModifiers::CONTROL, &desc[5..])
     } else if lower.starts_with("alt-") || lower.starts_with("alt+") {
         (KeyModifiers::ALT, &desc[4..])
@@ -281,20 +322,37 @@ fn parse_key_desc(desc: &str) -> Option<KeyEvent> {
     let key_part = key_part_original.to_lowercase();
 
     let code = match key_part.as_str() {
-        "f1" => KeyCode::F(1), "f2" => KeyCode::F(2), "f3" => KeyCode::F(3),
-        "f4" => KeyCode::F(4), "f5" => KeyCode::F(5), "f6" => KeyCode::F(6),
-        "f7" => KeyCode::F(7), "f8" => KeyCode::F(8), "f9" => KeyCode::F(9),
-        "f10" => KeyCode::F(10), "f11" => KeyCode::F(11), "f12" => KeyCode::F(12),
-        "enter" => KeyCode::Enter, "esc" => KeyCode::Esc, "tab" => KeyCode::Tab,
-        "backspace" => KeyCode::Backspace, "delete" => KeyCode::Delete,
-        "space" => KeyCode::Char(' '), "up" => KeyCode::Up, "down" => KeyCode::Down,
-        "left" => KeyCode::Left, "right" => KeyCode::Right, "home" => KeyCode::Home,
-        "end" => KeyCode::End, "pageup" => KeyCode::PageUp, "pagedown" => KeyCode::PageDown,
+        "f1" => KeyCode::F(1),
+        "f2" => KeyCode::F(2),
+        "f3" => KeyCode::F(3),
+        "f4" => KeyCode::F(4),
+        "f5" => KeyCode::F(5),
+        "f6" => KeyCode::F(6),
+        "f7" => KeyCode::F(7),
+        "f8" => KeyCode::F(8),
+        "f9" => KeyCode::F(9),
+        "f10" => KeyCode::F(10),
+        "f11" => KeyCode::F(11),
+        "f12" => KeyCode::F(12),
+        "enter" => KeyCode::Enter,
+        "esc" => KeyCode::Esc,
+        "tab" => KeyCode::Tab,
+        "backspace" => KeyCode::Backspace,
+        "delete" => KeyCode::Delete,
+        "space" => KeyCode::Char(' '),
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" => KeyCode::PageUp,
+        "pagedown" => KeyCode::PageDown,
         "quote" => KeyCode::Char('\''),
         s if s.chars().count() == 1 => {
             let c = key_part_original.chars().next().unwrap();
             KeyCode::Char(c)
-        },
+        }
         _ => {
             return None;
         }
@@ -358,15 +416,21 @@ pub(crate) fn split_args(s: &str) -> Vec<String> {
         }
 
         match in_quote {
-            Some(q) if c == q => { in_quote = None; }
-            None if c == '\'' || c == '"' => { in_quote = Some(c); }
+            Some(q) if c == q => {
+                in_quote = None;
+            }
+            None if c == '\'' || c == '"' => {
+                in_quote = Some(c);
+            }
             None if c.is_whitespace() => {
                 if !current.is_empty() {
                     args.push(current.clone());
                     current.clear();
                 }
             }
-            _ => { current.push(c); }
+            _ => {
+                current.push(c);
+            }
         }
     }
     if !current.is_empty() {
@@ -381,7 +445,9 @@ mod tests {
 
     #[test]
     fn test_parse_simple_key() {
-        if let ParsedBinding::Key(scope, key, args, silent) = parse_binding("enter=edit {path}").unwrap() {
+        if let ParsedBinding::Key(scope, key, args, silent) =
+            parse_binding("enter=edit {path}").unwrap()
+        {
             assert_eq!(scope, None);
             assert_eq!(key.code, KeyCode::Enter);
             assert_eq!(args, vec!["edit", "{path}"]);
@@ -393,7 +459,9 @@ mod tests {
 
     #[test]
     fn test_parse_scoped_key() {
-        if let ParsedBinding::Key(scope, key, args, _silent) = parse_binding("RenameInput:enter=edit {path}").unwrap() {
+        if let ParsedBinding::Key(scope, key, args, _silent) =
+            parse_binding("RenameInput:enter=edit {path}").unwrap()
+        {
             assert_eq!(scope, Some("RenameInput".to_string()));
             assert_eq!(key.code, KeyCode::Enter);
             assert_eq!(args, vec!["edit", "{path}"]);
@@ -405,7 +473,9 @@ mod tests {
     #[test]
     fn test_parse_multi_colon_scope_key() {
         // "where1:where2:where3" is the scope, "enter" is the key
-        if let ParsedBinding::Key(scope, key, args, _silent) = parse_binding("where1:where2:where3:enter=do").unwrap() {
+        if let ParsedBinding::Key(scope, key, args, _silent) =
+            parse_binding("where1:where2:where3:enter=do").unwrap()
+        {
             assert_eq!(scope, Some("where1:where2:where3".to_string()));
             assert_eq!(key.code, KeyCode::Enter);
             assert_eq!(args, vec!["do"]);
@@ -416,7 +486,9 @@ mod tests {
 
     #[test]
     fn test_parse_silent_key() {
-        if let ParsedBinding::Key(_, key, args, silent) = parse_binding("ctrl-t=@switch-view.sh").unwrap() {
+        if let ParsedBinding::Key(_, key, args, silent) =
+            parse_binding("ctrl-t=@switch-view.sh").unwrap()
+        {
             assert_eq!(key.code, KeyCode::Char('t'));
             assert_eq!(args, vec!["switch-view.sh"]);
             assert!(silent);
@@ -448,7 +520,9 @@ mod tests {
     fn test_parse_multi_colon_scope_signal() {
         // "where1:where2" is the scope, "focus" is the signal
         let config = BindConfig::parse(&["where1:where2:focus=cmd".to_string()]);
-        let binding = config.get_signal_binding(Some("where1:where2"), "focus").unwrap();
+        let binding = config
+            .get_signal_binding(Some("where1:where2"), "focus")
+            .unwrap();
         assert_eq!(binding.0, vec!["cmd"]);
     }
 

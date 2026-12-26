@@ -1,22 +1,22 @@
 // src/ui/mod.rs
 
+pub mod buffer;
 pub mod primitives;
 pub mod renderer;
 pub mod tree_view;
-pub mod buffer;
 
-use crate::app::{Component, Engine};
 use crate::app::view::ViewContent; // 【新增】引入枚举
-use crate::layout::{WindowRect, BorderStyle};
+use crate::app::{Component, Engine};
+use crate::layout::{BorderStyle, WindowRect};
 use crossterm::style::Color;
-use std::io::Write;
 use crossterm::{cursor, QueueableCommand};
+use std::io::Write;
 use unicode_width::UnicodeWidthStr;
 
-use renderer::WindowRenderer;
-use primitives::clip_rect_to_term;
-use tree_view::draw_tree_window;
 use buffer::{Buffer, Cell};
+use primitives::clip_rect_to_term;
+use renderer::WindowRenderer;
+use tree_view::draw_tree_window;
 
 use std::cell::RefCell;
 
@@ -79,39 +79,72 @@ pub trait RenderSink {
 
 #[derive(Default)]
 pub struct BasicSink {
-    last_sent: Option<Buffer>,      // diff 基准（原 PREV_BUFFER 槽位，语义见 trait 文档）
-    curr_buffer: Option<Buffer>,    // 工作缓冲（原 CURR_BUFFER）
+    last_sent: Option<Buffer>, // diff 基准（原 PREV_BUFFER 槽位，语义见 trait 文档）
+    curr_buffer: Option<Buffer>, // 工作缓冲（原 CURR_BUFFER）
     cursor_pos: Option<(u16, u16)>, // 原 CURSOR_POS
-    term_size: TermSize,            // 原 RenderCtx.term_size（4b 迁入；默认 0x0，两循环首帧前必 set）
-    last_sent_show: bool,           // 原 AttachServer.last_sent_show（4b 迁入）
+    term_size: TermSize,       // 原 RenderCtx.term_size（4b 迁入；默认 0x0，两循环首帧前必 set）
+    last_sent_show: bool,      // 原 AttachServer.last_sent_show（4b 迁入）
     prev_rects: std::collections::HashMap<String, WindowRect>, // 【S5】上次渲染矩形集（原 Engine.prev_rects 渲染比对身份迁入）
-    sink_id: u64,                  // 【S6】per-sink 演示态 key（Default = 0）
+    sink_id: u64, // 【S6】per-sink 演示态 key（Default = 0）
     view_cache: std::collections::HashMap<String, ViewCacheEntry>, // 【Phase3】视图渲染缓存（Default 空 map）
 }
 
 impl RenderSink for BasicSink {
-    fn term_size(&self) -> TermSize { self.term_size }
-    fn set_term_size(&mut self, size: TermSize) { self.term_size = size; }
-    fn take_curr_buffer(&mut self) -> Option<Buffer> { self.curr_buffer.take() }
-    fn give_curr_buffer(&mut self, buf: Option<Buffer>) { self.curr_buffer = buf; }
-    fn last_sent_mut(&mut self) -> &mut Option<Buffer> { &mut self.last_sent }
-    fn clear_cursor(&mut self) { self.cursor_pos = None; }
-    fn cursor_slot(&mut self) -> &mut Option<(u16, u16)> { &mut self.cursor_pos }
-    fn cursor_pos(&self) -> Option<(u16, u16)> { self.cursor_pos }
-    fn last_sent_show(&self) -> bool { self.last_sent_show }
-    fn set_last_sent_show(&mut self, show: bool) { self.last_sent_show = show; }
-    fn prev_rects_is_empty(&self) -> bool { self.prev_rects.is_empty() }
-    fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>) { self.prev_rects = rects; }
-    fn sink_id(&self) -> u64 { self.sink_id }
-    fn view_cache_get(&self, name: &str) -> Option<&ViewCacheEntry> { self.view_cache.get(name) }
-    fn view_cache_put(&mut self, name: &str, entry: ViewCacheEntry) { self.view_cache.insert(name.to_string(), entry); }
+    fn term_size(&self) -> TermSize {
+        self.term_size
+    }
+    fn set_term_size(&mut self, size: TermSize) {
+        self.term_size = size;
+    }
+    fn take_curr_buffer(&mut self) -> Option<Buffer> {
+        self.curr_buffer.take()
+    }
+    fn give_curr_buffer(&mut self, buf: Option<Buffer>) {
+        self.curr_buffer = buf;
+    }
+    fn last_sent_mut(&mut self) -> &mut Option<Buffer> {
+        &mut self.last_sent
+    }
+    fn clear_cursor(&mut self) {
+        self.cursor_pos = None;
+    }
+    fn cursor_slot(&mut self) -> &mut Option<(u16, u16)> {
+        &mut self.cursor_pos
+    }
+    fn cursor_pos(&self) -> Option<(u16, u16)> {
+        self.cursor_pos
+    }
+    fn last_sent_show(&self) -> bool {
+        self.last_sent_show
+    }
+    fn set_last_sent_show(&mut self, show: bool) {
+        self.last_sent_show = show;
+    }
+    fn prev_rects_is_empty(&self) -> bool {
+        self.prev_rects.is_empty()
+    }
+    fn set_prev_rects(&mut self, rects: std::collections::HashMap<String, WindowRect>) {
+        self.prev_rects = rects;
+    }
+    fn sink_id(&self) -> u64 {
+        self.sink_id
+    }
+    fn view_cache_get(&self, name: &str) -> Option<&ViewCacheEntry> {
+        self.view_cache.get(name)
+    }
+    fn view_cache_put(&mut self, name: &str, entry: ViewCacheEntry) {
+        self.view_cache.insert(name.to_string(), entry);
+    }
 }
 
 impl BasicSink {
     /// 【P1】多投影构造：前台与首投影仍可用 `default()`（id=0，兼容 v1 单投影字节流）；
     /// 其余 attach 会话用 with_sink_id(id) 起独立 id —— per-sink 演示态/渲染基准互不污染。
     pub fn with_sink_id(id: u64) -> Self {
-        Self { sink_id: id, ..Default::default() }
+        Self {
+            sink_id: id,
+            ..Default::default()
+        }
     }
 }
 
@@ -137,14 +170,22 @@ pub struct TextStyle {
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { fg: Color::Reset, bg: None, bold: false }
+        Self {
+            fg: Color::Reset,
+            bg: None,
+            bold: false,
+        }
     }
 }
 
-pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
+pub fn render_all<W: Write>(
+    ctx: &mut RenderCtx,
+    sink: &mut dyn RenderSink,
+    all_rects: &[(WindowRect, String, BorderStyle, usize)],
+    out: &mut W,
+) -> std::io::Result<()> {
     // 【S6】声明本帧活动投影（原 impl 内逻辑前置：【P10】水合必须在 active_sink 就位后进行）
     ctx.engine.sinks.active = sink.sink_id();
-
 
     // 【P10】per-sink 视图内容水合：本端槽 ↔ 共享草稿字段零拷贝 swap —— 渲染管线照旧
     // 读写 ViewState.content/graphic_dirty/needs_graphic_clear，帧尾换回本端槽。
@@ -176,7 +217,12 @@ pub fn render_all<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_
     r
 }
 
-fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all_rects: &[(WindowRect, String, BorderStyle, usize)], out: &mut W) -> std::io::Result<()> {
+fn render_all_impl<W: Write>(
+    ctx: &mut RenderCtx,
+    sink: &mut dyn RenderSink,
+    all_rects: &[(WindowRect, String, BorderStyle, usize)],
+    out: &mut W,
+) -> std::io::Result<()> {
     let sink_size = sink.term_size();
     let term_width = sink_size.columns as usize;
     let term_height = sink_size.rows as usize;
@@ -194,8 +240,12 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         // selected_bg / error_bg 上，直接 Clear 会把整屏染成那个颜色，
         // 而下方 diff 会跳过"空格+默认色"的格子，染色永远无法自愈。
         // 必须先把 SGR 全复位，再清屏。
-        out.queue(crossterm::style::SetAttribute(crossterm::style::Attribute::Reset))?;
-        out.queue(crossterm::terminal::Clear(crossterm::terminal::ClearType::All))?;
+        out.queue(crossterm::style::SetAttribute(
+            crossterm::style::Attribute::Reset,
+        ))?;
+        out.queue(crossterm::terminal::Clear(
+            crossterm::terminal::ClearType::All,
+        ))?;
         for comp in ctx.engine.components.values_mut() {
             if let Component::View(v) = comp {
                 // 【修改】如果是 Graphic 且非空，则标记 dirty
@@ -209,7 +259,10 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     sink.clear_cursor();
 
     let mut curr_buffer_opt = sink.take_curr_buffer();
-    let mut curr_buffer = if curr_buffer_opt.as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
+    let mut curr_buffer = if curr_buffer_opt
+        .as_ref()
+        .map_or(true, |p| p.width != term_width || p.height != term_height)
+    {
         Buffer::empty(term_width, term_height)
     } else {
         let mut buf = curr_buffer_opt.take().unwrap();
@@ -221,13 +274,16 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     let mut pending_graphics: Vec<(u16, u16, u16, u16, String, Vec<u8>)> = Vec::new();
     let mut pending_clears: Vec<(u16, u16, u16, u16, bool)> = Vec::new();
 
-
-    let mut visible_rects: Vec<&(WindowRect, String, BorderStyle, usize)> = all_rects.iter().filter(|r| ctx.engine.components.contains_key(&r.1)).collect();
+    let mut visible_rects: Vec<&(WindowRect, String, BorderStyle, usize)> = all_rects
+        .iter()
+        .filter(|r| ctx.engine.components.contains_key(&r.1))
+        .collect();
     visible_rects.sort_by_key(|e| e.3);
 
     for (rect, name, border, _z_index) in visible_rects {
         let safe_rect = match clip_rect_to_term(rect, term_width as u16, term_height as u16) {
-            Some(r) => r, None => continue,
+            Some(r) => r,
+            None => continue,
         };
 
         let rendering_name = {
@@ -254,7 +310,11 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         // 必须在 components 可变借用之前取值 —— focused_view_of 是 &self 全引擎
         // 方法，与下方 get_mut 字段借用互斥（旧代码读 focus.current 字段可拆借，方法不行）。
         // 渲染期无事件上下文：本帧渲染的即前台端，sinks.active 就是本帧渲染端 sid。
-        let is_focused = ctx.engine.focused_view_of(ctx.engine.sinks.active).as_deref() == Some(name.as_str());
+        let is_focused = ctx
+            .engine
+            .focused_view_of(ctx.engine.sinks.active)
+            .as_deref()
+            == Some(name.as_str());
 
         let comp_opt = ctx.engine.components.get_mut(&rendering_name);
 
@@ -268,9 +328,20 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         let title = title_string.as_deref();
 
         let border_chars = ctx.engine.border_chars.get(name).map(|s| s.as_str());
-        let border_color = if is_focused { ctx.engine.ui_theme.border_focused } else { ctx.engine.ui_theme.border_unfocused };
+        let border_color = if is_focused {
+            ctx.engine.ui_theme.border_focused
+        } else {
+            ctx.engine.ui_theme.border_unfocused
+        };
 
-        primitives::draw_border(&mut curr_buffer, &safe_rect, title, *border, border_color, border_chars)?;
+        primitives::draw_border(
+            &mut curr_buffer,
+            &safe_rect,
+            title,
+            *border,
+            border_color,
+            border_chars,
+        )?;
         let is_floating = *_z_index > 0;
 
         // 【Phase3】renderer 改按分支创建：View 走缓存路径，需要独占 sink 做缓存存取，
@@ -278,18 +349,62 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
         if let Some(comp) = comp_opt {
             match comp {
                 Component::Tree(t) => {
-                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
-                    render_tree_comp(&mut renderer, t, ctx.style_engine, sink_tree_v, sink_tree_h, sink_tree_sel.as_deref(), is_focused, &ctx.engine.ui_theme)?;
+                    let mut renderer = WindowRenderer::new(
+                        &mut curr_buffer,
+                        safe_rect,
+                        *border,
+                        is_floating,
+                        sink.cursor_slot(),
+                        8,
+                    );
+                    render_tree_comp(
+                        &mut renderer,
+                        t,
+                        ctx.style_engine,
+                        sink_tree_v.unwrap_or(0),
+                        sink_tree_h.unwrap_or(0),
+                        sink_tree_sel.as_deref(),
+                        is_focused,
+                        &ctx.engine.ui_theme,
+                    )?;
                 }
                 Component::View(v) => {
-                    render_view_cached(sink, &mut curr_buffer, v, safe_rect, *border, is_floating, is_focused, &rendering_name, sink_view_v, sink_view_h, &mut pending_graphics, &mut pending_clears, &ctx.engine.ui_theme)?;
+                    render_view_cached(
+                        sink,
+                        &mut curr_buffer,
+                        v,
+                        safe_rect,
+                        *border,
+                        is_floating,
+                        is_focused,
+                        &rendering_name,
+                        sink_view_v.unwrap_or(0),
+                        sink_view_h.unwrap_or(0),
+                        &mut pending_graphics,
+                        &mut pending_clears,
+                        &ctx.engine.ui_theme,
+                    )?;
                 }
                 Component::StatusBar(s) => {
-                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
+                    let mut renderer = WindowRenderer::new(
+                        &mut curr_buffer,
+                        safe_rect,
+                        *border,
+                        is_floating,
+                        sink.cursor_slot(),
+                        8,
+                    );
                     render_statusbar_comp(&mut renderer, s, &ctx.engine.ui_theme)?;
                 }
                 Component::Input(i) => {
-                    let mut renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, *border, is_floating, sink.cursor_slot(), 8);
+                    let mut renderer = WindowRenderer::new(
+                        &mut curr_buffer,
+                        safe_rect,
+                        *border,
+                        is_floating,
+                        sink.cursor_slot(),
+                        8,
+                    );
                     render_input_comp(&mut renderer, i, &ctx.engine.ui_theme)?;
                 }
             }
@@ -297,13 +412,30 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     }
 
     if let Some(err) = &ctx.engine.last_error {
-        let status_rect_opt = all_rects.iter().find(|(_, n, _, _)| matches!(ctx.engine.components.get(n), Some(Component::StatusBar(_)))).map(|(r, _, _, _)| *r);
+        let status_rect_opt = all_rects
+            .iter()
+            .find(|(_, n, _, _)| {
+                matches!(ctx.engine.components.get(n), Some(Component::StatusBar(_)))
+            })
+            .map(|(r, _, _, _)| *r);
         if let Some(rect) = status_rect_opt {
-            let safe_rect = clip_rect_to_term(&rect, term_width as u16, term_height as u16).unwrap_or(rect);
-            let mut err_renderer = WindowRenderer::new(&mut curr_buffer, safe_rect, BorderStyle::None, true, sink.cursor_slot(), 8);
+            let safe_rect =
+                clip_rect_to_term(&rect, term_width as u16, term_height as u16).unwrap_or(rect);
+            let mut err_renderer = WindowRenderer::new(
+                &mut curr_buffer,
+                safe_rect,
+                BorderStyle::None,
+                true,
+                sink.cursor_slot(),
+                8,
+            );
             err_renderer.clear_row(0)?;
             let err_text = format!(" ERR: {} ", err);
-            let style = TextStyle { fg: ctx.engine.ui_theme.error_fg, bg: Some(ctx.engine.ui_theme.error_bg), ..Default::default() };
+            let style = TextStyle {
+                fg: ctx.engine.ui_theme.error_fg,
+                bg: Some(ctx.engine.ui_theme.error_bg),
+                ..Default::default()
+            };
             err_renderer.print(0, 0, &err_text, style, 0)?;
         }
     }
@@ -320,7 +452,12 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     clear_pending_graphics(out, &pending_clears)?;
 
     // 2. 执行文本 Diff 刷新（【2a 步骤 4b】diff 基准 = sink.last_sent，即"上次真正发出去的"）
-    if force_full || sink.last_sent_mut().as_ref().map_or(true, |p| p.width != term_width || p.height != term_height) {
+    if force_full
+        || sink
+            .last_sent_mut()
+            .as_ref()
+            .map_or(true, |p| p.width != term_width || p.height != term_height)
+    {
         *sink.last_sent_mut() = Some(Buffer::empty(term_width, term_height));
     }
 
@@ -336,7 +473,10 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     // 【P2 去交织】多投影下 N 端逐帧渲染会交织写入同一文件，回归 diff 无法对齐
     // → 只记录 sink 0（void 空转 / 首投影）的帧流；其余端渲染照常下发，只是不进落盘。
     if sink.sink_id() == 0 {
-        FRAME_DUMP.with(|d| d.borrow_mut().record(sink.last_sent_mut().as_ref().unwrap()));
+        FRAME_DUMP.with(|d| {
+            d.borrow_mut()
+                .record(sink.last_sent_mut().as_ref().unwrap())
+        });
     }
 
     // 3. 统一绘制新图片（消费 pending_graphics，避免 clone）
@@ -372,8 +512,15 @@ fn render_all_impl<W: Write>(ctx: &mut RenderCtx, sink: &mut dyn RenderSink, all
     Ok(())
 }
 
-pub fn calc_scroll_offset(selected_idx: usize, visible_count: usize, max_rows: usize, current_offset: usize) -> usize {
-    if visible_count <= max_rows { return 0; }
+pub fn calc_scroll_offset(
+    selected_idx: usize,
+    visible_count: usize,
+    max_rows: usize,
+    current_offset: usize,
+) -> usize {
+    if visible_count <= max_rows {
+        return 0;
+    }
     let max_offset = visible_count - max_rows;
     if selected_idx < current_offset {
         selected_idx
@@ -381,7 +528,8 @@ pub fn calc_scroll_offset(selected_idx: usize, visible_count: usize, max_rows: u
         selected_idx - max_rows + 1
     } else {
         current_offset
-    }.min(max_offset)
+    }
+    .min(max_offset)
 }
 
 // ================= 组件渲染提取逻辑 =================
@@ -402,8 +550,19 @@ fn render_tree_comp(
     // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 t.v_scroll 字段）。
     // 【P7】h_scroll 同样由 render_all 按 per-sink 演示态传入（原读 t.h_scroll 字段）。
     // 【P8】selected_id 由 render_all 按 per-sink 生效选中传入（原读 t.selected_id 字段）。
-    let drawn = draw_tree_window(renderer, t, style_engine, scroll_offset, h_scroll, selected_id, is_focused, ui_theme)?;
-    for i in drawn as u16..max_rows as u16 { renderer.clear_row(i)?; }
+    let drawn = draw_tree_window(
+        renderer,
+        t,
+        style_engine,
+        scroll_offset,
+        h_scroll,
+        selected_id,
+        is_focused,
+        ui_theme,
+    )?;
+    for i in drawn as u16..max_rows as u16 {
+        renderer.clear_row(i)?;
+    }
     Ok(())
 }
 
@@ -430,7 +589,14 @@ fn render_view_comp(
                 // 【核心优化】用 mem::take 移走内容，避免 4MB clone！
                 // 渲染完毕后在函数末尾放回去
                 if let ViewContent::Graphic(bytes) = std::mem::take(&mut v.content) {
-                    pending_graphics.push((offset_x, offset_y, img_w, img_h, rendering_name.to_string(), bytes));
+                    pending_graphics.push((
+                        offset_x,
+                        offset_y,
+                        img_w,
+                        img_h,
+                        rendering_name.to_string(),
+                        bytes,
+                    ));
                 }
                 v.graphic_dirty = false;
             }
@@ -453,8 +619,15 @@ fn render_view_comp(
             let max_rows = renderer.content_height() as usize;
             // 【S1】max_offset 不再存储，渲染用本窗口尺寸现算（多投影各算各的，互不污染）
             let actual_offset = scroll_offset.min(v.max_offset_for(max_rows));
-            let color = if is_focused { ui_theme.view_focused } else { ui_theme.view_unfocused };
-            let style = TextStyle { fg: color, ..Default::default() };
+            let color = if is_focused {
+                ui_theme.view_focused
+            } else {
+                ui_theme.view_unfocused
+            };
+            let style = TextStyle {
+                fg: color,
+                ..Default::default()
+            };
             for i in 0..max_rows {
                 renderer.clear_row(i as u16)?;
                 if let Some(line) = lines.get(i + actual_offset) {
@@ -485,8 +658,13 @@ fn render_statusbar_comp(
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let max_rows = renderer.content_height() as u16;
-    for i in 0..max_rows { renderer.clear_row(i)?; }
-    let style = TextStyle { fg: ui_theme.statusbar_fg, ..Default::default() };
+    for i in 0..max_rows {
+        renderer.clear_row(i)?;
+    }
+    let style = TextStyle {
+        fg: ui_theme.statusbar_fg,
+        ..Default::default()
+    };
     renderer.print(0, 0, &s.current_text, style, 0)?;
     Ok(())
 }
@@ -497,12 +675,20 @@ fn render_input_comp(
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let max_rows = renderer.content_height() as u16;
-    for r in 0..max_rows { renderer.clear_row(r)?; }
+    for r in 0..max_rows {
+        renderer.clear_row(r)?;
+    }
 
-    let prefix_style = TextStyle { fg: ui_theme.input_prefix, ..Default::default() };
+    let prefix_style = TextStyle {
+        fg: ui_theme.input_prefix,
+        ..Default::default()
+    };
     renderer.print(0, 0, &i.prefix, prefix_style, 0)?;
     let prefix_w = UnicodeWidthStr::width(i.prefix.as_str()) as u16;
-    let buffer_style = TextStyle { fg: ui_theme.input_buffer, ..Default::default() };
+    let buffer_style = TextStyle {
+        fg: ui_theme.input_buffer,
+        ..Default::default()
+    };
     renderer.print(prefix_w, 0, &i.buffer, buffer_style, 0)?;
     renderer.show_cursor(prefix_w + i.cursor as u16, 0)?;
     Ok(())
@@ -548,7 +734,15 @@ fn render_view_cached(
         && !v.needs_graphic_clear;
 
     if cacheable {
-        let key = view_cache_key(v, content_w, content_h, scroll_v, scroll_h, is_focused, is_floating);
+        let key = view_cache_key(
+            v,
+            content_w,
+            content_h,
+            scroll_v,
+            scroll_h,
+            is_focused,
+            is_floating,
+        );
         let expected = content_w as usize * content_h as usize;
         let hit = match sink.view_cache_get(name) {
             Some(entry) if entry.key == key && entry.cells.len() == expected => {
@@ -557,12 +751,32 @@ fn render_view_cached(
             }
             _ => false,
         };
-        if hit { return Ok(()); }
+        if hit {
+            return Ok(());
+        }
 
         // 未命中：正常渲染，随后回读存缓存
         let mut dummy_cursor: Option<(u16, u16)> = None;
-        let mut renderer = WindowRenderer::new(&mut *buffer, safe_rect, border, is_floating, &mut dummy_cursor, v.tab_width);
-        render_view_comp(&mut renderer, v, safe_rect, is_focused, name, scroll_v, scroll_h, pending_graphics, pending_clears, ui_theme)?;
+        let mut renderer = WindowRenderer::new(
+            &mut *buffer,
+            safe_rect,
+            border,
+            is_floating,
+            &mut dummy_cursor,
+            v.tab_width,
+        );
+        render_view_comp(
+            &mut renderer,
+            v,
+            safe_rect,
+            is_focused,
+            name,
+            scroll_v,
+            scroll_h,
+            pending_graphics,
+            pending_clears,
+            ui_theme,
+        )?;
         drop(renderer);
         let cells = read_cells(buffer, base_x, base_y, content_w, content_h);
         sink.view_cache_put(name, ViewCacheEntry { key, cells });
@@ -571,14 +785,40 @@ fn render_view_cached(
 
     // 不可缓存（Graphic / Empty / Pixels / 待清图形残留）：直渲
     let mut dummy_cursor: Option<(u16, u16)> = None;
-    let mut renderer = WindowRenderer::new(&mut *buffer, safe_rect, border, is_floating, &mut dummy_cursor, v.tab_width);
-    render_view_comp(&mut renderer, v, safe_rect, is_focused, name, scroll_v, scroll_h, pending_graphics, pending_clears, ui_theme)?;
+    let mut renderer = WindowRenderer::new(
+        &mut *buffer,
+        safe_rect,
+        border,
+        is_floating,
+        &mut dummy_cursor,
+        v.tab_width,
+    );
+    render_view_comp(
+        &mut renderer,
+        v,
+        safe_rect,
+        is_focused,
+        name,
+        scroll_v,
+        scroll_h,
+        pending_graphics,
+        pending_clears,
+        ui_theme,
+    )?;
     Ok(())
 }
 
 /// 【Phase3】缓存键：内容 FNV-1a 哈希 + 尺寸/滚动/tab/焦点/浮层 混入。
 /// 用哈希不用版本号：哈希自维护，版本号要在每个内容写入点手动 bump，漏一个就串帧。
-fn view_cache_key(v: &crate::app::ViewState, cw: u16, ch: u16, scroll_v: usize, scroll_h: usize, focused: bool, floating: bool) -> u64 {
+fn view_cache_key(
+    v: &crate::app::ViewState,
+    cw: u16,
+    ch: u16,
+    scroll_v: usize,
+    scroll_h: usize,
+    focused: bool,
+    floating: bool,
+) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     if let ViewContent::Text(t) = &v.content {
         for b in t.as_bytes() {
@@ -586,7 +826,15 @@ fn view_cache_key(v: &crate::app::ViewState, cw: u16, ch: u16, scroll_v: usize, 
             h = h.wrapping_mul(0x100000001b3);
         }
     }
-    for x in [cw as u64, ch as u64, scroll_v as u64, scroll_h as u64, v.tab_width as u64, focused as u64, floating as u64] {
+    for x in [
+        cw as u64,
+        ch as u64,
+        scroll_v as u64,
+        scroll_h as u64,
+        v.tab_width as u64,
+        focused as u64,
+        floating as u64,
+    ] {
         h ^= x;
         h = h.wrapping_mul(0x100000001b3);
         h ^= 0xff;
@@ -600,7 +848,9 @@ fn blit_cells(buffer: &mut Buffer, base_x: u16, base_y: u16, w: u16, h: u16, cel
     for cy in 0..h as usize {
         for cx in 0..w as usize {
             let idx = cy * w as usize + cx;
-            if idx >= cells.len() { return; }
+            if idx >= cells.len() {
+                return;
+            }
             let bx = base_x as usize + cx;
             let by = base_y as usize + cy;
             if bx < buffer.width && by < buffer.height {
@@ -704,29 +954,47 @@ impl FrameDump {
             .and_then(|p| match std::fs::File::create(p.trim()) {
                 Ok(f) => Some(std::io::BufWriter::new(f)),
                 Err(e) => {
-                    eprintln!("[stree-dump] STREE_DUMP_FRAMES='{}' 打开失败：{}（帧落盘停用）", p.trim(), e);
+                    eprintln!(
+                        "[stree-dump] STREE_DUMP_FRAMES='{}' 打开失败：{}（帧落盘停用）",
+                        p.trim(),
+                        e
+                    );
                     None
                 }
             });
-        Self { writer, last_frame: String::new(), frame_no: 0 }
+        Self {
+            writer,
+            last_frame: String::new(),
+            frame_no: 0,
+        }
     }
 
     fn record(&mut self, buf: &Buffer) {
-        let Some(w) = self.writer.as_mut() else { return };
+        let Some(w) = self.writer.as_mut() else {
+            return;
+        };
 
         // 只拼正文（不含帧号）用于与上一帧比较：相同 = 空转 tick，跳过
         let mut body = String::with_capacity(buf.height * (buf.width + 1));
         for y in 0..buf.height {
             let row = &buf.cells[y * buf.width..(y + 1) * buf.width];
-            for c in row { body.push(c.symbol); }
+            for c in row {
+                body.push(c.symbol);
+            }
             body.push('\n');
         }
-        if body == self.last_frame { return; }
+        if body == self.last_frame {
+            return;
+        }
         self.last_frame = body;
 
         self.frame_no += 1;
-        let header = format!("=== frame {} ({}x{}) ===\n", self.frame_no, buf.width, buf.height);
-        let result = w.write_all(header.as_bytes())
+        let header = format!(
+            "=== frame {} ({}x{}) ===\n",
+            self.frame_no, buf.width, buf.height
+        );
+        let result = w
+            .write_all(header.as_bytes())
             .and_then(|()| w.write_all(self.last_frame.as_bytes()))
             .and_then(|()| w.flush());
         if let Err(e) = result {

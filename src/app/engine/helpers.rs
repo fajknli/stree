@@ -16,10 +16,10 @@
 
 use std::collections::HashMap;
 
-use crate::app::{Component, Engine, Focus, InternalCommand};
-use crate::app::tree::TreeState;
 use crate::app::engine::write::{ScrollAxis, ScrollIntent};
 use crate::app::quote_if_needed;
+use crate::app::tree::TreeState;
+use crate::app::{Component, Engine, Focus, InternalCommand};
 
 impl Engine {
     /// 【新增】判断组件是否绝对不可获取焦点（StatusBar 和 声明了 nofocus: 的组件）
@@ -61,24 +61,60 @@ impl Engine {
 
     /// 【R3】水平滚动写事件 origin 端；焦点读本端生效焦点（本地覆盖 || 全局）。
     pub fn scroll_left(&mut self, sink: u64) {
-        let Some(focused_name) = self.focused_view_of(sink) else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else {
+            return;
+        };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            let v = self.view_h_scroll_of(&focused_name).saturating_sub(5);
-            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });
+            let v = self
+                .view_h_scroll_of(&focused_name)
+                .unwrap_or(0)
+                .saturating_sub(5);
+            self.apply_scroll(ScrollIntent::Write {
+                sink,
+                target: focused_name.clone(),
+                axis: ScrollAxis::ViewH,
+                position: v,
+            });
         } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let v = self.tree_h_scroll_of(&focused_name).saturating_sub(5);
-            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::TreeH, position: v });
+            let v = self
+                .tree_h_scroll_of(&focused_name)
+                .unwrap_or(0)
+                .saturating_sub(5);
+            self.apply_scroll(ScrollIntent::Write {
+                sink,
+                target: focused_name.clone(),
+                axis: ScrollAxis::TreeH,
+                position: v,
+            });
         }
     }
 
     pub fn scroll_right(&mut self, sink: u64) {
-        let Some(focused_name) = self.focused_view_of(sink) else { return };
+        let Some(focused_name) = self.focused_view_of(sink) else {
+            return;
+        };
         if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            let v = self.view_h_scroll_of(&focused_name).saturating_add(5);
-            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::ViewH, position: v });
+            let v = self
+                .view_h_scroll_of(&focused_name)
+                .unwrap_or(0)
+                .saturating_add(5);
+            self.apply_scroll(ScrollIntent::Write {
+                sink,
+                target: focused_name.clone(),
+                axis: ScrollAxis::ViewH,
+                position: v,
+            });
         } else if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let v = self.tree_h_scroll_of(&focused_name).saturating_add(5);
-            self.apply_scroll(ScrollIntent::Write { sink, target: focused_name.clone(), axis: ScrollAxis::TreeH, position: v });
+            let v = self
+                .tree_h_scroll_of(&focused_name)
+                .unwrap_or(0)
+                .saturating_add(5);
+            self.apply_scroll(ScrollIntent::Write {
+                sink,
+                target: focused_name.clone(),
+                axis: ScrollAxis::TreeH,
+                position: v,
+            });
         }
     }
 
@@ -123,7 +159,11 @@ impl Engine {
 
     pub fn get_main_tree_state(&self) -> Option<&TreeState> {
         let name = self.focus.main_tree_name.as_ref()?;
-        if let Some(Component::Tree(t)) = self.components.get(name) { Some(t) } else { None }
+        if let Some(Component::Tree(t)) = self.components.get(name) {
+            Some(t)
+        } else {
+            None
+        }
     }
 
     pub fn get_focused_tree_state(&self) -> Option<&TreeState> {
@@ -146,7 +186,9 @@ impl Engine {
         };
         if let Some(Component::Tree(t)) = self.components.get(&name) {
             let (sel_id, _) = self.tree_selection_of(&name);
-            return sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
+            return sel_id
+                .as_deref()
+                .and_then(|id| t.dataset.entity_map.get(id));
         }
         None
     }
@@ -170,12 +212,22 @@ impl Engine {
     pub(in crate::app) fn get_target_strings(&self, tree_name: &str) -> (String, String) {
         if let Some(Component::Tree(t)) = self.components.get(tree_name) {
             let (sel_id, _) = self.tree_selection_of(tree_name);
-            let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id));
+            let sel = sel_id
+                .as_deref()
+                .and_then(|id| t.dataset.entity_map.get(id));
             // 【清理】不再检查 marked_ids，直接用 selected
             let entities: Vec<&crate::protocol::Entity> = sel.map(|e| vec![e]).unwrap_or_default();
 
-            let ids_str = entities.iter().map(|e| quote_if_needed(&e.id)).collect::<Vec<_>>().join(" ");
-            let paths_str = entities.iter().map(|e| quote_if_needed(&e.path)).collect::<Vec<_>>().join(" ");
+            let ids_str = entities
+                .iter()
+                .map(|e| quote_if_needed(&e.id))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let paths_str = entities
+                .iter()
+                .map(|e| quote_if_needed(&e.path))
+                .collect::<Vec<_>>()
+                .join(" ");
 
             (ids_str, paths_str)
         } else {

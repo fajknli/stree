@@ -1,8 +1,8 @@
 // src/app/overlay.rs
+use crate::app::data_loader::is_empty_command;
+use crate::app::input::InputKeyResult;
 use crate::app::{Component, Engine, OverlayLayer};
 use crossterm::event::KeyModifiers;
-use crate::app::input::InputKeyResult;
-use crate::app::data_loader::is_empty_command;
 
 impl Engine {
     pub fn has_active_input(&self) -> bool {
@@ -59,15 +59,16 @@ impl Engine {
         }
 
         // 2. 激活并提取 target_override，避免双重借用
-        let target_override_opt = if let Some(Component::Input(input)) = self.components.get_mut(name) {
-            if !initial_text.is_empty() {
-                input.prefix = initial_text.to_string();
-            }
-            input.activate();
-            input.target_override.clone()
-        } else {
-            None
-        };
+        let target_override_opt =
+            if let Some(Component::Input(input)) = self.components.get_mut(name) {
+                if !initial_text.is_empty() {
+                    input.prefix = initial_text.to_string();
+                }
+                input.activate();
+                input.target_override.clone()
+            } else {
+                None
+            };
 
         // 3. 标记脏并压栈
         if target_override_opt.is_some() {
@@ -111,7 +112,10 @@ impl Engine {
         }
     }
 
-    pub fn handle_input_key(&mut self, key: crossterm::event::KeyEvent) -> Option<(String, InputKeyResult)> {
+    pub fn handle_input_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+    ) -> Option<(String, InputKeyResult)> {
         if let Some(layer) = self.overlay_stack.last().cloned() {
             let input_name = layer.source;
 
@@ -146,14 +150,23 @@ impl Engine {
                     crossterm::event::KeyCode::Home => input.move_home(),
                     crossterm::event::KeyCode::End => input.move_end(),
                     crossterm::event::KeyCode::Char(c) => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'u' { input.clear(); }
-                        else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'a' { input.move_home(); }
-                        else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'e' { input.move_end(); }
+                        if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'u' {
+                            input.clear();
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'a' {
+                            input.move_home();
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'e' {
+                            input.move_end();
+                        }
                         // 【新增 Vim/Emacs 风格快捷键】
-                        else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'k' { input.kill_to_end(); }
-                        else if key.modifiers.contains(KeyModifiers::ALT) && c == 'f' { input.move_word_forward(); }
-                        else if key.modifiers.contains(KeyModifiers::ALT) && c == 'b' { input.move_word_backward(); }
-                        else { input.insert_char(c); }
+                        else if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'k' {
+                            input.kill_to_end();
+                        } else if key.modifiers.contains(KeyModifiers::ALT) && c == 'f' {
+                            input.move_word_forward();
+                        } else if key.modifiers.contains(KeyModifiers::ALT) && c == 'b' {
+                            input.move_word_backward();
+                        } else {
+                            input.insert_char(c);
+                        }
                     }
                     _ => {}
                 }
@@ -167,10 +180,20 @@ impl Engine {
 
     // 统一的输入提交执行器
     /// sink = 事件 origin 端（I8）：提交命令按它路由 RUN 帧、注入脚本身份。
-    pub fn submit_input(&mut self, sink: u64, input_name: &str, text: &str, term_width: u16, term_height: u16) {
-        let (template_opt, is_silent) = if let Some(Component::Input(input)) = self.components.get(input_name) {
-            (input.on_submit.clone(), input.on_submit_is_silent)
-        } else { return };
+    pub fn submit_input(
+        &mut self,
+        sink: u64,
+        input_name: &str,
+        text: &str,
+        term_width: u16,
+        term_height: u16,
+    ) {
+        let (template_opt, is_silent) =
+            if let Some(Component::Input(input)) = self.components.get(input_name) {
+                (input.on_submit.clone(), input.on_submit_is_silent)
+            } else {
+                return;
+            };
 
         if let Some(template) = template_opt {
             let args = crate::config::split_args(&template);
@@ -183,7 +206,10 @@ impl Engine {
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                     let (sel_id, _) = self.tree_selection_of(&tree_name);
-                    let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id)).cloned();
+                    let sel = sel_id
+                        .as_deref()
+                        .and_then(|id| t.dataset.entity_map.get(id))
+                        .cloned();
                     let (ids, paths) = self.get_target_strings(&tree_name);
                     (sel, ids, paths)
                 } else {
@@ -198,14 +224,26 @@ impl Engine {
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
-                selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                &w_str, &h_str, "",
-                Some(&[("input", text)])
+                selected_entity.as_ref(),
+                &ids_str,
+                &paths_str,
+                &window_name,
+                &w_str,
+                &h_str,
+                "",
+                Some(&[("input", text)]),
             );
 
             let full_cmd_args = crate::exec::replace_placeholders_in_args(&args, &ctx);
             if !is_empty_command(&full_cmd_args) {
-                crate::runner::execute_binding(self, sink, &full_cmd_args, is_silent, term_width, term_height);
+                crate::runner::execute_binding(
+                    self,
+                    sink,
+                    &full_cmd_args,
+                    is_silent,
+                    term_width,
+                    term_height,
+                );
             }
         }
     }

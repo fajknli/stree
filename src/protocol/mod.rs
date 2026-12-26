@@ -2,9 +2,9 @@
 
 use crate::log_warn;
 use std::collections::HashMap;
-use std::io::BufRead;
 use std::fs::File;
-use std::io::{BufReader};
+use std::io::BufRead;
+use std::io::BufReader;
 
 /// 四列实体行
 #[derive(Debug, Clone)]
@@ -47,8 +47,8 @@ impl Dataset {
 /// 解析 stdin 全部内容为 Dataset
 pub fn parse_entities<R: BufRead>(reader: R) -> anyhow::Result<Dataset> {
     let mut dataset = Dataset::new();
-    let mut id_to_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-
+    let mut id_to_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     for (line_num, line) in reader.lines().enumerate() {
         let line = line?;
@@ -137,7 +137,10 @@ pub fn parse_relations(relations_path: Option<&str>) -> anyhow::Result<Vec<Relat
             continue;
         }
 
-        relations.push(Relation { parent_id, child_id });
+        relations.push(Relation {
+            parent_id,
+            child_id,
+        });
     }
 
     Ok(relations)
@@ -148,9 +151,7 @@ pub fn build_child_index(relations: &[Relation]) -> HashMap<String, Vec<String>>
     let mut index: HashMap<String, Vec<String>> = HashMap::new();
 
     for rel in relations {
-        let children = index
-            .entry(rel.parent_id.clone())
-            .or_insert_with(Vec::new);
+        let children = index.entry(rel.parent_id.clone()).or_insert_with(Vec::new);
         if !children.contains(&rel.child_id) {
             children.push(rel.child_id.clone());
         }

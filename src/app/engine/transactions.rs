@@ -32,7 +32,6 @@
 // 的存储归属（全局单槽，还是按端）尚待裁定，裁定前不引入 TitleIntent。
 // ============================================================================
 
-
 use crate::app::engine::write::{ApplyResult, BroadcastScope, ExpandIntent, SelectionIntent};
 use crate::app::{Component, Engine, VOID_SINK};
 use crate::ipc::FrameMeta;
@@ -60,7 +59,14 @@ impl Engine {
                 if sink.is_empty() {
                     self.apply_global_tree_frame(target, data, meta, term_width, term_height);
                 } else {
-                    self.apply_partition_tree_frame(target, sink, data, meta, term_width, term_height);
+                    self.apply_partition_tree_frame(
+                        target,
+                        sink,
+                        data,
+                        meta,
+                        term_width,
+                        term_height,
+                    );
                 }
             }
             Some(Component::View(_)) => self.apply_view_frame(target, data, meta),
@@ -94,7 +100,10 @@ impl Engine {
             // 种子重解析（S17 / S18 / S20）：旧种子有效则保持，否则原位回退；
             // 原无种子（例如启动时数据为空）则取新数据的首项。
             let target = match self.components.get(tree) {
-                Some(Component::Tree(t)) => t.selected_id.clone().or_else(|| t.visible_ids.first().cloned()),
+                Some(Component::Tree(t)) => t
+                    .selected_id
+                    .clone()
+                    .or_else(|| t.visible_ids.first().cloned()),
                 _ => None,
             };
             result.merge(self.apply_selection(SelectionIntent::Seed {
@@ -123,7 +132,8 @@ impl Engine {
             Some(Component::Tree(t)) => t,
             _ => return None,
         };
-        let mut dataset = crate::protocol::parse_entities(std::io::Cursor::new(data.to_string())).ok()?;
+        let mut dataset =
+            crate::protocol::parse_entities(std::io::Cursor::new(data.to_string())).ok()?;
         dataset.relations = if let Some(p) = &t.relations_path {
             crate::protocol::parse_relations(Some(p)).unwrap_or_default()
         } else {
@@ -141,7 +151,10 @@ impl Engine {
         };
         t.dataset = dataset;
         t.root_tree = crate::tree::build_tree(&t.dataset);
-        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string(), partition: None });
+        self.apply_expand(ExpandIntent::Revalidate {
+            tree: tree.to_string(),
+            partition: None,
+        });
         self.clear_search_after_data_update(tree, None);
     }
 
@@ -159,14 +172,22 @@ impl Engine {
         let part = t.sink_partitions.get_mut(key).expect("分区条目刚插入");
         part.dataset = dataset;
         part.root_tree = crate::tree::build_tree(&part.dataset);
-        self.apply_expand(ExpandIntent::Revalidate { tree: tree.to_string(), partition: Some(key.to_string()) });
+        self.apply_expand(ExpandIntent::Revalidate {
+            tree: tree.to_string(),
+            partition: Some(key.to_string()),
+        });
         self.clear_search_after_data_update(tree, Some(key));
     }
 
     /// 【W1】operator 点名的 client_key 此刻没有在线端（--sink 拼写错误，或该端不在线）。
     fn warn_if_no_online_sink(&mut self, key: &str, what: &str) {
-        if self.sinks_in_scope(&BroadcastScope::ClientKey(key.to_string())).is_empty() {
-            self.warn_operator(&format!("{what}，但 client_key {key} 没有在线端（--sink 是否拼错？）"));
+        if self
+            .sinks_in_scope(&BroadcastScope::ClientKey(key.to_string()))
+            .is_empty()
+        {
+            self.warn_operator(&format!(
+                "{what}，但 client_key {key} 没有在线端（--sink 是否拼错？）"
+            ));
         }
     }
 
@@ -272,8 +293,13 @@ impl Engine {
         if let BroadcastScope::ClientKey(key) = &scope {
             // 【W1】作用域内没有在线端：无人观看，选中无处落，也不挂起刷新（原行为），
             // 并发出警告。
-            if self.sinks_in_scope(&BroadcastScope::ClientKey(key.clone())).is_empty() {
-                self.warn_operator(&format!("@select：client_key {key} 没有在线端（--sink 是否拼错？）"));
+            if self
+                .sinks_in_scope(&BroadcastScope::ClientKey(key.clone()))
+                .is_empty()
+            {
+                self.warn_operator(&format!(
+                    "@select：client_key {key} 没有在线端（--sink 是否拼错？）"
+                ));
                 return;
             }
             self.refresh_partition_sinks(tree, key, false, false, term_width, term_height);
@@ -294,7 +320,8 @@ impl Engine {
         term_width: u16,
         term_height: u16,
     ) {
-        let sids: Vec<u64> = self.sink_client_keys
+        let sids: Vec<u64> = self
+            .sink_client_keys
             .iter()
             .filter(|(_, k)| k.as_str() == key)
             .map(|(sid, _)| *sid)
@@ -334,11 +361,17 @@ impl Engine {
         });
         let sids: Vec<u64> = self.sinks.states.keys().cloned().collect();
         for sid in sids {
-            let slot = self.sinks.states.entry(sid).or_default()
-                .view_data.entry(target.to_string()).or_default();
-            slot.content = decoded.clone().unwrap_or_else(|| {
-                crate::app::view::ViewContent::Text(data.to_string())
-            });
+            let slot = self
+                .sinks
+                .states
+                .entry(sid)
+                .or_default()
+                .view_data
+                .entry(target.to_string())
+                .or_default();
+            slot.content = decoded
+                .clone()
+                .unwrap_or_else(|| crate::app::view::ViewContent::Text(data.to_string()));
             slot.cached_entity_id = None;
             slot.is_loading = false;
         }

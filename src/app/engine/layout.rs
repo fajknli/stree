@@ -20,7 +20,7 @@
 // ============================================================================
 
 use crate::app::{Component, Engine};
-use crate::layout::{self, WindowRect, BorderStyle};
+use crate::layout::{self, BorderStyle, WindowRect};
 use std::collections::HashMap;
 
 /// 【Phase 2】布局引擎：布局 AST + 三类几何覆盖 + 蓝图。
@@ -45,20 +45,32 @@ pub struct LayoutEngine {
 // 拖拽 AST 手术半边在 app/drag_surgery.rs 的 `impl LayoutEngine` 块
 // ============================================================================
 impl LayoutEngine {
-    pub fn calc_all_rects(&self, term_width: u16, term_height: u16) -> Vec<(WindowRect, String, BorderStyle, usize)> {
+    pub fn calc_all_rects(
+        &self,
+        term_width: u16,
+        term_height: u16,
+    ) -> Vec<(WindowRect, String, BorderStyle, usize)> {
         // 【P3】auto_overrides 按端尺寸分桶：本端只消费本端桶（异尺寸端互不串用）
         // 【P4】拖拽几何 dims 戳门控：overrides 与 runtime 画布锚点只对"戳过的端尺寸"生效，
         // 异端走已提交百分比在自身真实画布重排（拖拽中他端 = 上次提交布局）
-        let empty: std::collections::HashMap<String, layout::WindowSize> = std::collections::HashMap::new();
-        let auto = self.auto_overrides.get(&(term_width, term_height)).unwrap_or(&empty);
+        let empty: std::collections::HashMap<String, layout::WindowSize> =
+            std::collections::HashMap::new();
+        let auto = self
+            .auto_overrides
+            .get(&(term_width, term_height))
+            .unwrap_or(&empty);
         let drag_geom_live = self.window_rect_overrides_dims == (term_width, term_height);
         layout::calc_window_rects(
             &self.layout_layers,
             term_width,
             term_height,
-            if drag_geom_live { &self.window_rect_overrides } else { &empty },
+            if drag_geom_live {
+                &self.window_rect_overrides
+            } else {
+                &empty
+            },
             auto,
-            drag_geom_live
+            drag_geom_live,
         )
     }
 
@@ -87,7 +99,11 @@ impl LayoutEngine {
                                 view_snap.get(name).map(|(_, l)| *l).unwrap_or_else(|| {
                                     match components.get(name) {
                                         Some(Component::View(v)) => match &v.content {
-                                            crate::app::view::ViewContent::Text(t) if !t.is_empty() => t.lines().count(),
+                                            crate::app::view::ViewContent::Text(t)
+                                                if !t.is_empty() =>
+                                            {
+                                                t.lines().count()
+                                            }
                                             _ => *fallback as usize,
                                         },
                                         _ => *fallback as usize,
@@ -95,9 +111,13 @@ impl LayoutEngine {
                                 })
                             }
                             Some(Component::Tree(t)) => {
-                                if t.visible_ids.is_empty() { *fallback as usize } else { t.visible_ids.len() }
+                                if t.visible_ids.is_empty() {
+                                    *fallback as usize
+                                } else {
+                                    t.visible_ids.len()
+                                }
                             }
-                            _ => *fallback as usize
+                            _ => *fallback as usize,
                         };
                         // 限制不超过终端总高度，且至少为 1
                         let clamped = content_lines.min(term_height as usize).max(1) as u16;
@@ -170,8 +190,15 @@ impl Engine {
             h = h.wrapping_mul(31).wrapping_add(match c {
                 // 【P10】加载态读本端槽（内容已 per-sink；渲染差分按端判定）
                 Component::View(_) => {
-                    let loading = self.view_slot_of(self.sinks.active, k).map(|s| s.is_loading).unwrap_or(false);
-                    if loading { 0x11 } else { 0x10 }
+                    let loading = self
+                        .view_slot_of(self.sinks.active, k)
+                        .map(|s| s.is_loading)
+                        .unwrap_or(false);
+                    if loading {
+                        0x11
+                    } else {
+                        0x10
+                    }
                 }
                 Component::Tree(_) => 0x20,
                 Component::StatusBar(_) => 0x30,
@@ -199,21 +226,32 @@ impl Engine {
         }
         fn hash_node_fp(h: &mut u64, node: &layout::LayoutNode) {
             match node {
-                layout::LayoutNode::Window { name, size, border, .. } => {
+                layout::LayoutNode::Window {
+                    name, size, border, ..
+                } => {
                     *h = h.wrapping_mul(31).wrapping_add(0x5700 ^ fnv1a(name));
                     *h = h.wrapping_mul(31).wrapping_add(match border {
                         layout::BorderStyle::Box => 1,
                         layout::BorderStyle::Line => 2,
                         layout::BorderStyle::None => 3,
                     });
-                    *h = h.wrapping_mul(31).wrapping_add(size.as_ref().map(size_tag).unwrap_or(0));
+                    *h = h
+                        .wrapping_mul(31)
+                        .wrapping_add(size.as_ref().map(size_tag).unwrap_or(0));
                 }
-                layout::LayoutNode::Container { direction, percent, children, .. } => {
+                layout::LayoutNode::Container {
+                    direction,
+                    percent,
+                    children,
+                    ..
+                } => {
                     *h = h.wrapping_mul(31).wrapping_add(match direction {
                         layout::Direction::Horizontal => 0xD1,
                         layout::Direction::Vertical => 0xD2,
                     });
-                    *h = h.wrapping_mul(31).wrapping_add(percent.unwrap_or(0) as u64 + 0xE000);
+                    *h = h
+                        .wrapping_mul(31)
+                        .wrapping_add(percent.unwrap_or(0) as u64 + 0xE000);
                     *h = h.wrapping_mul(31).wrapping_add(children.len() as u64);
                     for c in children {
                         hash_node_fp(h, c);
@@ -221,7 +259,9 @@ impl Engine {
                 }
             }
         }
-        h = h.wrapping_mul(31).wrapping_add(self.layout.layout_layers.len() as u64);
+        h = h
+            .wrapping_mul(31)
+            .wrapping_add(self.layout.layout_layers.len() as u64);
         for l in &self.layout.layout_layers {
             h = h.wrapping_mul(31).wrapping_add(l.visible as u64);
             h = h.wrapping_mul(31).wrapping_add(l.z_index as u64 + 0xF000);
@@ -247,18 +287,27 @@ impl Engine {
         let mut next_overrides = std::collections::HashMap::new();
 
         // 【P10】视图加载态/内容行数快照 = 本端槽（内容已 per-sink），一次预取供 scan/冻结用
-        let view_snap: std::collections::HashMap<String, (bool, usize)> = self.components.iter().filter_map(|(n, c)| {
-            if let Component::View(v) = c {
-                let (loading, lines) = match self.view_slot_of(self.sinks.active, n) {
-                    Some(s) => (s.is_loading, match &s.content {
-                        crate::app::view::ViewContent::Text(t) => t.lines().count(),
-                        _ => 1,
-                    }),
-                    None => (v.is_loading, v.total_lines()),
-                };
-                Some((n.clone(), (loading, lines)))
-            } else { None }
-        }).collect();
+        let view_snap: std::collections::HashMap<String, (bool, usize)> = self
+            .components
+            .iter()
+            .filter_map(|(n, c)| {
+                if let Component::View(v) = c {
+                    let (loading, lines) = match self.view_slot_of(self.sinks.active, n) {
+                        Some(s) => (
+                            s.is_loading,
+                            match &s.content {
+                                crate::app::view::ViewContent::Text(t) => t.lines().count(),
+                                _ => 1,
+                            },
+                        ),
+                        None => (v.is_loading, v.total_lines()),
+                    };
+                    Some((n.clone(), (loading, lines)))
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         // 1. 扫描布局树，为非加载中的节点计算最新高度
         // 【P9】浮层跳过 Auto 重拟合
@@ -266,11 +315,21 @@ impl Engine {
             if layer.float_pct.is_some() || layer.runtime_rect_override.is_some() {
                 continue;
             }
-            LayoutEngine::scan_auto_nodes(&layer.root, &self.components, term_height, &mut next_overrides, &view_snap);
+            LayoutEngine::scan_auto_nodes(
+                &layer.root,
+                &self.components,
+                term_height,
+                &mut next_overrides,
+                &view_snap,
+            );
         }
 
         // 2. 【冻结魔法】对于正在加载中的视图，如果上一帧有高度，直接继承过来
-        let prev = self.layout.auto_overrides.remove(&(term_width, term_height)).unwrap_or_default();
+        let prev = self
+            .layout
+            .auto_overrides
+            .remove(&(term_width, term_height))
+            .unwrap_or_default();
         for (name, size) in &prev {
             if !next_overrides.contains_key(name) {
                 if let Some(Component::View(_)) = self.components.get(name) {
@@ -288,6 +347,8 @@ impl Engine {
             }
         }
 
-        self.layout.auto_overrides.insert((term_width, term_height), next_overrides);
+        self.layout
+            .auto_overrides
+            .insert((term_width, term_height), next_overrides);
     }
 }

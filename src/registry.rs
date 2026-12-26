@@ -128,7 +128,13 @@ fn parse_line(line: &str) -> Option<Entry> {
     let ts_start = rest.find("\"started_at\":")? + "\"started_at\":".len();
     let started_at: u64 = rest[ts_start..].trim_end_matches('}').trim().parse().ok()?;
 
-    Some(Entry { key, pid, sock, attach_sock, started_at })
+    Some(Entry {
+        key,
+        pid,
+        sock,
+        attach_sock,
+        started_at,
+    })
 }
 
 // ---------- flock 原语 ----------
@@ -143,12 +149,20 @@ fn with_flock<T>(
         .write(true)
         .truncate(false)
         .open(registry_path()?)?;
-    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
     // 【fix】EINTR 重试；其他错误上抛 —— 绝不无锁重写注册表
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 { break; }
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            break;
+        }
         let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted { return Err(e); }
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
     }
     let res = f(&mut file);
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };

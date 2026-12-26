@@ -36,12 +36,21 @@ impl Engine {
 
     /// origin = 触发这个信号的端（I8）：信号脚本按它拿到 STREE_CLIENT_KEY。
     /// 没有事件来源的信号（operator 触发）传 VOID_SINK。
-    pub fn emit(&mut self, origin: u64, signal: &'static str, term_width: u16, term_height: u16, force: bool) -> bool {
+    pub fn emit(
+        &mut self,
+        origin: u64,
+        signal: &'static str,
+        term_width: u16,
+        term_height: u16,
+        force: bool,
+    ) -> bool {
         // 【修复】只有 "select" 且非强制(force=false)时才走节流
         if signal == "select" && !force {
             let now = Instant::now();
             if let Some(last) = self.signals.last_emit.get(signal) {
-                if now.duration_since(*last).as_millis() < 200 { return false; }
+                if now.duration_since(*last).as_millis() < 200 {
+                    return false;
+                }
             }
             self.signals.last_emit.insert(signal, now);
         } else if signal == "select" && force {
@@ -50,16 +59,23 @@ impl Engine {
         }
 
         let active_keymaps_owned = self.get_active_keymaps(origin);
-        let active_keymaps: Vec<Option<&str>> = active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
+        let active_keymaps: Vec<Option<&str>> =
+            active_keymaps_owned.iter().map(|s| s.as_deref()).collect();
 
-        if let Some((cmd_template_args, _is_silent)) = self.key_bindings.get_signal_binding_keymap(&active_keymaps, signal) {
+        if let Some((cmd_template_args, _is_silent)) = self
+            .key_bindings
+            .get_signal_binding_keymap(&active_keymaps, signal)
+        {
             let tree_name = self.get_active_tree_name().unwrap_or_default();
 
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
                 if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
                     // 【P8】选中读本端生效选中（原读 t.get_selected_entity 全局字段）
                     let (sel_id, _) = self.tree_selection_of(&tree_name);
-                    let sel = sel_id.as_deref().and_then(|id| t.dataset.entity_map.get(id)).cloned();
+                    let sel = sel_id
+                        .as_deref()
+                        .and_then(|id| t.dataset.entity_map.get(id))
+                        .cloned();
                     let (ids, paths) = self.get_target_strings(&tree_name);
                     (sel, ids, paths)
                 } else {
@@ -77,14 +93,21 @@ impl Engine {
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
             let ctx = Self::build_exec_context(
-                selected_entity.as_ref(), &ids_str, &paths_str, &window_name,
-                &w_str, &h_str, signal,
+                selected_entity.as_ref(),
+                &ids_str,
+                &paths_str,
+                &window_name,
+                &w_str,
+                &h_str,
+                signal,
                 None,
             );
 
             let full_cmd_args = exec::replace_placeholders_in_args(cmd_template_args, &ctx);
 
-            if full_cmd_args.is_empty() || (full_cmd_args.len() == 1 && full_cmd_args[0].trim().is_empty()) {
+            if full_cmd_args.is_empty()
+                || (full_cmd_args.len() == 1 && full_cmd_args[0].trim().is_empty())
+            {
                 return true;
             }
 
@@ -110,7 +133,13 @@ impl Engine {
     ///   最终选中最迟 200ms 必达上游。
     /// - `force` 参数：IPC 明确意图（如 --after-select）时传 true，绕过节流；键盘导航传 false。
     /// origin = 事件来源端（I8），只用于信号脚本的身份注入。
-    pub fn emit_select_if_changed(&mut self, origin: u64, term_width: u16, term_height: u16, force: bool) {
+    pub fn emit_select_if_changed(
+        &mut self,
+        origin: u64,
+        term_width: u16,
+        term_height: u16,
+        force: bool,
+    ) {
         let tree_name = self.get_active_tree_name().unwrap_or_default();
         // 【P8 修正】用本端生效选中替代已废弃的 get_selected_entity
         let current_id = self.tree_selection_of(&tree_name).0;
@@ -125,16 +154,25 @@ impl Engine {
             Some(Some(prev)) => prev == &key,
             _ => false,
         };
-        if dup { return; }
+        if dup {
+            return;
+        }
 
         let now = Instant::now();
-        let ready = self.signals.last_emit.get("select")
+        let ready = self
+            .signals
+            .last_emit
+            .get("select")
             .map(|t| now.duration_since(*t).as_millis() >= 200)
             .unwrap_or(true);
-        if !ready { return; } // 尾沿：不记键，下一帧 flush 重试
+        if !ready {
+            return;
+        } // 尾沿：不记键，下一帧 flush 重试
 
         if self.emit(origin, "select", term_width, term_height, force) {
-            self.signals.last_emitted_select_key.insert(origin, Some(key));
+            self.signals
+                .last_emitted_select_key
+                .insert(origin, Some(key));
         }
     }
 
@@ -142,12 +180,16 @@ impl Engine {
     pub fn get_keymaps_for(&self, comp_name: &str) -> Vec<Option<String>> {
         let mut keymaps: Vec<Option<String>> = Vec::new();
 
-        let keymap_str = self.components.get(comp_name).and_then(|c| match c {
-            Component::Tree(t) => Some(t.keymap.as_str()),
-            Component::View(v) => Some(v.keymap.as_str()),
-            Component::Input(i) => Some(i.keymap.as_str()),
-            _ => None,
-        }).unwrap_or("default");
+        let keymap_str = self
+            .components
+            .get(comp_name)
+            .and_then(|c| match c {
+                Component::Tree(t) => Some(t.keymap.as_str()),
+                Component::View(v) => Some(v.keymap.as_str()),
+                Component::Input(i) => Some(i.keymap.as_str()),
+                _ => None,
+            })
+            .unwrap_or("default");
 
         // 【P1-2】统一优先级：组件名作用域 > 命名 keymap（从右向左）> 全局默认
         // - 未设置 / "default"  → [组件名, 全局]
@@ -158,7 +200,9 @@ impl Engine {
 
         let parts: Vec<&str> = keymap_str.split('+').collect();
         for part in parts.iter().rev() {
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if part.eq_ignore_ascii_case("default") {
                 keymaps.push(None); // None 代表全局默认包
             } else {
@@ -188,18 +232,25 @@ impl Engine {
 
     /// 提取失去焦点信号的处理逻辑，集中管理挂起状态
     /// origin = 触发这次失焦的端（I8）；由 flush_pending_updates 按本轮事件来源端传入。
-    pub(in crate::app) fn process_pending_blur(&mut self, origin: u64, blur_name: String, term_width: u16, term_height: u16) {
+    pub(in crate::app) fn process_pending_blur(
+        &mut self,
+        origin: u64,
+        blur_name: String,
+        term_width: u16,
+        term_height: u16,
+    ) {
         let blur_keymaps_owned = self.get_keymaps_for(&blur_name);
-        let blur_keymaps: Vec<Option<&str>> = blur_keymaps_owned.iter().map(|s| s.as_deref()).collect();
-        let binding = self.key_bindings.get_signal_binding_keymap(&blur_keymaps, "blur");
+        let blur_keymaps: Vec<Option<&str>> =
+            blur_keymaps_owned.iter().map(|s| s.as_deref()).collect();
+        let binding = self
+            .key_bindings
+            .get_signal_binding_keymap(&blur_keymaps, "blur");
 
         if let Some((cmd_template_args, _is_silent)) = binding {
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
             let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
-            let ctx = Self::build_exec_context(
-                None, "", "", &blur_name,
-                &w_str, &h_str, "blur", None
-            );
+            let ctx =
+                Self::build_exec_context(None, "", "", &blur_name, &w_str, &h_str, "blur", None);
             let full_cmd_args = crate::exec::replace_placeholders_in_args(cmd_template_args, &ctx);
 
             // 复用内部指令直连魔法！零延迟同步执行 UI 状态变更
@@ -211,5 +262,4 @@ impl Engine {
             }
         }
     }
-
 }

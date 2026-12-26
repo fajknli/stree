@@ -49,16 +49,19 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// 指定 Tree 在当前活动投影下的 v_scroll（无记录 = 0，等价旧字段初值）
-    pub fn tree_v_scroll_of(&self, name: &str) -> usize {
-        self.sinks.get_active()
-            .and_then(|p| p.tree_v_scroll.get(name)).copied().unwrap_or(0)
+    // 阶段 2.1-a：读取零合并——无本端记录即 None，不再用 unwrap_or 伪装成 0（I2）
+    pub fn tree_v_scroll_of(&self, name: &str) -> Option<usize> {
+        self.sinks
+            .get_active()
+            .and_then(|p| p.tree_v_scroll.get(name))
+            .copied()
     }
 
-    /// 指定 View 在当前活动投影下的滚动位置（无记录 = 0，等价旧字段初值）
-    pub fn view_scroll_of(&self, name: &str) -> usize {
-        self.sinks.get_active()
-            .and_then(|p| p.view_scroll.get(name)).copied().unwrap_or(0)
+    pub fn view_scroll_of(&self, name: &str) -> Option<usize> {
+        self.sinks
+            .get_active()
+            .and_then(|p| p.view_scroll.get(name))
+            .copied()
     }
 
     /// 【修复】导航期读 View 的"真实内容行数"：优先本端槽（ViewSlot，渲染期才换入草稿区的
@@ -84,16 +87,20 @@ impl Engine {
     }
 
     /// 指定 View 在当前活动投影下的最近布局矩形 (width, height)（无记录 = (0,0)）
-    pub fn view_rect_of(&self, name: &str) -> (u16, u16) {
-        self.sinks.get_active()
-            .and_then(|p| p.view_rect.get(name)).copied().unwrap_or((0, 0))
+    pub fn view_rect_of(&self, name: &str) -> Option<(u16, u16)> {
+        self.sinks
+            .get_active()
+            .and_then(|p| p.view_rect.get(name))
+            .copied()
     }
 
     /// 【P10】指定端的视图内容槽读取。本端无槽时回退前台（sink 0）槽 ——
     /// 新接入端立即看到前台已加载内容；本端首刷（写入自己的槽）后完全独立。
     pub fn view_slot_of(&self, sink: u64, view: &str) -> Option<&crate::app::view::ViewSlot> {
         if let Some(p) = self.sinks.states.get(&sink) {
-            if let Some(s) = p.view_data.get(view) { return Some(s); }
+            if let Some(s) = p.view_data.get(view) {
+                return Some(s);
+            }
         }
         if sink != 0 {
             if let Some(p) = self.sinks.states.get(&0) {
@@ -108,20 +115,45 @@ impl Engine {
     /// 本端缺槽时懒种子：复制前台槽（一次性内容 clone，child_pid 换新 Arc）。
     pub fn hydrate_view_scratch(&mut self) -> HashMap<String, crate::app::view::ViewSlot> {
         let sid = self.sinks.active;
-        let names: Vec<String> = self.components.iter()
+        let names: Vec<String> = self
+            .components
+            .iter()
             .filter(|(_, c)| matches!(c, Component::View(_)))
-            .map(|(n, _)| n.clone()).collect();
+            .map(|(n, _)| n.clone())
+            .collect();
         let mut out = HashMap::new();
         for name in names {
-            let need_seed = sid != 0 && self.sinks.states.get(&sid)
-                .map(|p| !p.view_data.contains_key(&name)).unwrap_or(true);
+            let need_seed = sid != 0
+                && self
+                    .sinks
+                    .states
+                    .get(&sid)
+                    .map(|p| !p.view_data.contains_key(&name))
+                    .unwrap_or(true);
             if need_seed {
-                if let Some(src) = self.sinks.states.get(&0).and_then(|p| p.view_data.get(&name)) {
+                if let Some(src) = self
+                    .sinks
+                    .states
+                    .get(&0)
+                    .and_then(|p| p.view_data.get(&name))
+                {
                     let seeded = src.seed_clone();
-                    self.sinks.states.entry(sid).or_default().view_data.insert(name.clone(), seeded);
+                    self.sinks
+                        .states
+                        .entry(sid)
+                        .or_default()
+                        .view_data
+                        .insert(name.clone(), seeded);
                 }
             }
-            let slot = self.sinks.states.entry(sid).or_default().view_data.entry(name.clone()).or_default();
+            let slot = self
+                .sinks
+                .states
+                .entry(sid)
+                .or_default()
+                .view_data
+                .entry(name.clone())
+                .or_default();
             let mut s = crate::app::view::ViewSlot::default();
             std::mem::swap(slot, &mut s);
             out.insert(name, s);
@@ -134,7 +166,14 @@ impl Engine {
     pub fn stash_view_scratch(&mut self, mut scratch: HashMap<String, crate::app::view::ViewSlot>) {
         let sid = self.sinks.active;
         for (name, mut s) in scratch.drain() {
-            let slot = self.sinks.states.entry(sid).or_default().view_data.entry(name).or_default();
+            let slot = self
+                .sinks
+                .states
+                .entry(sid)
+                .or_default()
+                .view_data
+                .entry(name)
+                .or_default();
             std::mem::swap(slot, &mut s);
         }
     }
@@ -155,9 +194,17 @@ impl Engine {
     ///   （init_views/broadcast 因 iter_mut 可变借用预取整表，同语义，见 data_loader 注释）；
     /// - `None`：终端尺寸——事件/键绑定路径（emit / blur / 键绑定 / overlay 提交）。
     /// Phase 2 多投影：把 None 分支换成"事件所属 sink 的可视尺寸"，只改此函数，6 个调用点不动。
-    pub fn resolve_exec_dims(&self, view: Option<&str>, term_width: u16, term_height: u16) -> (String, String) {
+    pub fn resolve_exec_dims(
+        &self,
+        view: Option<&str>,
+        term_width: u16,
+        term_height: u16,
+    ) -> (String, String) {
         match view {
-            Some(name) => { let (w, h) = self.view_rect_of(name); (w.to_string(), h.to_string()) }
+            Some(name) => {
+                let (w, h) = self.view_rect_of(name).unwrap_or((0, 0));
+                (w.to_string(), h.to_string())
+            }
             None => (term_width.to_string(), term_height.to_string()),
         }
     }
@@ -170,16 +217,19 @@ impl Engine {
     //   * 内容变更后的整批归零（reset_view_scroll_active / _all、reset_view_h_scroll_all）；
     //   * 派生修正（update_view_rects 按本端槽内容钳制）。
 
-    /// 【P7】指定 Tree 在当前活动投影下的 h_scroll（无记录 = 0，等价旧字段初值）
-    pub fn tree_h_scroll_of(&self, name: &str) -> usize {
-        self.sinks.states.get(&self.sinks.active)
-            .and_then(|p| p.tree_h_scroll.get(name)).copied().unwrap_or(0)
+    // 阶段 2.1-a：同 tree_v_scroll_of，读取零合并——无本端记录即 None（I2）
+    pub fn tree_h_scroll_of(&self, name: &str) -> Option<usize> {
+        self.sinks
+            .get_active()
+            .and_then(|p| p.tree_h_scroll.get(name))
+            .copied()
     }
 
-    /// 【P7】指定 View 在当前活动投影下的 h_scroll（无记录 = 0，等价旧字段初值）
-    pub fn view_h_scroll_of(&self, name: &str) -> usize {
-        self.sinks.get_active()
-            .and_then(|p| p.view_h_scroll.get(name)).copied().unwrap_or(0)
+    pub fn view_h_scroll_of(&self, name: &str) -> Option<usize> {
+        self.sinks
+            .get_active()
+            .and_then(|p| p.view_h_scroll.get(name))
+            .copied()
     }
 
     /// 【P8】内容变更 → 所有投影该 View 的 h_scroll 归零（与 reset_view_scroll_all 同语义）。
@@ -237,9 +287,15 @@ impl Engine {
     pub fn recalc_tree_scroll(
         &mut self,
         tree_name: &str,
-        all_rects: &[(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)],
+        all_rects: &[(
+            crate::layout::WindowRect,
+            String,
+            crate::layout::BorderStyle,
+            usize,
+        )],
     ) {
-        let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == tree_name) else {
+        let Some((rect, _, border, _)) = all_rects.iter().find(|(_, n, _, _)| n == tree_name)
+        else {
             return;
         };
         let (_, content_h) = crate::layout::content_size(rect, *border);
@@ -252,7 +308,7 @@ impl Engine {
                 sel_idx,
                 t.visible_ids.len(),
                 max_rows,
-                old_v,
+                old_v.unwrap_or(0),
             )),
             _ => None,
         };
@@ -272,9 +328,15 @@ impl Engine {
     /// S3 渲染只读后，由这里在渲染前做等价替代。幂等：与事件路径的重算重复调无害。
     pub fn recalc_all_tree_scrolls(
         &mut self,
-        all_rects: &[(crate::layout::WindowRect, String, crate::layout::BorderStyle, usize)],
+        all_rects: &[(
+            crate::layout::WindowRect,
+            String,
+            crate::layout::BorderStyle,
+            usize,
+        )],
     ) {
-        let tree_names: Vec<String> = all_rects.iter()
+        let tree_names: Vec<String> = all_rects
+            .iter()
             .map(|(_, n, _, _)| n.clone())
             .filter(|n| matches!(self.components.get(n), Some(Component::Tree(_))))
             .collect();
@@ -290,7 +352,9 @@ impl Engine {
         // 借用注意：view_content_lines 是 &self 全引擎方法，须在 pvs 可变借用前调用；
         // 顺手去掉无谓的 get_mut（本函数只读组件变体，不写组件）。
         for (name, (max_rows, width, height)) in view_rects {
-            if !matches!(self.components.get(&name), Some(Component::View(_))) { continue; }
+            if !matches!(self.components.get(&name), Some(Component::View(_))) {
+                continue;
+            }
             let max_off = self.view_content_lines(&name).saturating_sub(max_rows);
             let pvs = self.sinks.active_pvs_mut();
             let cur = pvs.view_scroll.get(&name).copied().unwrap_or(0);

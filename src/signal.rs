@@ -1,7 +1,7 @@
 // src/signal.rs
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use crate::log_info;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
@@ -9,7 +9,7 @@ static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
 pub fn init_signal_handler() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
-        use signal_hook::consts::{SIGUSR1, SIGINT, SIGTERM};
+        use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1};
         use signal_hook::iterator::Signals;
 
         // 【补齐】SIGTERM 是 kill <pid> / 进程管理器的默认信号：

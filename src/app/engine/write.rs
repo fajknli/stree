@@ -80,12 +80,23 @@ pub enum BroadcastScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionIntent {
     /// 本端交互态写入（user）。sink 来自事件 origin 参数链（R3）。
-    Write { sink: u64, tree: String, id: Option<String> },
+    Write {
+        sink: u64,
+        tree: String,
+        id: Option<String>,
+    },
     /// 传播意图（operator）：作用域内各端按自身数据面解析同一目标。
-    Broadcast { tree: String, target: Option<String>, scope: BroadcastScope },
+    Broadcast {
+        tree: String,
+        target: Option<String>,
+        scope: BroadcastScope,
+    },
     /// 写蓝本种子（seed）：目标按蓝本解析；目标失效时原值仍有效则保留原值，
     /// 否则原位回退。原无种子而需要默认值（首项）时，由事务算出首项后传入。
-    Seed { tree: String, target: Option<String> },
+    Seed {
+        tree: String,
+        target: Option<String>,
+    },
     /// 保持性重校验（R13）：只处理作用域内的在线端，原值仍有效则保留，否则种子回退；
     /// 无覆盖层的分区端按种子在其分区的解析值写入（见文件头）。
     ///
@@ -106,7 +117,10 @@ pub enum FocusIntent {
     /// 作用域内每个端都指向目标（原实现只清「当前活动端」的覆盖，附录 B 的 F2 判为 bug）；
     /// ClientKey 只写该 client_key 的端，不动全局焦点。
     /// 焦点历史与 blur 挂起不属于值写入，由调用方（set_focus）处理。
-    Broadcast { target: String, scope: BroadcastScope },
+    Broadcast {
+        target: String,
+        scope: BroadcastScope,
+    },
     /// 布局变化后的焦点校验（R13：带作用域）：作用域内各端的焦点若已不在任何可见层里，
     /// 回到全局焦点。跟随全局焦点的端不在此处理（全局焦点由图层显隐的恢复逻辑负责）。
     /// 图层显隐是全局布局事件，调用点一律传 All。
@@ -125,7 +139,12 @@ pub enum ScrollAxis {
 /// 滚动值域的意图（§3.4 裁剪表：只有 Write —— 滚动纯 per-sink，无全局层）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScrollIntent {
-    Write { sink: u64, target: String, axis: ScrollAxis, position: usize },
+    Write {
+        sink: u64,
+        target: String,
+        axis: ScrollAxis,
+        position: usize,
+    },
 }
 
 /// 展开值域的意图（§3.4 裁剪表：Write / Revalidate，无 Broadcast ——
@@ -141,7 +160,10 @@ pub enum ExpandIntent {
     /// 数据换代后的保持性重校验（E2 / E3）：只在被换代的那个数据面上剔除已不存在的 id
     /// （None = 蓝本，Some(key) = 该 client_key 的分区，与 apply_data_update 的 partition 同义）。
     /// 其他数据面的数据没有变化，不触碰。
-    Revalidate { tree: String, partition: Option<String> },
+    Revalidate {
+        tree: String,
+        partition: Option<String>,
+    },
 }
 
 /// 搜索值域的意图（§3.4 裁剪表：单变体）。
@@ -151,7 +173,11 @@ pub enum ExpandIntent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchIntent {
     /// 本端搜索写入：query 写入事件 origin 端的数据面并重建可见集；空串 = 清除搜索。
-    Write { sink: u64, tree: String, query: String },
+    Write {
+        sink: u64,
+        tree: String,
+        query: String,
+    },
 }
 
 /// 一次 apply 的正向验收面。三个计数是解析链三个出口各走了多少端（只计端，
@@ -280,7 +306,9 @@ fn locate_plane_mut<'a>(
             }
             if has_partition(t) {
                 let k = key.expect("has_partition 已确认 key 存在");
-                return PlaneMut::Partition(t.sink_partitions.get_mut(k).expect("has_partition 已确认"));
+                return PlaneMut::Partition(
+                    t.sink_partitions.get_mut(k).expect("has_partition 已确认"),
+                );
             }
             return PlaneMut::Partition(blueprint);
         }
@@ -306,7 +334,11 @@ impl Engine {
             SelectionIntent::Write { sink, tree, id } => {
                 self.apply_selection_to(&tree, &[sink], false, Target::Select(id.as_deref()))
             }
-            SelectionIntent::Broadcast { tree, target, scope } => {
+            SelectionIntent::Broadcast {
+                tree,
+                target,
+                scope,
+            } => {
                 let sids = self.sinks_in_scope(&scope);
                 let with_seed = scope == BroadcastScope::All;
                 self.apply_selection_to(&tree, &sids, with_seed, Target::Select(target.as_deref()))
@@ -326,9 +358,12 @@ impl Engine {
     pub(in crate::app) fn sinks_in_scope(&self, scope: &BroadcastScope) -> Vec<u64> {
         let mut sids: Vec<u64> = match scope {
             BroadcastScope::All => self.sinks.states.keys().copied().collect(),
-            BroadcastScope::ClientKey(key) => self.sink_client_keys
+            BroadcastScope::ClientKey(key) => self
+                .sink_client_keys
                 .iter()
-                .filter(|(sid, k)| k.as_str() == key.as_str() && self.sinks.states.contains_key(sid))
+                .filter(|(sid, k)| {
+                    k.as_str() == key.as_str() && self.sinks.states.contains_key(sid)
+                })
                 .map(|(sid, _)| *sid)
                 .collect(),
         };
@@ -420,7 +455,10 @@ impl Engine {
         let mut writes: Vec<SinkWrite> = Vec::new();
         for &sid in sids {
             let (plane, partitioned) = self.plane_of(t, tree, sid);
-            let has_overlay = self.sinks.states.get(&sid)
+            let has_overlay = self
+                .sinks
+                .states
+                .get(&sid)
                 .map_or(false, |p| p.tree_selected.contains_key(tree));
             let mut cur = self.selection_of_sink(t, tree, sid);
             if !has_overlay && partitioned {
@@ -488,7 +526,10 @@ impl Engine {
         match intent {
             FocusIntent::Write { sink, target } => {
                 self.sinks.states.entry(sink).or_default().focused = target.clone();
-                let mut result = ApplyResult { applied: 1, ..Default::default() };
+                let mut result = ApplyResult {
+                    applied: 1,
+                    ..Default::default()
+                };
                 if let Some(name) = target {
                     result.dirty.push(name);
                 }
@@ -505,7 +546,11 @@ impl Engine {
                 }
                 let sids = self.sinks_in_scope(&scope);
                 for sid in &sids {
-                    self.sinks.states.get_mut(sid).expect("作用域内的端必有投影态").focused = Some(target.clone());
+                    self.sinks
+                        .states
+                        .get_mut(sid)
+                        .expect("作用域内的端必有投影态")
+                        .focused = Some(target.clone());
                 }
                 result.applied = sids.len();
                 result.dirty.push(target);
@@ -515,13 +560,18 @@ impl Engine {
                 let mut result = ApplyResult::default();
                 let sids = self.sinks_in_scope(&scope);
                 for sid in sids {
-                    let Some(name) = self.sinks.states.get(&sid).and_then(|p| p.focused.clone()) else {
+                    let Some(name) = self.sinks.states.get(&sid).and_then(|p| p.focused.clone())
+                    else {
                         continue;
                     };
                     if self.focus_target_visible(&name) {
                         result.revalidated += 1;
                     } else {
-                        self.sinks.states.get_mut(&sid).expect("作用域内的端必有投影态").focused = None;
+                        self.sinks
+                            .states
+                            .get_mut(&sid)
+                            .expect("作用域内的端必有投影态")
+                            .focused = None;
                         result.seeded += 1;
                         result.dirty.push(name);
                     }
@@ -533,7 +583,9 @@ impl Engine {
 
     /// 焦点目标当前是否可见：位于某个可见层里。
     fn focus_target_visible(&self, name: &str) -> bool {
-        self.layout.layout_layers.iter()
+        self.layout
+            .layout_layers
+            .iter()
             .any(|l| l.visible && LayoutEngine::layout_contains_window(l, name))
     }
 
@@ -541,15 +593,33 @@ impl Engine {
 
     /// 滚动值域的写入入口：position 落到 sink 端、target 组件、axis 轴对应的槽。
     pub fn apply_scroll(&mut self, intent: ScrollIntent) -> ApplyResult {
-        let ScrollIntent::Write { sink, target, axis, position } = intent;
+        let ScrollIntent::Write {
+            sink,
+            target,
+            axis,
+            position,
+        } = intent;
         let p = self.sinks.states.entry(sink).or_default();
         match axis {
-            ScrollAxis::TreeV => { p.tree_v_scroll.insert(target.clone(), position); }
-            ScrollAxis::ViewV => { p.view_scroll.insert(target.clone(), position); }
-            ScrollAxis::TreeH => { p.tree_h_scroll.insert(target.clone(), position); }
-            ScrollAxis::ViewH => { p.view_h_scroll.insert(target.clone(), position); }
+            ScrollAxis::TreeV => {
+                p.tree_v_scroll.insert(target.clone(), position);
+            }
+            ScrollAxis::ViewV => {
+                p.view_scroll.insert(target.clone(), position);
+            }
+            ScrollAxis::TreeH => {
+                p.tree_h_scroll.insert(target.clone(), position);
+            }
+            ScrollAxis::ViewH => {
+                p.view_h_scroll.insert(target.clone(), position);
+            }
         }
-        ApplyResult { applied: 1, revalidated: 0, seeded: 0, dirty: vec![target] }
+        ApplyResult {
+            applied: 1,
+            revalidated: 0,
+            seeded: 0,
+            dirty: vec![target],
+        }
     }
 
     // ================= 展开值域 =================
@@ -563,7 +633,8 @@ impl Engine {
                 let toggled = match self.components.get_mut(&tree) {
                     Some(Component::Tree(t)) => {
                         let scope = t.search_scope.clone();
-                        match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink) {
+                        match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink)
+                        {
                             PlaneMut::Tree(t) => t.toggle_expanded(&id),
                             PlaneMut::Partition(p) => p.toggle_expanded(&id, &scope),
                         }
@@ -589,8 +660,11 @@ impl Engine {
                     match partition.as_deref() {
                         None => {
                             found = true;
-                            if matches!(&parked, Some((_, scratch)) if scratch.contains_key(&tree)) {
-                                let Some((_, scratch)) = &mut parked else { unreachable!("上方已确认") };
+                            if matches!(&parked, Some((_, scratch)) if scratch.contains_key(&tree))
+                            {
+                                let Some((_, scratch)) = &mut parked else {
+                                    unreachable!("上方已确认")
+                                };
                                 let blueprint = scratch.get_mut(&tree).expect("上方已确认");
                                 pruned = blueprint.retain_existing_expanded();
                                 if pruned {
@@ -673,7 +747,11 @@ impl Engine {
             // applied 只计搜索词这一次写入；派生的选中写入不并入计数（同一棵树，已在 dirty 里）。
             result.applied = 1;
             result.dirty.push(tree.clone());
-            self.apply_selection(SelectionIntent::Write { sink, tree, id: first });
+            self.apply_selection(SelectionIntent::Write {
+                sink,
+                tree,
+                id: first,
+            });
         }
         result
     }

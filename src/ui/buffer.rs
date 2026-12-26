@@ -15,7 +15,12 @@ pub struct Cell {
 
 impl Default for Cell {
     fn default() -> Self {
-        Cell { symbol: ' ', fg: Color::Reset, bg: None, bold: false }
+        Cell {
+            symbol: ' ',
+            fg: Color::Reset,
+            bg: None,
+            bold: false,
+        }
     }
 }
 
@@ -40,7 +45,15 @@ impl Buffer {
         }
     }
 
-    pub fn set_cell(&mut self, x: usize, y: usize, symbol: char, fg: Color, bg: Option<Color>, bold: bool) {
+    pub fn set_cell(
+        &mut self,
+        x: usize,
+        y: usize,
+        symbol: char,
+        fg: Color,
+        bg: Option<Color>,
+        bold: bool,
+    ) {
         if x < self.width && y < self.height {
             let idx = y * self.width + x;
 
@@ -55,7 +68,12 @@ impl Buffer {
                 }
             }
 
-            self.cells[idx] = Cell { symbol, fg, bg, bold };
+            self.cells[idx] = Cell {
+                symbol,
+                fg,
+                bg,
+                bold,
+            };
         }
     }
 
