@@ -334,6 +334,30 @@ There are two execution modes for external `Do`:
 - **Blocking mode** (no `@` prefix): the engine hands the TTY to the command and waits for it to quit. Good for `vim`-like programs. **Never call `stree update` from a blocking script** — the engine's main thread is waiting for the script to exit, and the script is waiting for stree's IPC fallback "OK" (why does it need the fallback? without it you don't know stree's state and may lose the ordering of messages — it needs the fallback to keep data in order, which is exactly what blocks here). Deadlock.
 - **Silent mode** (`@` prefix): the engine executes asynchronously in a background thread and keeps rendering. It is not for `vim`-like programs — the script is put in the background, stree stays on screen, and every script can receive stree's IPC fallback "OK".
 
+### What actually happens when a blocking script calls `stree update`
+
+The doc says "never call `stree update` from a blocking script" — deadlock
+is the *synchronous* case. In practice:
+
+- **Synchronous call** (`stree update ...` without `&`) → real deadlock:
+  the engine's main thread waits for the script to exit, while the script
+  waits for the engine's IPC fallback "OK". Mutual wait.
+
+- **Asynchronous call** (background `&`, which is what `ipc_*` does via
+  `_ipc_push`) → no deadlock, but **flicker**:
+  the main script does not wait for the background IPC and exits (`exit 0`)
+  immediately; the engine unblocks and starts restoring/redrawing the TUI;
+  the background `stree update Status` arrives at almost the same moment and
+  interleaves with that redraw → the status bar flickers.
+
+  Adding `sleep` inside the blocking script makes the flicker **more
+  obvious** (the queued IPC and the restore-redraw interleave over a wider
+  window). Use this as a diagnostic signal, not a fix.
+
+Conclusion: in a blocking script (no `@` prefix), do **not** call `ipc_*`.
+Either exit silently (`exit 0`), or change the binding to `@` silent mode
+(not suitable for editor-like programs that need a blocking TTY).
+
 ---
 
 ## --relations
