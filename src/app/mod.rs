@@ -259,6 +259,22 @@ impl SinkStates {
     }
 }
 
+/// 【P-episode】交互段落：非静默绑定 spawn 出的子进程及其终端归属。
+/// 存在 = 有交互命令在跑。它是 I2 的唯一状态源：前台存在即抑制布局/键盘/渲染。
+#[derive(Debug)]
+pub struct InteractiveEpisode {
+    pub child: std::process::Child,
+    /// 独立进程组 id（`.process_group(0)` 后恒等于 child.id()）；
+    /// 0 = 降级路径未建组（/dev/tty 不可用），teardown 只杀 child。
+    pub pgid: u32,
+    /// 事件来源端：收尾刷新按它定位数据面，不读 sinks.active。
+    pub origin: u64,
+    /// 发起时的端尺寸：收尾 refresh 的 {width}/{height} 与旧版同源。
+    pub dims: (u16, u16),
+    /// 是否已 tcsetpgrp 交给子进程组（决定要不要夺回）。
+    pub tty_handed_over: bool,
+}
+
 #[derive(Debug)]
 pub struct Engine {
     pub components: HashMap<String, Component>,
@@ -316,6 +332,8 @@ pub struct Engine {
     pub client_detach_requested: bool,
     /// 【Phase 2】布局引擎（AST + 几何覆盖 + 蓝图收权）。
     pub layout: crate::app::engine::layout::LayoutEngine,
+    /// 【P-episode I2】当前交互段落。None = 终端归引擎。
+    pub interactive: Option<InteractiveEpisode>,
 }
 
 fn parse_view_tree_prefixes(
@@ -693,6 +711,7 @@ impl Engine {
                 auto_overrides: std::collections::HashMap::new(),
                 layout_blueprint: layout_strings,
             },
+            interactive: None,
         };
 
         engine.is_initialized = false;
