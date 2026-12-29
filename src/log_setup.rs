@@ -25,7 +25,7 @@ pub(crate) fn write(level: &str, msg: &str) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
+        .as_millis();
     let line = format!("[{}] {} {}\n", ts, level, msg);
     if let Some(m) = LOG.get() {
         if let Ok(mut f) = m.lock() {
