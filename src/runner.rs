@@ -1,14 +1,21 @@
 // src/runner.rs
 
-use crate::app::Engine;
+use crate::app::{Engine, InteractiveEpisode};
 use crossterm::{
     cursor,
     event::{DisableMouseCapture, EnableMouseCapture},
     terminal, ExecutableCommand,
 };
 use std::io::{stdout, Write};
+use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+
+/// 【P-episode】panic 收口的显式持有点（与 main.rs SOCKET_PATH 同款）：
+/// panic hook 拿不到 Engine，只能靠这两个静态量夺回终端 + 杀组。
+static EPISODE_PGID: AtomicU32 = AtomicU32::new(0);
+static EPISODE_TTY: AtomicBool = AtomicBool::new(false);
 
 pub fn drain_terminal_events() {
     let mut drain_count = 0;
@@ -18,31 +25,234 @@ pub fn drain_terminal_events() {
     }
 }
 
-/// origin = 触发这次绑定的事件来源端（I8：事件 origin 参数链，不读引擎里的共享游标）。
-/// 它决定两件事：非静默绑定经 RUN 帧发回哪个端本地执行；脚本拿到哪个端的 STREE_CLIENT_KEY。
+// ================= 终端操作（原四连逐字搬入，顺序不动） =================
+
+fn suspend_tui() {
+    let mut out = stdout();
+    let _ = terminal::disable_raw_mode();
+    let _ = out.execute(DisableMouseCapture);
+    let _ = out.execute(terminal::LeaveAlternateScreen);
+    let _ = out.execute(cursor::Show);
+    let _ = out.flush();
+}
+
+fn restore_tui() {
+    let mut out = stdout();
+    let _ = out.execute(terminal::EnterAlternateScreen);
+    let _ = out.execute(EnableMouseCapture);
+    let _ = out.execute(cursor::Hide);
+    let _ = terminal::enable_raw_mode();
+    let _ = out.flush();
+}
+
+/// 【§3.4】必须对真正的控制终端做，不能用 STDIN_FILENO：
+/// `find … | stree` 时 stdin 是管道（main.rs:229-238 把它读成了数据集）。
+fn open_tty() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()
+}
+
+/// 本进程此刻在后台组，tcsetpgrp 会收 SIGTTOU 被停住 → 临时忽略后还原。
+/// SIGTTOU 不在 signal_hook 注册集合内（signal.rs:18），无冲突。
+fn tcsetpgrp_guarded(fd: std::os::unix::io::RawFd, pgid: libc::pid_t) -> bool {
+    unsafe {
+        let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        let rc = libc::tcsetpgrp(fd, pgid);
+        libc::signal(libc::SIGTTOU, prev);
+        rc == 0
+    }
+}
+
+fn hand_over_terminal(pgid: u32) -> bool {
+    let Some(tty) = open_tty() else { return false };
+    if !tcsetpgrp_guarded(tty.as_raw_fd(), pgid as libc::pid_t) {
+        return false;
+    }
+    // 交接窗口内子进程若已尝试读终端会收 SIGTTIN 停住，tcsetpgrp 不负责唤醒。
+    // SIGCONT 对运行中进程是空操作、对停住的是恢复 —— 幂等补一发，消掉竞态。
+    unsafe {
+        libc::kill(-(pgid as libc::pid_t), libc::SIGCONT);
+    }
+    true
+}
+
+/// 夺回终端前台组。失败必须让调用方看见：在后台组做 termios / 读 tty 会收
+/// SIGTTOU / SIGTTIN 被停住，表现为整个引擎静默冻死。
+fn take_back_terminal() -> bool {
+    let Some(tty) = open_tty() else {
+        crate::log_error!("夺回终端失败：打不开 /dev/tty");
+        return false;
+    };
+    let ok = tcsetpgrp_guarded(tty.as_raw_fd(), unsafe { libc::getpgrp() });
+    if !ok {
+        crate::log_error!(
+            "tcsetpgrp 夺回失败: {} (pgid={})",
+            std::io::Error::last_os_error(),
+            unsafe { libc::getpgrp() }
+        );
+    }
+    ok
+}
+
+/// 【D11】恢复序列写进调用方的 writer，**不 flush** —— 与随后的 force_full 帧合成一批写入。
+/// 旧版用 stdout() 立即 flush，与帧之间隔着 event::poll 的 16ms 等待，那 16ms 是空 alt screen。
+/// 返回 false = 终端没夺回，调用方不得再做任何终端 I/O。
+pub fn restore_tui_into<W: Write>(out: &mut W) -> bool {
+    if !take_back_terminal() {
+        crate::log_error!("终端未夺回，跳过 TUI 恢复（引擎仍在后台组）");
+        return false;
+    }
+    let _ = out.execute(terminal::EnterAlternateScreen);
+    let _ = out.execute(EnableMouseCapture);
+    let _ = out.execute(cursor::Hide);
+    let _ = terminal::enable_raw_mode();
+    true
+}
+
+// ================= 段落生命周期 =================
+
+fn spawn_episode(
+    engine: &mut Engine,
+    origin: u64,
+    args: &[String],
+    columns: u16,
+    rows: u16,
+    want_tty: bool,
+) {
+    use std::os::unix::process::CommandExt;
+
+    // 降级探测必须先于 spawn：拿不到 /dev/tty 就不建独立组，退回旧 spawn 形状
+    // （失败时保持旧行为，不猜）。daemon 门控无 TTY，恒建组。
+    let own_group = if want_tty { open_tty().is_some() } else { true };
+
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    if own_group {
+        cmd.process_group(0);
+    }
+    if !want_tty {
+        // daemon 门控：stdin 断粮 + 注入来源端身份（与旧版逐位一致）。
+        // 前台分支旧版不注入，此处保持不注入。
+        cmd.stdin(Stdio::null());
+        for (k, v) in engine.client_key_env_of(origin) {
+            cmd.env(k, v);
+        }
+    }
+
+    // 【A21 收口】前台管道输入（`find … | stree`）时继承的 stdin 是已 EOF 的管道，
+    // 编辑器一读就退。既然已为 tcsetpgrp 判定打开过 /dev/tty，dup 一份给 stdin：
+    // 交互命令永远拿到真终端。降级路径（open_tty 失败）不动 stdin，保持旧行为。
+    let tty_stdin = if want_tty && own_group { open_tty() } else { None };
+    if let Some(f) = &tty_stdin {
+        cmd.stdin(Stdio::from(
+            f.try_clone().expect("/dev/tty 可 dup"),
+        ));
+    }
+
+    if want_tty {
+        suspend_tui();
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let pgid = if own_group { child.id() } else { 0 };
+            let handed = want_tty && own_group && hand_over_terminal(pgid);
+            if want_tty && own_group && !handed {
+                let mut o = stdout();
+                restore_tui_into(&mut o);
+                let _ = o.flush();
+                kill_episode(&mut child, pgid);
+                engine.last_error = Some("无法把终端交给交互命令（tcsetpgrp 失败）".into());
+                return;
+            }
+            EPISODE_PGID.store(pgid, Ordering::SeqCst);
+            EPISODE_TTY.store(handed, Ordering::SeqCst);
+            engine.interactive = Some(InteractiveEpisode {
+                child,
+                pgid,
+                origin,
+                dims: (columns, rows),
+                tty_handed_over: handed,
+            });
+        }
+        Err(e) => {
+            if want_tty {
+                let mut o = stdout();
+                restore_tui_into(&mut o);
+                let _ = o.flush();
+            }
+            engine.last_error = Some(format!("Failed to execute: {}", e));
+        }
+    }
+}
+
+pub fn note_episode_ended() {
+    EPISODE_PGID.store(0, Ordering::SeqCst);
+    EPISODE_TTY.store(false, Ordering::SeqCst);
+}
+
+/// 杀掉段落的整组（或降级路径的单个 child）。teardown 与 spawn 回滚共用同一份，
+/// 避免两处各抄一遍、漏掉 pgid==0 判断。幂等：对已退出的组是 no-op。
+fn kill_episode(child: &mut std::process::Child, pgid: u32) {
+    if pgid != 0 {
+        crate::exec::kill_process_group(pgid);
+    }
+    // 降级路径（pgid==0，/dev/tty 不可用）只杀 child；对 pgid!=0 也是幂等补刀
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 退出路径：段落还在跑就杀整组（编辑器可能 fork 插件/`:!cmd`，只杀 child 会留孤儿）。
+/// 正常收尾不调这里 —— 脚本自己留的后台任务是它的选择，引擎不替用户杀。
+pub fn teardown_episode(engine: &mut Engine) -> bool {
+    let Some(mut ep) = engine.interactive.take() else {
+        return true; // 没有段落 = 终端归引擎，正常
+    };
+    let mut tty_ok = true;
+    if ep.tty_handed_over && !take_back_terminal() {
+        crate::log_error!("终端未夺回（teardown），引擎可能停在后台组");
+        tty_ok = false;
+    }
+    kill_episode(&mut ep.child, ep.pgid);
+    note_episode_ended();
+    tty_ok
+}
+
+/// panic hook 专用：拿不到 Engine，按静态量兜底（无法 reap，进程随即退出，无害）。
+pub fn panic_teardown() -> bool {
+    let pgid = EPISODE_PGID.swap(0, Ordering::SeqCst);
+    let tty = EPISODE_TTY.swap(false, Ordering::SeqCst);
+    let mut tty_ok = true;
+    if tty && !take_back_terminal() {
+        crate::log_error!("panic: 终端未夺回，跳过后续终端恢复");
+        tty_ok = false;
+    }
+    if pgid != 0 {
+        crate::exec::kill_process_group(pgid);
+    }
+    tty_ok
+}
+
+// ================= 绑定分派 =================
+
+/// origin = 触发这次绑定的事件来源端（I8）。
 pub fn execute_binding(
     engine: &mut Engine,
     origin: u64,
     full_cmd_args: &[String],
     is_silent: bool,
-    _columns: u16,
-    _rows: u16,
+    columns: u16,
+    rows: u16,
 ) {
-    // 【P10/E】attach 端按键触发的非静默绑定：交互式命令必须跑在按键来源端的本地终端。
-    // 原路径在 daemon 门控下 stdin=null 执行（attach 用户完全看不到），在前台同进程场景
-    // 也会误开在操作员终端。经 RUN 帧下发到该端客户端本地交互执行，客户端退出后
-    // ExecDone 回执 → daemon 侧 post_interactive_refresh 统一刷新。
-    // 【P12a 修正】判据从「来源端号是否为 0」改为 attach_run_tx 是否存在（= daemon 形态）：
-    // daemon 的首个 attach 客户端继承 void 的 sink_id=0，旧判据会把它的非静默绑定
-    // 误落到 daemon 门控分支（stdin=null 不可见执行）——RUN 帧永远轮不到 0 号端。
+    // 【P10/E】RUN 帧分支 —— 逐字不动（attach 端本地执行，不占本地段落槽）
     if !is_silent && engine.attach_run_tx.is_some() {
         if let Some(tx) = &engine.attach_run_tx {
-            // 【深度修复】Shell 转义辅助函数：处理单引号内的单引号
             fn shell_quote(s: &str) -> String {
                 format!("'{}'", s.replace('\'', "'\\''"))
             }
-
-            // 1. 处理环境变量前缀
             let env_vars = ["STATE_DIR", "STREE_COMMON_LIB", "VIEW_BIN"];
             let mut env_prefix = String::new();
             for var in &env_vars {
@@ -50,84 +260,38 @@ pub fn execute_binding(
                     env_prefix.push_str(&format!("{}={} ", var, shell_quote(&val)));
                 }
             }
-
-            // 2. 处理命令主体：确保每个参数都被正确引用，防止空格导致参数错位
             let cmd_body = full_cmd_args
                 .iter()
                 .map(|a| shell_quote(a))
                 .collect::<Vec<_>>()
                 .join(" ");
-
             let final_cmd = if env_prefix.is_empty() {
                 cmd_body
             } else {
                 format!("{}{}", env_prefix, cmd_body)
             };
-
             let _ = tx.send((origin, final_cmd));
             return;
         }
     }
 
-    let is_daemon = engine.is_daemon;
+    // 【P-episode A5】单槽：旧版靠主线程阻塞天然串行化，改异步后必须显式拒绝，
+    // 否则并发子进程 = 语义扩张。
+    if !is_silent && engine.interactive.is_some() {
+        engine.warn_operator("已有交互命令在运行，本次绑定忽略");
+        return;
+    }
 
-    if is_daemon && !is_silent {
-        // 【daemon 门控】daemon 无本地 TTY：非静默分支里的"挂起 TUI 让出终端"四连
-        // （disable_raw_mode / LeaveAlternateScreen / mouse / cursor）无从谈起，
-        // 写给继承 stdout 只会污染日志。终端操作整段跳过，其余语义保留 ——
-        // 同步阻塞照旧（status() 等命令跑完），命令照样执行、效果照样发生。
-        // stdin 显式断粮：真正交互式的命令（vim/less）读到 EOF 立刻退出，不会挂死；
-        // stdout/stderr 继承 daemon 的日志流（spawn_daemon_and_wait 已重定向）。
-        // 【P12a】daemon 门控分支同样注入按键来源端身份（attach 端按 l 的静默脚本
-        // 也能拿到 STREE_CLIENT_KEY）；无身份（前台/void）→ 空切片，环境与旧版逐位一致。
-        let status = {
-            let mut cmd = Command::new(&full_cmd_args[0]);
-            cmd.args(&full_cmd_args[1..]).stdin(Stdio::null());
-            for (k, v) in engine.client_key_env_of(origin) {
-                cmd.env(k, v);
-            }
-            cmd.status()
-        };
-
-        match status {
-            Ok(s) => {
-                if !s.success() {
-                    engine.last_error = Some(format!(
-                        "Command exited with code {}",
-                        s.code().unwrap_or(-1)
-                    ));
-                }
-            }
-            Err(e) => {
-                engine.last_error = Some(format!("Failed to execute: {}", e));
-            }
-        }
-
-        // 与前台非静默分支一致：命令结束后同步刷新引擎状态（前台版 L78-83）
-        refresh_engine_state(engine, _columns, _rows);
-        engine.mark_all_dirty();
-        engine.needs_relayout = true;
-        // daemon 无 crossterm 事件源，drain_terminal_events 无意义，跳过。
+    if engine.is_daemon && !is_silent {
+        // 【P-episode I1】原 status() 阻塞 → spawn + 登记；收尾在主循环 ingest 阶段。
+        spawn_episode(engine, origin, full_cmd_args, columns, rows, false);
         return;
     }
 
     if is_silent {
-        // 【防死锁修复】静默执行必须放入后台线程，绝不能用 status() 阻塞主线程！
-        // 【P11】静默脚本完成不再向主循环发完成通知（原 async_exec_tx.send(()) → 主循环
-        // 消费后全局 trigger_reload）。这条链是两个实锤病灶的根：
-        //   1) TAB → focus 信号 → 静默脚本完成 → 全部树数据源重跑 → 任一非零退出码
-        //      直接变成状态栏 "Err: reload from …: reload-hook 退出码非零: Some(2)"；
-        //   2) 每个 @ 绑定按键（space/y/c/p/…）完成后都全量重跑所有树数据源 —— 纯浪费，
-        //      且与脚本自己的 `stree update <Tree>` IPC 刷新双重竞速。
-        // 刷新协议自此唯一：脚本要改树数据就自己 `stree update <Tree>`（引擎
-        // handle_ipc_update 自带 选中重解析/View 广播/脏标记 完整链路）；
-        // 显式整树重载仍保留 signal reload 路径（trigger_reload 不受影响）。
+        // 【防死锁修复 / P11 / P12a】静默线程分支 —— 逐字不动
         let args: Vec<String> = full_cmd_args.to_vec();
-        // 【P12a】按键来源端身份注入：attach 端按的键 → 脚本拿到 STREE_CLIENT_KEY，
-        // 由此决定自己的持久状态与 IPC 推送落在哪个 per-sink 分区。
-        // 前台/void（origin 没有登记 client_key）→ 空 Vec，Command 环境与旧版逐位一致。
         let sink_env = engine.client_key_env_of(origin);
-
         std::thread::spawn(move || {
             let mut cmd = Command::new(&args[0]);
             cmd.args(&args[1..])
@@ -139,54 +303,9 @@ pub fn execute_binding(
             }
             let _ = cmd.status();
         });
-
         drain_terminal_events();
     } else {
-        let mut out = stdout();
-
-        // 1. 挂起 TUI，让出终端控制权给交互式程序
-        let _ = terminal::disable_raw_mode();
-        let _ = out.execute(DisableMouseCapture);
-        let _ = out.execute(terminal::LeaveAlternateScreen);
-        let _ = out.execute(cursor::Show);
-        let _ = out.flush();
-
-        // 2. 继承终端执行 (不捕获任何管道)
-        let status = Command::new(&full_cmd_args[0])
-            .args(&full_cmd_args[1..])
-            .status();
-
-        // 3. 恢复 TUI 接管
-        let _ = out.execute(terminal::EnterAlternateScreen);
-        let _ = out.execute(EnableMouseCapture);
-        let _ = out.execute(cursor::Hide);
-        let _ = terminal::enable_raw_mode();
-        let _ = out.flush();
-
-        match status {
-            Ok(s) => {
-                if !s.success() {
-                    engine.last_error = Some(format!(
-                        "Command exited with code {}",
-                        s.code().unwrap_or(-1)
-                    ));
-                }
-            }
-            Err(e) => {
-                engine.last_error = Some(format!("Failed to execute: {}", e));
-            }
-        }
-
-        // 交互式命令(如 vim)退出后，直接在主线程同步刷新
-        refresh_engine_state(engine, _columns, _rows);
-
-        drain_terminal_events();
-        engine.mark_all_dirty();
-        engine.needs_relayout = true;
+        // 【P-episode I1/I2】前台：挂起 TUI + 建组 + 移交终端 + 登记，立即返回。
+        spawn_episode(engine, origin, full_cmd_args, columns, rows, true);
     }
-}
-
-// 引擎状态刷新的通用函数（【P10/E】主体迁 Engine::post_interactive_refresh，前台/客户端共用）
-fn refresh_engine_state(engine: &mut Engine, columns: u16, rows: u16) {
-    engine.post_interactive_refresh(columns, rows);
 }
