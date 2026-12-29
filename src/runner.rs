@@ -36,15 +36,6 @@ fn suspend_tui() {
     let _ = out.flush();
 }
 
-fn restore_tui() {
-    let mut out = stdout();
-    let _ = out.execute(terminal::EnterAlternateScreen);
-    let _ = out.execute(EnableMouseCapture);
-    let _ = out.execute(cursor::Hide);
-    let _ = terminal::enable_raw_mode();
-    let _ = out.flush();
-}
-
 /// 【§3.4】必须对真正的控制终端做，不能用 STDIN_FILENO：
 /// `find … | stree` 时 stdin 是管道（main.rs:229-238 把它读成了数据集）。
 fn open_tty() -> Option<std::fs::File> {
