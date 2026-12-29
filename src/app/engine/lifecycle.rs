@@ -83,10 +83,14 @@ impl Engine {
         self.mark_all_dirty();
     }
 
-    /// 【P10/E】交互式命令退出后的统一刷新（前台与 attach 客户端共用）：
-    /// 重载数据源 + 清所有端视图槽缓存 + 刷新本端生效焦点树的视图。
+    /// 【P10/E → D10a】交互段落收尾刷新：清所有端视图槽缓存 + 刷新本端生效焦点树的视图。
+    ///
+    /// 【D10a】不再 trigger_reload。P11 已裁定「脚本要改树数据就自己 stree update <Tree>」，
+    /// 但那条只落在静默分支；非静默收尾仍全量重跑所有树数据源，其结果经
+    /// apply_global_tree_frame 派生 select(force) / reload 信号 → 信号脚本改写状态栏，
+    /// 把段落脚本刚推的消息冲掉（同一区域多写者）。此处与 P11 对齐，消灭引擎侧竞争写者。
+    /// 代价：编辑器返回后树数据不再自动刷新，由绑定脚本自己推（同步推已安全）。
     pub fn post_interactive_refresh(&mut self, columns: u16, rows: u16) {
-        self.trigger_reload();
         for p in self.sinks.states.values_mut() {
             for slot in p.view_data.values_mut() {
                 slot.cached_entity_id = None;
@@ -297,6 +301,57 @@ impl Engine {
             // 【I8】初始化没有事件来源：不带任何端的身份
             self.emit(VOID_SINK, "init", columns, rows, false);
         }
+    }
+
+    /// S4+S5
+    /// 【P-episode I2】终端是否归子进程：前台存在段落即是（daemon 无屏，不抑制）。
+    /// 一个状态，三个派生后果：不读尺寸/不判 layout_changed、不读本地键盘、不渲染。
+    pub fn terminal_owned_by_child(&self) -> bool {
+        self.interactive.is_some() && !self.is_daemon
+    }
+
+    /// 【I3】完成事件 ingest。返回 true = 本 tick 有段落收尾。
+    /// 终端恢复由调用方做：恢复序列必须与首帧写进同一个 writer（D11），Engine 不持有 writer。
+    pub fn poll_interactive_episode(&mut self) -> bool {
+        let outcome = match self.interactive.as_mut() {
+            None => return false,
+            Some(ep) => match ep.child.try_wait() {
+                Ok(None) => return false,
+                Ok(Some(s)) => Ok(s),
+                Err(e) => Err(e),
+            },
+        };
+        let ep = self.interactive.take().expect("刚确认存在");
+        match outcome {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                self.last_error = Some(format!(
+                    "Command exited with code {}",
+                    s.code().unwrap_or(-1)
+                ));
+            }
+            Err(e) => self.last_error = Some(format!("Failed to wait for command: {}", e)),
+        }
+        self.refresh_after_episode(ep.origin, ep.dims);
+        crate::runner::note_episode_ended();
+        true
+    }
+
+    /// 【P-episode】段落收尾刷新：episode 退出与 attach ExecDone **共用**此函数。
+    ///
+    /// 【A2】按 origin 端裹 hydrate/stash —— 与旧版"在 pass 内、水合之后跑"数据面等价：
+    /// post_interactive_refresh 读 sinks.active，broadcast 读 t.dataset.entity_map；
+    /// 不裹水合，分区独有的 id 会解析成 None，{path} 变空，视图命令跟着变。
+    /// 这是 refresh_partition_sinks（transactions.rs:329-341）已在用的 pass 外读取范式。
+    pub fn refresh_after_episode(&mut self, origin: u64, dims: (u16, u16)) {
+        let saved_active = self.sinks.active;
+        self.sinks.active = origin;
+        self.hydrate_tree_partitions();
+        self.post_interactive_refresh(dims.0, dims.1);
+        self.stash_tree_partitions();
+        self.sinks.active = saved_active;
+        self.mark_all_dirty();
+        self.needs_relayout = true;
     }
 }
 
