@@ -186,9 +186,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hook_key = daemon_key.clone();
     let hook_is_daemon = daemon_key.is_some();
     std::panic::set_hook(Box::new(move |panic_info| {
-        // 【收紧】终端恢复仅在前台（掌握 TTY 控制）时执行；
-        // daemon 无 TTY，控制序列只会写进重定向的日志/继承 stdout，纯污染。
-        if !hook_is_daemon {
+    let tty_ok = crate::runner::panic_teardown(); // 【P-episode】先夺回终端 + 杀组
+    // 只有终端夺回了才做终端恢复——否则 disable_raw_mode 会在后台组收 SIGTTOU 停住，panic 都退不出去
+        if !hook_is_daemon && tty_ok {
             let _ = terminal::disable_raw_mode();
             let _ = stdout().execute(DisableMouseCapture);
             let _ = stdout().execute(terminal::LeaveAlternateScreen);
@@ -336,19 +336,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break 'main_loop;
         }
 
-        let (columns, rows) = match crossterm::terminal::size() {
-            Ok(s) if s.0 > 0 && s.1 > 0 => s,
-            _ => {
-                // 终端尺寸为 0 或获取失败时，休眠等待，避免除零或布局 panic
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        // 【I3】完成事件先于传输帧。终端恢复写进 out，与首帧同批 flush（D11）。
+        if engine.poll_interactive_episode() {
+            if runner::restore_tui_into(&mut out) {
+                runner::drain_terminal_events();
+            }
+        }
+
+        let owned_by_child = engine.terminal_owned_by_child();
+
+        // 【A9】终端归子进程：不读尺寸、不判 layout_changed（旧版阻塞期间同样不读）。
+        // 恢复后下一 tick 自然读到新尺寸 → layout_changed → force_full。
+        let (columns, rows) = if owned_by_child {
+            engine.prev_term_size
+        } else {
+            match crossterm::terminal::size() {
+                Ok(s) if s.0 > 0 && s.1 > 0 => s,
+                _ => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
             }
         };
-        // 【修改】将尺寸判断结果提取为变量
-        let layout_changed = (columns, rows) != engine.prev_term_size;
+        let layout_changed = !owned_by_child && (columns, rows) != engine.prev_term_size;
         if layout_changed {
-            // 【P4 拍板落地】dims 戳：前台唯一端，戳恒等旧尺寸 → 恒清（v1 语义不变）；
-            // 复位使拖拽画布锚点随 resize 失效，新尺寸按已提交百分比重排
             if engine.layout.window_rect_overrides_dims == engine.prev_term_size {
                 engine.layout.window_rect_overrides.clear();
                 engine.layout.window_rect_overrides_dims = (0, 0);
@@ -357,27 +368,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.needs_relayout = true;
             engine.mark_all_dirty();
         }
-        // 【2a 步骤 4b】尺寸随 sink 走（原 RenderCtx.term_size）
         sink.set_term_size(ui::TermSize { columns, rows });
-        // 【S6】帧起点声明活动投影：事件/布局/渲染全程读同一 per-sink 演示态
         engine.sinks.active = sink.sink_id();
 
         if signal::check_and_clear_reload() {
-            engine.overlay_stack.clear(); // 【优先撤退】
+            engine.overlay_stack.clear();
             engine.trigger_reload();
         }
 
         ipc_server.try_accept_and_poll(|frame| {
-            // 【P13 Clean Slate】闭包收 IpcFrame（target/data/meta 三合一）：
-            // data + select + title 在 handle_ipc_update 同一函数栈内原子落地，
-            // 渲染管线只见收敛态 —— h 键三帧三渲染的中间帧闪烁在此根治。
             engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
-            // 【B方案】如果带有 stream=1 标记，返回 false (不回 OK，保持连接)；否则返回 true (回 OK，断开)
             frame.meta.stream.as_deref() != Some("1")
         });
 
-        // 【重构】统一收口异步通道消费逻辑
         engine.drain_async_channels(columns, rows);
+
+        // 【P-episode I2】终端归子进程：不布局、不读键盘、不渲染。
+        // IPC 照常 apply（所以 OK 语义不变，仍是"已应用"），只是画不出去。
+        if owned_by_child {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
 
         // ==========================================
         // 1. 布局系统：只计算一次，得到物理真相
@@ -405,8 +416,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // ==========================================
         // 2. 事件处理 (拖拽系统：纯物理拦截)
         // ==========================================
-        let poll_timeout = if engine.has_active_input() {
-            Duration::from_millis(16)
+        // 【D11】有已知待提交的全量重绘时不等输入：等 16ms 只是把恢复后的空屏多留一帧。
+        let poll_timeout = if engine.needs_relayout {
+            Duration::ZERO
         } else {
             Duration::from_millis(16)
         };
@@ -546,6 +558,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // 【I2 修正】所有权可在本 tick 的 apply 阶段翻转（按键 → execute_binding →
+        // spawn + 移交终端）。顶部快照只能用于 size/layout 决策，不能作渲染门控 ——
+        // 否则移交后同一 tick 仍会把引擎画布写到子进程的屏幕上。门控必须在用点求值。
+        if engine.terminal_owned_by_child() {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+
         // ==========================================
         // 3. 渲染 (渲染器只看 all_rects，不知道谁改了它)
         // ==========================================
@@ -593,10 +613,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out.flush()?;
     }
 
-    terminal::disable_raw_mode()?;
-    stdout().execute(DisableMouseCapture)?;
-    stdout().execute(crossterm::cursor::Show)?;
-    stdout().execute(terminal::LeaveAlternateScreen)?;
+    let tty_ok = runner::teardown_episode(&mut engine); // 【A8】段落还在跑：杀整组
+    if tty_ok {
+        terminal::disable_raw_mode()?;
+        stdout().execute(DisableMouseCapture)?;
+        stdout().execute(crossterm::cursor::Show)?;
+        stdout().execute(terminal::LeaveAlternateScreen)?;
+    }
     let _ = std::fs::remove_file(std::env::var("STREE_SOCK").unwrap_or_default());
 
     // 【P9】前台退出打印 = sink 0 生效焦点的生效选中（TAB/点击现走覆盖层，全局字段可能滞后）
@@ -762,36 +785,51 @@ fn run_daemon_loop(
         if signal::check_and_clear_quit() {
             break 'main_loop;
         }
-
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear();
             engine.trigger_reload();
         }
 
-        // ---- 共享段：IPC + 异步（引擎逻辑态每 tick 只走一份；尺寸跟随最小 id 会话）----
+        // ---- 【P-episode I3】ingest 内序：完成事件 → 段落收尾 → 传输帧 → 异步 ----
+        let _ = engine.poll_interactive_episode();
+
+        for sid in attach.accept_pending() {
+            let mut s = ui::BasicSink::with_sink_id(sid);
+            let (c, r) = attach.session_size(sid).unwrap_or((80, 24));
+            s.set_term_size(ui::TermSize { columns: c, rows: r });
+            sinks.insert(sid, s);
+            engine.needs_relayout = true;
+        }
+        let mut up_events = attach.drain_upstream();
+
+        // 【P-episode】ExecDone 收尾从 pass 内（原 L942-946）搬到共享段，与 episode
+        // 收尾共用 refresh_after_episode。只有排在 IPC drain 之前，脚本帧才是最后写者：
+        // 刷新先 → broadcast 置 cached=Some(sel) → IPC 置 cached=None → 在途结果被丢弃；
+        // 反过来则脚本内容被源命令输出覆盖（§3 证明）。
+        // 注意：此处 retain 摘走**所有** ExecDone（不限本端 eid），daemon_sink_pass 里不再有该分支。
+        let mut exec_done_sids: Vec<u64> = Vec::new();
+        up_events.retain(|ev| match ev {
+            attach::UpEvent::Upstream(eid, attach::UpMsg::ExecDone) => {
+                exec_done_sids.push(*eid);
+                false
+            }
+            _ => true,
+        });
+        for sid in exec_done_sids {
+            let (c, r) = attach.session_size(sid).unwrap_or((columns, rows));
+            engine.refresh_after_episode(sid, (c, r));
+        }
+
+        // 【I3】IPC drain 从原 L772 移到此处（完成事件之后）。
+        // 因果：apply → 写 OK → CLI 读到 EOF → 脚本 exit → ExecDone/try_wait 观察到退出
+        // ⇒ 观察到退出时帧必已在内核收缓冲 ⇒ 同 tick 必被读到 ⇒ 一帧。
         ipc_server.try_accept_and_poll(|frame| {
-            // 【P13 Clean Slate】同前台：meta 在 handle_ipc_update 内与 data 同事务落地
             engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
-            // 【B方案】如果带有 stream=1 标记，返回 false (不回 OK，保持连接)；否则返回 true (回 OK，断开)
             frame.meta.stream.as_deref() != Some("1")
         });
 
         engine.drain_async_channels(columns, rows);
 
-        // ---- attach：收新投影（每端建独立 sink）；超 MAX_SINKS 的连接走 REJECT 帧 ----
-        for sid in attach.accept_pending() {
-            let mut s = ui::BasicSink::with_sink_id(sid);
-            let (c, r) = attach.session_size(sid).unwrap_or((80, 24));
-            s.set_term_size(ui::TermSize {
-                columns: c,
-                rows: r,
-            });
-            sinks.insert(sid, s);
-            // 新投影终端是空屏：置 needs_relayout → 渲染重算布局真相 + force_full（【S5】原"清 prev_rects"）
-            engine.needs_relayout = true;
-        }
-        let mut up_events = attach.drain_upstream();
-        // 【P10/E】attach 键触发的交互式绑定 → RUN 帧下发到来源端本地执行
         while let Ok((rsid, rcmd)) = run_rx.try_recv() {
             attach.send_run_frame(rsid, &rcmd);
         }
@@ -892,6 +930,8 @@ fn run_daemon_loop(
     // 统一收口：socket（显式持有路径，不依赖 $STREE_SOCK）+ attach socket + 注册表条目。
     // 触发源：__DAEMON_EXIT__（显式绑定）/ stree kill <key>（SIGTERM）/ SIGINT / SIGTERM
     // —— 全部汇聚到主循环 break 后的这里。投影按 q 只断开投影，不走这里。
+    let _ = runner::teardown_episode(&mut engine); // 【A8】段落还在跑：杀整组
+    // daemon 无 TTY，tty_ok 恒 true（tty_handed_over 恒 false），返回值可忽略
     daemon_shutdown(&ipc_server, &mut attach, daemon_key);
     Ok(())
 }
@@ -919,7 +959,6 @@ fn daemon_sink_pass(
     let mut pending_keys = Vec::new();
     let mut pending_mice: Vec<crossterm::event::MouseEvent> = Vec::new();
     let mut my_resize: Option<(u16, u16)> = None;
-    let mut exec_done = false; // 【P10/E】本端本地交互命令完成回执
     up_events.retain(|ev| match ev {
         attach::UpEvent::Upstream(eid, msg) if *eid == sid => {
             match msg {
@@ -927,23 +966,21 @@ fn daemon_sink_pass(
                 attach::UpMsg::Resize(c, r) => my_resize = Some((*c, *r)),
                 attach::UpMsg::Sync => {}
                 attach::UpMsg::Mouse(m) => pending_mice.push(*m),
-                attach::UpMsg::ExecDone => exec_done = true,
                 attach::UpMsg::Hello(key) => {
                     // 【P12a】端身份登记：cwd 等 per-sink 持久分区以 client_key 为键
                     // （重连换 sid 不失忆；HELLO 到达于该端首个 sink pass = 键处理前，时序天然正确）
                     engine.sink_client_keys.insert(sid, key.clone());
                 }
+                // 【P-episode】ExecDone 在共享段 retain 已被全部摘走（不限 eid），
+                // 此处不可达。用通配符而非具名臂：一是穷尽性要求，二是不留“像在生效”的假分支。
+                _ => {}
+
             }
             false
         }
         _ => true,
     });
-    // 【P10/E】客户端本地交互命令退出：统一刷新（重载数据源/清槽缓存/刷新生效焦点树视图）
-    if exec_done {
-        engine.post_interactive_refresh(cols_x, rows_x);
-        engine.mark_all_dirty();
-        engine.needs_relayout = true;
-    }
+
     // 【@sync 修复】该端失步请求全量时，本帧渲染必须走 force_full：
     // 置 needs_relayout → render_all 输出 SGR Reset + Clear All + 整屏字节，
     // 这样 send_frame 贴的 FULL 标签才名副其实（否则只是 diff 贴 FULL，投影花屏）。
