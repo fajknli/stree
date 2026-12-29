@@ -898,6 +898,22 @@ fn attach_main_loop(
                         let _ = out.execute(EnableMouseCapture);
                         let _ = out.execute(cursor::Hide);
                         let _ = out.flush();
+
+                        // 【P-attach-resync】编辑器期间 reader 线程仍在收帧，那些是"恢复前"的
+                        // Diff：终端刚进空白 alt screen，Diff 只画变化格 → 半屏残影。
+                        // 段落结束后终端状态未知 ≡ 新连接：丢弃缓冲帧 + 清对齐态，只接 Full。
+                        let mut peer_closed = false;
+                        while let Ok((_, _, _, payload)) = rx.try_recv() {
+                            if payload.is_none() {
+                                peer_closed = true; // 断连哨兵不能被吞掉
+                            }
+                        }
+                        if peer_closed {
+                            return Ok("daemon closed the connection".to_string());
+                        }
+                        have_sync = false;
+                        sync_requested = true; // 下面这一发就是请求，置防抖标记避免重复发
+
                         send_sync(sock)?;
                         let mut s = sock;
                         s.write_all(&[UP_TYPE_EXECDONE])?;
