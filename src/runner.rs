@@ -145,11 +145,13 @@ fn spawn_episode(
     // 【A21 收口】前台管道输入（`find … | stree`）时继承的 stdin 是已 EOF 的管道，
     // 编辑器一读就退。既然已为 tcsetpgrp 判定打开过 /dev/tty，dup 一份给 stdin：
     // 交互命令永远拿到真终端。降级路径（open_tty 失败）不动 stdin，保持旧行为。
-    let tty_stdin = if want_tty && own_group { open_tty() } else { None };
+    let tty_stdin = if want_tty && own_group {
+        open_tty()
+    } else {
+        None
+    };
     if let Some(f) = &tty_stdin {
-        cmd.stdin(Stdio::from(
-            f.try_clone().expect("/dev/tty 可 dup"),
-        ));
+        cmd.stdin(Stdio::from(f.try_clone().expect("/dev/tty 可 dup")));
     }
 
     if want_tty {

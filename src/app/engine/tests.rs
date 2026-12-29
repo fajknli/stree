@@ -3249,9 +3249,8 @@ fn select_for_a_key_without_an_online_sink_warns() {
 /// T1a：非静默绑定立即返回并登记段落（旧版 status() 会阻塞 5 秒）。
 #[test]
 fn interactive_binding_returns_immediately_and_registers_an_episode() {
-    let mut engine = make_engine_with_binds(
-        &["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"],
-    );
+    let mut engine =
+        make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"]);
     engine.is_daemon = true; // 门控分支：无终端操作，不污染测试输出
     engine.attach_run_tx = None;
     let t0 = std::time::Instant::now();
@@ -3265,14 +3264,18 @@ fn interactive_binding_returns_immediately_and_registers_an_episode() {
 /// T1b：段落运行期间 IPC 照常应用（OK 语义仍是"已应用"，无需降级）。
 #[test]
 fn ipc_frames_still_apply_while_an_episode_is_running() {
-    let mut engine = make_engine_with_binds(
-        &["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"],
-    );
+    let mut engine =
+        make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"]);
     engine.is_daemon = true;
     engine.attach_run_tx = None;
     engine.handle_key_event(0, &key(KeyCode::Char('x')), &single_rect("T"), 80, 24);
     assert!(engine.interactive.is_some());
-    send(&mut engine, "T", &frame_data(&["z"]), &frame(None, None, None));
+    send(
+        &mut engine,
+        "T",
+        &frame_data(&["z"]),
+        &frame(None, None, None),
+    );
     assert_eq!(seed_of(&engine, "T"), (Some("z".to_string()), 0));
     crate::runner::teardown_episode(&mut engine);
 }
@@ -3280,9 +3283,8 @@ fn ipc_frames_still_apply_while_an_episode_is_running() {
 /// T5：单槽 —— 第二次非静默请求被拒，不产生第二个子进程。
 #[test]
 fn second_interactive_request_is_rejected_while_one_is_running() {
-    let mut engine = make_engine_with_binds(
-        &["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"],
-    );
+    let mut engine =
+        make_engine_with_binds(&["area:T"], &["T"], &[], dataset_of(&["a"]), &["x=sleep 5"]);
     engine.is_daemon = true;
     engine.attach_run_tx = None;
     let rects = single_rect("T");
@@ -3297,21 +3299,32 @@ fn second_interactive_request_is_rejected_while_one_is_running() {
 #[test]
 fn episode_finish_refresh_resolves_in_the_origin_sinks_partition() {
     let mut engine = make_engine(
-        &["horizontal(area:T, area:V)"], &["T"], &["V:"], dataset_of(&["a", "b"]),
+        &["horizontal(area:T, area:V)"],
+        &["T"],
+        &["V:"],
+        dataset_of(&["a", "b"]),
     );
     attach_sink(&mut engine, 1, Some("alice"));
     give_partition(&mut engine, "T", "alice", &["x", "y"]);
     engine.apply_selection(SelectionIntent::Write {
-        sink: 1, tree: "T".into(), id: Some("y".into()),
+        sink: 1,
+        tree: "T".into(),
+        id: Some("y".into()),
     });
     engine.sinks.active = 0; // 正在给蓝本端渲染
     engine.refresh_after_episode(1, (80, 24));
 
     let slot = engine.sinks.states[&1].view_data.get("V").unwrap();
-    assert_eq!(slot.cached_entity_id.as_deref(), Some("y"), "应解析到分区内的 y");
+    assert_eq!(
+        slot.cached_entity_id.as_deref(),
+        Some("y"),
+        "应解析到分区内的 y"
+    );
     assert!(engine.tree_partition_scratch.is_none(), "水合必须配对归位");
     assert_eq!(engine.sinks.active, 0, "游标必须还原");
-    let Component::Tree(t) = &engine.components["T"] else { panic!() };
+    let Component::Tree(t) = &engine.components["T"] else {
+        panic!()
+    };
     assert!(t.dataset.entity_map.contains_key("a"), "蓝本未被污染");
 }
 
@@ -3320,20 +3333,30 @@ fn episode_finish_refresh_resolves_in_the_origin_sinks_partition() {
 #[test]
 fn script_view_frame_survives_the_episode_refresh_inflight_result() {
     let mut engine = make_engine(
-        &["horizontal(area:T, area:V)"], &["T"], &["V:"], dataset_of(&["a"]),
+        &["horizontal(area:T, area:V)"],
+        &["T"],
+        &["V:"],
+        dataset_of(&["a"]),
     );
     attach_sink(&mut engine, 0, None);
     engine.sinks.active = 0;
     engine.refresh_after_episode(0, (80, 24));
     assert_eq!(
-        engine.sinks.states[&0].view_data["V"].cached_entity_id.as_deref(),
-        Some("a"), "刷新应把 cached 置为当前选中"
+        engine.sinks.states[&0].view_data["V"]
+            .cached_entity_id
+            .as_deref(),
+        Some("a"),
+        "刷新应把 cached 置为当前选中"
     );
 
     send(&mut engine, "V", "script", &frame(None, None, None));
-    assert_eq!(engine.sinks.states[&0].view_data["V"].cached_entity_id, None);
+    assert_eq!(
+        engine.sinks.states[&0].view_data["V"].cached_entity_id,
+        None
+    );
 
-    engine.async_view_tx
+    engine
+        .async_view_tx
         .send((0, "V".into(), Some("a".into()), b"from-cmd".to_vec(), false))
         .unwrap();
     engine.process_async_view_updates(80, 24);
@@ -3349,7 +3372,10 @@ fn script_view_frame_survives_the_episode_refresh_inflight_result() {
 #[test]
 fn teardown_kills_the_whole_process_group() {
     let mut engine = make_engine_with_binds(
-        &["area:T"], &["T"], &[], dataset_of(&["a"]),
+        &["area:T"],
+        &["T"],
+        &[],
+        dataset_of(&["a"]),
         &["x=sh -c 'sleep 30 & sleep 30'"],
     );
     engine.is_daemon = true;
@@ -3360,7 +3386,10 @@ fn teardown_kills_the_whole_process_group() {
     crate::runner::teardown_episode(&mut engine);
     let mut gone = false;
     for _ in 0..100 {
-        if unsafe { libc::kill(-(pgid as libc::pid_t), 0) } != 0 { gone = true; break; }
+        if unsafe { libc::kill(-(pgid as libc::pid_t), 0) } != 0 {
+            gone = true;
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(gone, "进程组 {pgid} 应已清空");

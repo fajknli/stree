@@ -186,8 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hook_key = daemon_key.clone();
     let hook_is_daemon = daemon_key.is_some();
     std::panic::set_hook(Box::new(move |panic_info| {
-    let tty_ok = crate::runner::panic_teardown(); // 【P-episode】先夺回终端 + 杀组
-    // 只有终端夺回了才做终端恢复——否则 disable_raw_mode 会在后台组收 SIGTTOU 停住，panic 都退不出去
+        let tty_ok = crate::runner::panic_teardown(); // 【P-episode】先夺回终端 + 杀组
+                                                      // 只有终端夺回了才做终端恢复——否则 disable_raw_mode 会在后台组收 SIGTTOU 停住，panic 都退不出去
         if !hook_is_daemon && tty_ok {
             let _ = terminal::disable_raw_mode();
             let _ = stdout().execute(DisableMouseCapture);
@@ -796,7 +796,10 @@ fn run_daemon_loop(
         for sid in attach.accept_pending() {
             let mut s = ui::BasicSink::with_sink_id(sid);
             let (c, r) = attach.session_size(sid).unwrap_or((80, 24));
-            s.set_term_size(ui::TermSize { columns: c, rows: r });
+            s.set_term_size(ui::TermSize {
+                columns: c,
+                rows: r,
+            });
             sinks.insert(sid, s);
             engine.needs_relayout = true;
         }
@@ -931,7 +934,7 @@ fn run_daemon_loop(
     // 触发源：__DAEMON_EXIT__（显式绑定）/ stree kill <key>（SIGTERM）/ SIGINT / SIGTERM
     // —— 全部汇聚到主循环 break 后的这里。投影按 q 只断开投影，不走这里。
     let _ = runner::teardown_episode(&mut engine); // 【A8】段落还在跑：杀整组
-    // daemon 无 TTY，tty_ok 恒 true（tty_handed_over 恒 false），返回值可忽略
+                                                   // daemon 无 TTY，tty_ok 恒 true（tty_handed_over 恒 false），返回值可忽略
     daemon_shutdown(&ipc_server, &mut attach, daemon_key);
     Ok(())
 }
@@ -974,7 +977,6 @@ fn daemon_sink_pass(
                 // 【P-episode】ExecDone 在共享段 retain 已被全部摘走（不限 eid），
                 // 此处不可达。用通配符而非具名臂：一是穷尽性要求，二是不留“像在生效”的假分支。
                 _ => {}
-
             }
             false
         }
