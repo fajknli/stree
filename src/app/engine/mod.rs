@@ -22,7 +22,7 @@
 //
 // 模块地图（对应解耦计划 Phase 1）：
 //   state.rs      per-sink 演示态存取：滚动/矩形/选中/视图槽/exec 尺寸
-//   partitions.rs per-client_key 树数据分区的水合/换回（P12b）
+//   （partitions.rs —— pass 级分区水合，阶段 3-1 数据面代际化后已删除）
 //   layout.rs     布局矩形计算 / 布局指纹 / Auto 高度预计算
 //   layers.rs     图层显隐与焦点恢复
 //   signals.rs    信号发射：emit / emit_select_if_changed / blur / keymap 解析
@@ -42,7 +42,6 @@ pub mod helpers;
 pub mod layers;
 pub mod layout;
 pub mod lifecycle;
-pub mod partitions;
 pub mod signals;
 pub mod state;
 pub mod transactions;
