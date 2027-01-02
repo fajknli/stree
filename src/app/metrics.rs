@@ -5,15 +5,17 @@ use crate::layout::{layout_ast_to_string, BorderStyle, WindowRect};
 use std::collections::HashMap;
 
 impl Engine {
-    /// 预计算状态栏文本，在渲染前调用
+    /// 预计算状态栏文本，在渲染前调用。
+    /// 【阶段 2-2】sink = 这份状态栏为哪个端计算：投影类指标（焦点、选中、滚动、可见数…）读该端投影。
     pub fn update_status_bars(
         &mut self,
+        sink: u64,
         term_width: u16,
         term_height: u16,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
     ) {
         let mut m: HashMap<String, String> = HashMap::new();
-        self.collect_metrics_into(term_width, term_height, all_rects, &mut m);
+        self.collect_metrics_into(sink, term_width, term_height, all_rects, &mut m);
 
         // 将外部注入的变量以 var_ 前缀合并到指标池
         for (k, v) in &self.custom_vars {
@@ -45,6 +47,7 @@ impl Engine {
     /// 全息探测器：收集所有引擎内部状态，返回一个平坦的 HashMap
     fn collect_metrics_into(
         &self,
+        sink: u64,
         term_width: u16,
         term_height: u16,
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
@@ -55,27 +58,41 @@ impl Engine {
         // --- 1. 树拓扑与图谱层 ---
         // 【P8】生效焦点树 + 本端生效选中（原 get_focused_tree_state 全局焦点 + 组件字段）
         let tree_state = self
-            .get_active_tree_name()
+            .get_active_tree_name(sink)
             .and_then(|tn| self.components.get(&tn).map(|c| (tn, c)));
-        if let Some((tn, Component::Tree(t))) = tree_state {
-            let (sel_id, sel_idx) = self.tree_selection_of(&tn);
+        if let Some((tn, comp)) = tree_state {
+            // 【阶段 3-1】数据面按端直取（分区或蓝本的当前代）
+            let data = self.tree_data_of(sink, &tn);
+            let markable = match comp {
+                Component::Tree(t) => t.markable,
+                _ => false,
+            };
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, &tn);
             let sel = sel_id
                 .as_deref()
-                .and_then(|id| t.dataset.entity_map.get(id));
-            m.insert("visible".into(), t.visible_ids.len().to_string());
-            m.insert("total".into(), t.dataset.entities.len().to_string());
-            m.insert("expanded".into(), t.expanded_ids.len().to_string());
-            m.insert("roots".into(), t.root_tree.len().to_string());
-            m.insert("relations".into(), t.dataset.relations.len().to_string());
+                .and_then(|id| data.and_then(|d| d.dataset.entity_map.get(id)));
+            // 【阶段 2-1】可见数 / 展开数 / 深度 / 搜索词随端（本端投影），数据面指标仍读树。
+            let proj = self.tree_projection_or_empty(sink, &tn);
+            m.insert("visible".into(), proj.visible_ids.len().to_string());
+            m.insert("total".into(), data.map(|d| d.dataset.entities.len()).unwrap_or(0).to_string());
+            m.insert("expanded".into(), proj.expanded_ids.len().to_string());
+            m.insert("roots".into(), data.map(|d| d.root_tree.len()).unwrap_or(0).to_string());
+            m.insert(
+                "relations".into(),
+                data.map(|d| d.dataset.relations.len()).unwrap_or(0).to_string(),
+            );
             m.insert("idx".into(), (sel_idx + 1).to_string());
             m.insert(
                 "depth".into(),
-                t.visible_depths
+                proj.visible_depths
                     .get(sel_idx)
                     .map(|d| d.to_string())
                     .unwrap_or_else(|| "0".into()),
             );
-            m.insert("search".into(), t.search_query.clone().unwrap_or_default());
+            m.insert(
+                "search".into(),
+                proj.search_query.clone().unwrap_or_default(),
+            );
             m.insert("id".into(), sel_id.clone().unwrap_or_default());
             m.insert(
                 "display".into(),
@@ -97,39 +114,26 @@ impl Engine {
                     .count()
                     .to_string(),
             );
-            m.insert("markable".into(), if t.markable { "Y" } else { "N" }.into());
+            m.insert("markable".into(), if markable { "Y" } else { "N" }.into());
             // 【S6】scroll_v 随投影（per-sink 演示态）；【P7】scroll_h 同步随投影；
             // 【P8】树定位键统一用生效树名（原 match focus.current）
-            let tree_key = tn;
-            m.insert(
-                "scroll_v".into(),
-                self.sinks
-                    .states
-                    .get(&self.sinks.active)
-                    .and_then(|p| p.tree_v_scroll.get(&tree_key))
-                    .copied()
-                    .unwrap_or(0)
-                    .to_string(),
-            );
-            m.insert(
-                "scroll_h".into(),
-                self.tree_h_scroll_of(&tree_key).unwrap_or(0).to_string(),
-            );
+            m.insert("scroll_v".into(), self.tree_v_scroll_of(sink, &tn).to_string());
+            m.insert("scroll_h".into(), self.tree_h_scroll_of(sink, &tn).to_string());
         }
 
         // --- 2. 预览窗与 I/O 层 ---
         // 【fix】焦点读本端生效焦点（与第 1 节/P9 同口径）：全局 focus.current 在 P7 后
         // 滞后于覆盖层 —— view_* 指标原跟着离开的窗。
-        // 采集无事件上下文（帧外定时采样）：读活动端生效焦点，与本节 scroll_* 同口径。
-        let focused_name = self.focused_view_of(self.sinks.active);
-        let sink_pvs = self.sinks.states.get(&self.sinks.active);
+        // 采集按端（sink 参数）读该端生效焦点，与本节 scroll_* 同口径。
+        let focused_name = self.focused_view_of(sink);
+        let sink_pvs = self.sinks.get(sink);
         let mut loading_count = 0u32;
         for (name, comp) in &self.components {
             if let Component::View(v) = comp {
                 // 【fix】加载态/内容/cached_id 读本端槽（P10）：组件字段是渲染期草稿区，
                 // 帧外恒 Empty/false —— buffer_kb/view_max_v/cached_id/loading 原恒 0/空。
-                let slot = self.view_slot_of(self.sinks.active, name);
-                if slot.map(|s| s.is_loading).unwrap_or(v.is_loading) {
+                let slot = self.view_slot_of(sink, name);
+                if slot.map(|s| s.is_loading).unwrap_or(false) {
                     loading_count += 1;
                 }
                 if focused_name.as_deref() == Some(name.as_str()) {
@@ -142,10 +146,7 @@ impl Engine {
                         .copied()
                         .unwrap_or(0);
                     m.insert("view_v".into(), sv.to_string());
-                    m.insert(
-                        "view_h".into(),
-                        self.view_h_scroll_of(name).unwrap_or(0).to_string(),
-                    );
+                    m.insert("view_h".into(), self.view_h_scroll_of(sink, name).to_string());
                     m.insert("view_w".into(), rw.to_string());
                     m.insert("view_h_px".into(), rh.to_string());
 
@@ -160,7 +161,7 @@ impl Engine {
                     // 与导航钳制同口径：本端槽真实行数 - rect 高
                     m.insert(
                         "view_max_v".into(),
-                        self.view_content_lines(name)
+                        self.view_content_lines(sink, name)
                             .saturating_sub(rh as usize)
                             .to_string(),
                     );
@@ -230,13 +231,15 @@ impl Engine {
         m.insert("ast".into(), ast_str);
 
         // --- 4. 交互与焦点层 ---
-        // 采集无事件上下文：读活动端（与上方 focused_name 同源）。
         m.insert(
             "focus".into(),
-            self.focused_view_of(self.sinks.active)
-                .unwrap_or_else(|| "None".into()),
+            self.focused_view_of(sink).unwrap_or_else(|| "None".into()),
         );
-        m.insert("history".into(), self.focus_history.len().to_string());
+        // 【D2】焦点轨迹随端
+        m.insert(
+            "history".into(),
+            self.focus_history_of(sink).len().to_string(),
+        );
         m.insert(
             "drag".into(),
             if self.drag.resize_target.is_some() {
