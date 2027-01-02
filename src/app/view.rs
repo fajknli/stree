@@ -27,27 +27,22 @@ impl Default for ViewContent {
     }
 }
 
+/// View 组件的配置面（全局，随配置更新）。内容、加载态、图形脏标等随端走的状态
+/// 全部在每端的 ViewSlot 里（【阶段 3-2】原「草稿区」字段与渲染期 swap 已删除）。
 #[derive(Debug)]
 pub struct ViewState {
-    pub content: ViewContent,
     pub cmd_template: String,
-    pub cached_entity_id: Option<String>,
-    pub h_scroll: usize,
-    pub is_loading: bool,
     pub no_hover: bool,
     pub no_focus: bool,
-    pub graphic_dirty: bool,
-    pub needs_graphic_clear: bool,
     pub keymap: String,
     pub tab_width: usize,
     pub dragscroll: bool,
     pub shell: bool,
-    pub last_graphic_proto: Option<GraphicProto>,
 }
 
 /// 【P10】per-sink 视图内容槽：内容/加载态/图形脏标/子进程 PID 按 (sink, view) 独立，
-/// 随 ProjectionViewState.view_data 存储。ViewState.content 等同名共享字段退化为
-/// "渲染期换入换出的草稿区"（ui::render_all 每帧与活动端槽零拷贝 swap，见水合注释）。
+/// 随 ProjectionViewState.view_data 存储。端就位时播种（sink 0 空槽；其他端复制 sink 0 的槽），
+/// 渲染器直接读本端的槽。
 #[derive(Debug)]
 pub struct ViewSlot {
     pub content: ViewContent,
@@ -78,7 +73,22 @@ impl Default for ViewSlot {
 }
 
 impl ViewSlot {
-    /// 种子克隆：新端懒初始化复制前台槽内容（内容 clone 一次可接受），
+    /// 【S1】总行数按内容现算（Text 按行计，Graphic/Pixels/Empty 按 1 行）。
+    pub fn total_lines(&self) -> usize {
+        match &self.content {
+            ViewContent::Text(text) => text.lines().count(),
+            // 【Pixels】填充窗格语义，非"按内容撑高"：恒 1 行 → max_off=0 → 滚动天然 no-op。
+            ViewContent::Pixels { .. } => 1,
+            _ => 1,
+        }
+    }
+
+    /// 【S1】按调用点的尺寸真相现算最大偏移（不存储：派生数据存成全局单值会被多投影互相污染）。
+    pub fn max_offset_for(&self, max_rows: usize) -> usize {
+        self.total_lines().saturating_sub(max_rows)
+    }
+
+    /// 种子克隆：新端就位时复制 sink 0 的槽（内容 clone 一次可接受），
     /// child_pid 换新 Arc —— 子进程归属绝不跨端共享，杀进程互不波及。
     pub fn seed_clone(&self) -> Self {
         Self {
@@ -95,26 +105,3 @@ impl ViewSlot {
     }
 }
 
-impl ViewState {
-    /// 【S1】总行数按内容现算（Text 按行计，Graphic/Empty 按 1 行）。
-    /// 口径与旧 update_view_rects 的行数计算一致。
-    pub fn total_lines(&self) -> usize {
-        match &self.content {
-            ViewContent::Text(text) => text.lines().count(),
-            // 【Pixels】填充窗格语义，非"按内容撑高"：恒 1 行 → max_off=0 → 滚动天然 no-op。
-            // 约束：Pixels 视图用固定/百分比布局，别用 auto（会塌成一行）。
-            ViewContent::Pixels { .. } => 1,
-            _ => 1,
-        }
-    }
-
-    /// 【S1】max_offset 不再存储（派生数据存成全局单值，多投影互相污染），
-    /// 改为按调用点的尺寸真相现算。max_rows 来源约定：
-    /// - 渲染期：renderer.content_height()（裁剪后的窗口内容行数）
-    /// - 布局期（update_view_rects / metrics）：all_rects 的 content_size 或存的 rect_height
-    /// - 导航期：per-sink view_rect 的 height（update_view_rects 每帧维护，与旧存储同源同值）
-    ///   【S6】原 ViewState.rect_height 存储字段已迁 Engine.sink_view_states（每投影视图状态）。
-    pub fn max_offset_for(&self, max_rows: usize) -> usize {
-        self.total_lines().saturating_sub(max_rows)
-    }
-}
