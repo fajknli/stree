@@ -66,17 +66,17 @@ impl Engine {
             .key_bindings
             .get_signal_binding_keymap(&active_keymaps, signal)
         {
-            let tree_name = self.get_active_tree_name().unwrap_or_default();
+            let tree_name = self.get_active_tree_name(origin).unwrap_or_default();
 
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
-                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
+                if let Some(data) = self.tree_data_of(origin, &tree_name) {
                     // 【P8】选中读本端生效选中（原读 t.get_selected_entity 全局字段）
-                    let (sel_id, _) = self.tree_selection_of(&tree_name);
+                    let (sel_id, _) = self.tree_selection_of(origin, &tree_name);
                     let sel = sel_id
                         .as_deref()
-                        .and_then(|id| t.dataset.entity_map.get(id))
+                        .and_then(|id| data.dataset.entity_map.get(id))
                         .cloned();
-                    let (ids, paths) = self.get_target_strings(&tree_name);
+                    let (ids, paths) = self.get_target_strings(origin, &tree_name);
                     (sel, ids, paths)
                 } else {
                     (None, String::new(), String::new())
@@ -91,7 +91,7 @@ impl Engine {
             // 无覆盖端回退全局 = 前台语义逐位不变。
             let window_name = self.focused_view_of(origin).unwrap_or_default();
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
-            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
+            let (w_str, h_str) = self.resolve_exec_dims(origin, None, term_width, term_height);
             let ctx = Self::build_exec_context(
                 selected_entity.as_ref(),
                 &ids_str,
@@ -112,7 +112,7 @@ impl Engine {
             }
 
             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
-                self.apply_internal_command(internal_cmd);
+                self.apply_internal_command(origin, internal_cmd);
                 return true;
             }
 
@@ -140,13 +140,13 @@ impl Engine {
         term_height: u16,
         force: bool,
     ) {
-        let tree_name = self.get_active_tree_name().unwrap_or_default();
+        let tree_name = self.get_active_tree_name(origin).unwrap_or_default();
         // 【P8 修正】用本端生效选中替代已废弃的 get_selected_entity
-        let current_id = self.tree_selection_of(&tree_name).0;
+        let current_id = self.tree_selection_of(origin, &tree_name).0;
         let (ids_str, paths_str) = if tree_name.is_empty() {
             (String::new(), String::new())
         } else {
-            self.get_target_strings(&tree_name)
+            self.get_target_strings(origin, &tree_name)
         };
         let key = (tree_name, current_id, ids_str, paths_str);
         // 【P8】去重键随投影分桶：双端各自选中互不吞并（共享单键会逐帧翻转 → select 洪泛）
@@ -248,14 +248,14 @@ impl Engine {
 
         if let Some((cmd_template_args, _is_silent)) = binding {
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
-            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
+            let (w_str, h_str) = self.resolve_exec_dims(origin, None, term_width, term_height);
             let ctx =
                 Self::build_exec_context(None, "", "", &blur_name, &w_str, &h_str, "blur", None);
             let full_cmd_args = crate::exec::replace_placeholders_in_args(cmd_template_args, &ctx);
 
             // 复用内部指令直连魔法！零延迟同步执行 UI 状态变更
             if let Some(internal_cmd) = InternalCommand::from_args(&full_cmd_args) {
-                self.apply_internal_command(internal_cmd);
+                self.apply_internal_command(origin, internal_cmd);
                 // 【P12a】blur 信号的静默执行同样带按键来源端身份（无身份 → 空切片 = 旧版环境）
                 let sink_env = self.client_key_env_of(origin);
                 let _ = crate::exec::execute_command_silent(&full_cmd_args, &sink_env);
