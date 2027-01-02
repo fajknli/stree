@@ -9,7 +9,8 @@ impl Engine {
         !self.overlay_stack.is_empty()
     }
 
-    pub fn activate_input(&mut self, name: &str, initial_text: &str) {
+    /// 【阶段 2-2】sink = 激活输入框的端：提示语模板里的 {stree_idx}/{stree_visible} 等按该端投影展开。
+    pub fn activate_input(&mut self, sink: u64, name: &str, initial_text: &str) {
         // 1. 前置处理：如果是配置文件中的静态 prompt，执行变量替换
         if initial_text.is_empty() {
             let computed_prefix = if let Some(Component::Input(input)) = self.components.get(name) {
@@ -22,16 +23,26 @@ impl Engine {
 
                 // 【P8】生效焦点树 + 本端生效选中（原 get_focused_tree_state 全局焦点 + 组件字段）：
                 // 输入框提示语的 {stree_idx}/{stree_targets} 随本端选中走
-                if let Some(tree_name) = self.get_active_tree_name() {
-                    if let Some(Component::Tree(tree)) = self.components.get(&tree_name) {
-                        let (sel_id, sel_idx) = self.tree_selection_of(&tree_name);
+                if let Some(tree_name) = self.get_active_tree_name(sink) {
+                    if let Some(Component::Tree(_)) = self.components.get(&tree_name) {
+                        let (sel_id, sel_idx) = self.tree_selection_of(sink, &tree_name);
                         // 计算真实目标数量：引擎不再持有 marked_ids，直接用选中项回退
                         let target_count = if sel_id.is_some() { 1 } else { 0 };
                         p = p.replace("{stree_targets}", &target_count.to_string());
                         p = p.replace("{stree_marked}", "0"); // 引擎无知于标记
                         p = p.replace("{stree_idx}", &(sel_idx + 1).to_string());
-                        p = p.replace("{stree_total}", &tree.dataset.entities.len().to_string());
-                        p = p.replace("{stree_visible}", &tree.visible_ids.len().to_string());
+                        p = p.replace(
+                            "{stree_total}",
+                            &self
+                                .tree_data_of(sink, &tree_name)
+                                .map(|d| d.dataset.entities.len())
+                                .unwrap_or(0)
+                                .to_string(),
+                        );
+                        p = p.replace(
+                            "{stree_visible}",
+                            &self.visible_ids_of(sink, &tree_name).len().to_string(),
+                        );
                     } else {
                         p = p.replace("{stree_targets}", "0");
                         p = p.replace("{stree_marked}", "0");
@@ -200,17 +211,17 @@ impl Engine {
 
             // 【P9】生效树名 + 本端生效选中（原全局 focus.current + t.get_selected_entity）：
             // 输入提交载荷 {id}/{path}/{window} 来自本端焦点树的本端选中实体
-            let tree_name = self.get_active_tree_name().unwrap_or_default();
+            let tree_name = self.get_active_tree_name(sink).unwrap_or_default();
 
             // 【重构后】直接调用提取的方法，干净利落！
             let (selected_entity, ids_str, paths_str) = if !tree_name.is_empty() {
-                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                    let (sel_id, _) = self.tree_selection_of(&tree_name);
+                if let Some(data) = self.tree_data_of(sink, &tree_name) {
+                    let (sel_id, _) = self.tree_selection_of(sink, &tree_name);
                     let sel = sel_id
                         .as_deref()
-                        .and_then(|id| t.dataset.entity_map.get(id))
+                        .and_then(|id| data.dataset.entity_map.get(id))
                         .cloned();
-                    let (ids, paths) = self.get_target_strings(&tree_name);
+                    let (ids, paths) = self.get_target_strings(sink, &tree_name);
                     (sel, ids, paths)
                 } else {
                     (None, String::new(), String::new())
@@ -219,10 +230,10 @@ impl Engine {
                 (None, String::new(), String::new())
             };
 
-            let window_name = self.focused_view_of(self.sinks.active).unwrap_or_default();
+            let window_name = self.focused_view_of(sink).unwrap_or_default();
 
             // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
-            let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
+            let (w_str, h_str) = self.resolve_exec_dims(sink, None, term_width, term_height);
             let ctx = Self::build_exec_context(
                 selected_entity.as_ref(),
                 &ids_str,
