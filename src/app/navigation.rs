@@ -20,23 +20,15 @@ fn collect_visible_leaf_names(node: &LayoutNode, names: &mut HashSet<String>) {
 }
 
 impl Engine {
-    /// 阶段 2 第 1 刀：取代旧 focused_view_of（已删除）。本端生效焦点 = 投影覆盖层 || 全局种子。
-    /// origin = 本轮事件来源端；读本端投影覆盖层，无覆盖回退全局种子 focus.current。
-    /// 与 write.rs 的 selection_of_sink 同形状（覆盖层优先，无则回退蓝本/种子）。
-    // 阶段 2.1-a：读取零合并——本端无覆盖即无值，不回退全局种子（I2）
-    pub fn focused_view_of(&self, origin: u64) -> Option<String> {
+    /// 本端生效焦点 = 本端投影里的 focused（【阶段 2-2 / I2】读取零合并）。
+    /// 焦点的两个权威来源都已写入本端投影：operator 的全局焦点经 Broadcast(All) 写进每个
+    /// 在线端；新端在创建时由全局焦点播种（seed_projection）。所以这里不再回退
+    /// focus.current —— 「跟随全局」是播种与广播的职责，不是读取的职责。
+    /// None = 本端明确没有焦点（Tab 遍历不到可聚焦组件时写入的显式空值）。
+    pub fn focused_view_of(&self, sink: u64) -> Option<String> {
         self.sinks
-            .states
-            .get(&origin)
-            .and_then(|p| p.focused.clone())
-            .or_else(|| {
-                // mod.rs:220 的 SinkState.focused 语义：None = 跟随全局 operator 焦点。
-                // 读取零合并（I2）只禁「跨端演示态合并」，不禁「本端无覆盖 → 全局种子」这一层。
-                match &self.focus.current {
-                    Focus::Component(n) => Some(n.clone()),
-                    Focus::None => None,
-                }
-            })
+            .get(sink)
+            .and_then(|p| (*p.focused).clone())
     }
     pub fn set_focus(&mut self, name: &str) {
         // 【防线1】绝不允许聚焦到 StatusBar 或 nofocus 组件
@@ -44,15 +36,11 @@ impl Engine {
             return;
         }
 
-        let old_focus = self.focus.current.clone();
+        let old_focus = (*self.focus.current).clone();
 
         if let Focus::Component(old) = &old_focus {
             if old != name {
-                self.focus_history.retain(|n| n != old);
-                self.focus_history.push(old.clone());
-                if self.focus_history.len() > 10 {
-                    self.focus_history.remove(0);
-                }
+                // 【D2】焦点轨迹已随端（apply_focus 的 Broadcast 为作用域内每个端各推各的）
                 // 【新增】将旧焦点推入 blur 挂起队列，等待渲染前统一消费
                 self.pending_blur = Some(old.clone());
             }
@@ -61,7 +49,7 @@ impl Engine {
         // 都指向目标。原实现只清「当前活动端」的本地焦点覆盖（P11：避免跨端焦点抢夺），
         // 设计文档将其判为 bug 并要求改为 scope: All —— 其他端的覆盖若不被更新，会继续
         // 指向已被全局焦点变化甩下的组件。
-        self.apply_focus(FocusIntent::Broadcast {
+        let _ = self.apply_focus(FocusIntent::Broadcast {
             target: name.to_string(),
             scope: BroadcastScope::All,
         });
@@ -88,7 +76,7 @@ impl Engine {
             return;
         }
 
-        self.apply_focus(FocusIntent::Write {
+        let _ = self.apply_focus(FocusIntent::Write {
             sink,
             target: Some(name.to_string()),
         });
@@ -125,11 +113,11 @@ impl Engine {
         names.sort();
 
         if names.is_empty() {
-            self.apply_focus(FocusIntent::Write { sink, target: None });
+            let _ = self.apply_focus(FocusIntent::Write { sink, target: None });
             return;
         }
         // 改成（Tab 起点读「正在渲染的那端」的生效焦点 = 用户眼前所见；写入仍落 origin 端）：
-        let current_idx = match self.focused_view_of(self.sinks.active) {
+        let current_idx = match self.focused_view_of(sink) {
             Some(name) => names.iter().position(|n| n == &name).unwrap_or(0),
             None => 0,
         };
@@ -167,7 +155,7 @@ impl Engine {
         }
 
         // 【P7】图层循环是本端导航：读本端生效焦点，写入本投影覆盖层（历史层仍全局）
-        let current_name = self.focused_view_of(self.sinks.active).unwrap_or_default();
+        let current_name = self.focused_view_of(sink).unwrap_or_default();
 
         let current_z = all_rects
             .iter()
@@ -188,7 +176,7 @@ impl Engine {
             .map(|(_, n, _, _)| n.clone());
 
         if target_z != current_z {
-            for hist_name in self.focus_history.iter().rev() {
+            for hist_name in self.focus_history_of(sink).iter().rev() {
                 if let Some((_, n, _, z)) = all_rects.iter().find(|(_, n, _, _)| n == hist_name) {
                     if *z == target_z {
                         next_name = Some(n.clone());
@@ -211,7 +199,7 @@ impl Engine {
         all_rects: &[(WindowRect, String, BorderStyle, usize)],
     ) {
         // 【P7】方向切换是本端导航：读本端生效焦点；无焦点时 recover 走全局历史（operator 层恢复）
-        let current_name = match self.focused_view_of(self.sinks.active) {
+        let current_name = match self.focused_view_of(sink) {
             Some(n) => n,
             None => {
                 self.recover_focus(sink, all_rects);
@@ -298,7 +286,7 @@ impl Engine {
 
     fn recover_focus(&mut self, sink: u64, all_rects: &[(WindowRect, String, BorderStyle, usize)]) {
         let mut next_name = None;
-        for hist_name in self.focus_history.iter().rev() {
+        for hist_name in self.focus_history_of(sink).iter().rev() {
             // 恢复焦点时也要排除 StatusBar 和 nofocus
             if all_rects.iter().any(|(_, n, _, _)| n == hist_name) {
                 if !self.is_unfocusable(hist_name) {
@@ -329,12 +317,12 @@ impl Engine {
         // 【P8】生效焦点 + 本端选中；展开/收起按本端数据面写入（E1），
         // 选中随投影（写本端覆盖层，select_id 契约经 resolve_selection 保持）。
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if !matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
             return;
         }
-        let (sel_id, _) = self.tree_selection_of(&focused_name);
+        let (sel_id, _) = self.tree_selection_of(sink, &focused_name);
         let Some(target_id) = sel_id else { return }; // 旧语义：无选中 = 无操作
         let result = self.apply_expand(ExpandIntent::Write {
             sink,
@@ -344,7 +332,7 @@ impl Engine {
         if result.applied > 0 {
             // 旧 t.toggle_expand 尾部的 select_id(&id)：展开后选中保持该节点（Bug #12 契约）。
             // Write 按本端数据面解析：id 存在 → 选中它，可见则 idx 跟到所在行。
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: Some(target_id),
@@ -358,19 +346,20 @@ impl Engine {
         // 【P8】生效焦点 + 选中随投影：Tree 选中写本端覆盖层（无覆盖端读全局字段，
         // 逐位等价旧行为）；View 滚动分支为 P6 已迁的 per-sink 演示态（不动）。
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, &focused_name);
             // 旧 t.move_up 契约：idx==0 或空可见集 = 原样不动（id 不重取）。
             // 只换算绝对 id；idx 是派生缓存，由 Write 按可见行维护。
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => {
-                    t.visible_ids.get(sel_idx - 1).cloned().or(sel_id)
-                }
-                _ => sel_id,
+            // 【阶段 2-1】可见集随端（本端的展开 / 搜索），读活动端的投影。
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if !visible.is_empty() && sel_idx > 0 {
+                visible.get(sel_idx - 1).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -380,8 +369,8 @@ impl Engine {
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】视图滚动随投影（per-sink 演示态，原 ViewState.scroll_offset）
-            let cur = self.view_scroll_of(&focused_name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let cur = self.view_scroll_of(sink, &focused_name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -395,18 +384,19 @@ impl Engine {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, &focused_name);
             // 旧 t.move_down 契约：已到末行或空可见集 = 原样不动
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
-                    t.visible_ids.get(sel_idx + 1).cloned().or(sel_id)
-                }
-                _ => sel_id,
+            // 【阶段 2-1】可见集随端（本端的展开 / 搜索），读活动端的投影。
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if sel_idx < visible.len().saturating_sub(1) {
+                visible.get(sel_idx + 1).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -415,10 +405,10 @@ impl Engine {
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】钳制 = 本端槽真实行数 - per-sink rect_height（草稿区帧外是 Empty，不可读）
-            let total = self.view_content_lines(&focused_name);
-            let (_, rect_h) = self.view_rect_of(&focused_name).unwrap_or((0, 0));
-            let cur = self.view_scroll_of(&focused_name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let total = self.view_content_lines(sink, &focused_name);
+            let (_, rect_h) = self.view_rect_of(sink, &focused_name);
+            let cur = self.view_scroll_of(sink, &focused_name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -432,17 +422,17 @@ impl Engine {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影（空可见集 = 原样不动，旧 t.jump_to_top 契约）
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, _) = self.tree_selection_of(&focused_name);
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
-                    Some(t.visible_ids[0].clone())
-                }
-                _ => sel_id,
+            let (sel_id, _) = self.tree_selection_of(sink, &focused_name);
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if visible.is_empty() {
+                sel_id
+            } else {
+                Some(visible[0].clone())
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -451,7 +441,7 @@ impl Engine {
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
-            self.apply_scroll(ScrollIntent::Write {
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -465,17 +455,17 @@ impl Engine {
         self.last_error = None;
         // 【P8】同 move_up：生效焦点 + 选中随投影
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, _) = self.tree_selection_of(&focused_name);
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() => {
-                    Some(t.visible_ids[t.visible_ids.len() - 1].clone())
-                }
-                _ => sel_id,
+            let (sel_id, _) = self.tree_selection_of(sink, &focused_name);
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if visible.is_empty() {
+                sel_id
+            } else {
+                Some(visible[visible.len() - 1].clone())
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -483,9 +473,9 @@ impl Engine {
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            let total = self.view_content_lines(&focused_name);
-            let (_, rect_h) = self.view_rect_of(&focused_name).unwrap_or((0, 0));
-            self.apply_scroll(ScrollIntent::Write {
+            let total = self.view_content_lines(sink, &focused_name);
+            let (_, rect_h) = self.view_rect_of(sink, &focused_name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -500,7 +490,7 @@ impl Engine {
     /// operator 路径的选中不在这里，在 transactions.rs 的 operator_select。
     pub fn select_id_for_sink(&mut self, sink: u64, tree_name: &str, id: &str) {
         self.last_error = None;
-        self.apply_selection(SelectionIntent::Write {
+        let _ = self.apply_selection(SelectionIntent::Write {
             sink,
             tree: tree_name.to_string(),
             id: Some(id.to_string()),
@@ -513,19 +503,17 @@ impl Engine {
         self.last_error = None;
         // 【P8】同 move_up；n 步循环在 idx==0 处截停 = saturating_sub 同值
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => t
-                    .visible_ids
-                    .get(sel_idx.saturating_sub(n))
-                    .cloned()
-                    .or(sel_id),
-                _ => sel_id,
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, &focused_name);
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if !visible.is_empty() && sel_idx > 0 {
+                visible.get(sel_idx.saturating_sub(n)).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -534,8 +522,8 @@ impl Engine {
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
-            let cur = self.view_scroll_of(&focused_name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let cur = self.view_scroll_of(sink, &focused_name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -549,18 +537,18 @@ impl Engine {
         self.last_error = None;
         // 【P8】同 move_down；n 步循环在末行截停 = min(len-1) 同值
         let focused_name = self
-            .focused_view_of(self.sinks.active)
+            .focused_view_of(sink)
             .expect("no focused view on this sink and no global focus");
         if matches!(self.components.get(&focused_name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(&focused_name);
-            let new_id = match self.components.get(&focused_name) {
-                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
-                    let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
-                    t.visible_ids.get(ni).cloned().or(sel_id)
-                }
-                _ => sel_id,
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, &focused_name);
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let new_id = if sel_idx < visible.len().saturating_sub(1) {
+                let ni = (sel_idx + n).min(visible.len().saturating_sub(1));
+                visible.get(ni).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: new_id,
@@ -568,10 +556,10 @@ impl Engine {
             self.mark_dirty(&focused_name);
             self.pending_selection_changed = Some(focused_name);
         } else if matches!(self.components.get(&focused_name), Some(Component::View(_))) {
-            let total = self.view_content_lines(&focused_name);
-            let (_, rect_h) = self.view_rect_of(&focused_name).unwrap_or((0, 0));
-            let cur = self.view_scroll_of(&focused_name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let total = self.view_content_lines(sink, &focused_name);
+            let (_, rect_h) = self.view_rect_of(sink, &focused_name);
+            let cur = self.view_scroll_of(sink, &focused_name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -590,15 +578,11 @@ impl Engine {
         term_width: u16,
         term_height: u16,
     ) {
-        let focused_name = match self.focused_view_of(sink) {
-            Some(n) => n,
-            None => match &self.focus.current {
-                Focus::Component(n) => n.clone(),
-                Focus::None => return,
-            },
+        let Some(focused_name) = self.focused_view_of(sink) else {
+            return;
         };
         // 焦点不是 Tree 时写入是空操作，后面的可见副作用与迁移前一样照常执行。
-        self.apply_search(SearchIntent::Write {
+        let _ = self.apply_search(SearchIntent::Write {
             sink,
             tree: focused_name.clone(),
             query: query.to_string(),
@@ -614,16 +598,14 @@ impl Engine {
     pub fn scroll_target_up(&mut self, sink: u64, name: &str, n: usize) {
         self.last_error = None;
         if matches!(self.components.get(name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(name);
-            let new_id = match self.components.get(name) {
-                Some(Component::Tree(t)) if !t.visible_ids.is_empty() && sel_idx > 0 => t
-                    .visible_ids
-                    .get(sel_idx.saturating_sub(n))
-                    .cloned()
-                    .or(sel_id),
-                _ => sel_id,
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, name);
+            let visible = self.visible_ids_of(sink, name);
+            let new_id = if !visible.is_empty() && sel_idx > 0 {
+                visible.get(sel_idx.saturating_sub(n)).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: name.to_string(),
                 id: new_id,
@@ -632,8 +614,8 @@ impl Engine {
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
             // 【S6】per-sink 演示态
-            let cur = self.view_scroll_of(name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let cur = self.view_scroll_of(sink, name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: name.to_string(),
                 axis: ScrollAxis::ViewV,
@@ -646,15 +628,15 @@ impl Engine {
     pub fn scroll_target_down(&mut self, sink: u64, name: &str, n: usize) {
         self.last_error = None;
         if matches!(self.components.get(name), Some(Component::Tree(_))) {
-            let (sel_id, sel_idx) = self.tree_selection_of(name);
-            let new_id = match self.components.get(name) {
-                Some(Component::Tree(t)) if sel_idx < t.visible_ids.len().saturating_sub(1) => {
-                    let ni = (sel_idx + n).min(t.visible_ids.len().saturating_sub(1));
-                    t.visible_ids.get(ni).cloned().or(sel_id)
-                }
-                _ => sel_id,
+            let (sel_id, sel_idx) = self.tree_selection_of(sink, name);
+            let visible = self.visible_ids_of(sink, name);
+            let new_id = if sel_idx < visible.len().saturating_sub(1) {
+                let ni = (sel_idx + n).min(visible.len().saturating_sub(1));
+                visible.get(ni).cloned().or(sel_id)
+            } else {
+                sel_id
             };
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: name.to_string(),
                 id: new_id,
@@ -662,10 +644,10 @@ impl Engine {
             self.mark_dirty(name);
             self.pending_selection_changed = Some(name.to_string());
         } else if matches!(self.components.get(name), Some(Component::View(_))) {
-            let total = self.view_content_lines(name);
-            let (_, rect_h) = self.view_rect_of(name).unwrap_or((0, 0));
-            let cur = self.view_scroll_of(name).unwrap_or(0);
-            self.apply_scroll(ScrollIntent::Write {
+            let total = self.view_content_lines(sink, name);
+            let (_, rect_h) = self.view_rect_of(sink, name);
+            let cur = self.view_scroll_of(sink, name);
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: name.to_string(),
                 axis: ScrollAxis::ViewV,
@@ -678,7 +660,7 @@ impl Engine {
     /// 半屏滚动：
     /// - Tree：vim 式光标跳 + 视口同步，尽量保持选中项的屏幕行不变
     /// - View：纯视口滚动
-    /// 【S6】v_scroll / scroll_offset 均为 per-sink 演示态（走 active_sink 的 context）；
+    /// 【S6】v_scroll / scroll_offset 均为 per-sink 演示态（走事件 origin 端 sink 的投影）；
     /// content_h 来自本帧 all_rects（非存储），与旧语义同源。
     pub fn scroll_half_page(
         &mut self,
@@ -688,7 +670,7 @@ impl Engine {
     ) {
         self.last_error = None;
 
-        let focused_name = match self.focused_view_of(self.sinks.active) {
+        let focused_name = match self.focused_view_of(sink) {
             Some(n) => n,
             None => return,
         };
@@ -707,16 +689,18 @@ impl Engine {
         let is_tree = matches!(self.components.get(&focused_name), Some(Component::Tree(_)));
 
         // 【S6】先取 per-sink 基准与内容总行数（在 components 借用之前，避免借用交叉）
-        let old_tree_v = self.tree_v_scroll_of(&focused_name).unwrap_or(0);
-        let old_view_v = self.view_scroll_of(&focused_name).unwrap_or(0);
-        let view_total = self.view_content_lines(&focused_name);
+        let old_tree_v = self.tree_v_scroll_of(sink, &focused_name);
+        let old_view_v = self.view_scroll_of(sink, &focused_name);
+        let view_total = self.view_content_lines(sink, &focused_name);
 
         // 【P8】基准行取本端生效选中（components 借用前取，避免借用交叉）；选中随投影写覆盖层
-        let (_, eff_sel_idx) = self.tree_selection_of(&focused_name);
+        let (_, eff_sel_idx) = self.tree_selection_of(sink, &focused_name);
         let mut new_sel: Option<Option<String>> = None;
         let mut new_tree_v: Option<usize> = None;
-        if let Some(Component::Tree(t)) = self.components.get(&focused_name) {
-            let len = t.visible_ids.len();
+        if let Some(Component::Tree(_)) = self.components.get(&focused_name) {
+            // 【阶段 2-1】可见集随端（本端的展开 / 搜索），读活动端的投影。
+            let visible = self.visible_ids_of(sink, &focused_name);
+            let len = visible.len();
             if len == 0 {
                 return;
             }
@@ -734,7 +718,7 @@ impl Engine {
                 old_tree_v.saturating_add(half).min(max_offset)
             };
 
-            new_sel = Some(Some(t.visible_ids[new_idx].clone()));
+            new_sel = Some(Some(visible[new_idx].clone()));
             // 收口：保证选中项可见，同时尽量保持它原来的屏幕行
             new_tree_v = Some(crate::ui::calc_scroll_offset(
                 new_idx, len, content_h, candidate,
@@ -748,7 +732,7 @@ impl Engine {
                     .saturating_add(half)
                     .min(view_total.saturating_sub(content_h))
             };
-            self.apply_scroll(ScrollIntent::Write {
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::ViewV,
@@ -759,14 +743,14 @@ impl Engine {
         }
 
         if let Some(nid) = new_sel {
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree: focused_name.clone(),
                 id: nid,
             });
         }
         if let Some(nv) = new_tree_v {
-            self.apply_scroll(ScrollIntent::Write {
+            let _ = self.apply_scroll(ScrollIntent::Write {
                 sink,
                 target: focused_name.clone(),
                 axis: ScrollAxis::TreeV,
