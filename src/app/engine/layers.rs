@@ -25,12 +25,14 @@ use crate::app::{Engine, Focus};
 
 impl Engine {
     // 【新增】提取的统一图层应用逻辑
+    /// 【阶段 2-2】sink = 触发图层切换的端（事件 origin）：开层前的焦点快照与关层时的
+    /// 恢复都记 / 取该端的 overlay_return_focus。
     /// 【可见性说明】原私有 fn；标 `pub(in crate::app)` 保守兼容 app 树内调用。
-    pub(in crate::app) fn apply_layer_visibility(&mut self, layer_idx: usize, visible: bool) {
+    pub(in crate::app) fn apply_layer_visibility(&mut self, sink: u64, layer_idx: usize, visible: bool) {
         // 【focus-fix】先取本端生效焦点再借 layout_layers: 方法调用借的是整个 self,
         // 压在 &mut layer 借用期间会撞 E0502, 故提前到借用前计算
-        // 图层切换无事件 origin：切前快照读活动端生效焦点（切换后用于比对/恢复）。
-        let prev_focus = self.focused_view_of(self.sinks.active);
+        // 切前快照读本端生效焦点（切换后用于比对/恢复）。
+        let prev_focus = self.focused_view_of(sink);
         let layer = &mut self.layout.layout_layers[layer_idx];
         if layer.visible == visible {
             return;
@@ -41,13 +43,13 @@ impl Engine {
             // 【focus-fix】开层前记下本端生效焦点, 关层时回到它 —— 否则走全局历史,
             // 恢复到 TAB 之前的陈旧窗口 ("书签弹窗关掉后焦点自动跳回 A 窗格"的根因)
             if let Some(f) = prev_focus {
-                self.overlay_return_focus.insert(self.sinks.active, f);
+                self.overlay_return_focus.insert(sink, f);
             }
             if let Some(win_name) = LayoutEngine::get_first_window_name(&layer.root) {
                 self.set_focus(&win_name);
             }
         } else {
-            if let Focus::Component(curr_name) = &self.focus.current.clone() {
+            if let Focus::Component(curr_name) = &*self.focus.current {
                 let layer_contains_curr = LayoutEngine::layout_contains_window(
                     &self.layout.layout_layers[layer_idx],
                     curr_name,
@@ -57,7 +59,7 @@ impl Engine {
                     // 【focus-fix】优先恢复本端开层前的生效焦点 (仍可见才恢复);
                     // 全局 focus_history 是 operator 层的, TAB 只写本端覆盖层,
                     // 从它弹出来的是 TAB 之前的旧窗口。
-                    if let Some(prev) = self.overlay_return_focus.remove(&self.sinks.active) {
+                    if let Some(prev) = self.overlay_return_focus.remove(&sink) {
                         let still_visible =
                             self.layout.layout_layers.iter().any(|l| {
                                 l.visible && LayoutEngine::layout_contains_window(l, &prev)
@@ -69,7 +71,7 @@ impl Engine {
                         }
                     }
                     if !restored {
-                        while let Some(prev_name) = self.focus_history.pop() {
+                        while let Some(prev_name) = self.pop_focus_history(sink) {
                             let is_visible = self.layout.layout_layers.iter().any(|l| {
                                 l.visible && LayoutEngine::layout_contains_window(l, &prev_name)
                             });
@@ -93,7 +95,7 @@ impl Engine {
 
         // 【附录 B 的 F6】布局变化后的焦点校验：各端覆盖若已不在任何可见层里，回到全局焦点。
         // 上面的恢复逻辑只处理全局焦点；其他端的覆盖可能仍指向刚被隐藏的层。
-        self.apply_focus(FocusIntent::Revalidate {
+        let _ = self.apply_focus(FocusIntent::Revalidate {
             scope: BroadcastScope::All,
         });
 
@@ -101,7 +103,7 @@ impl Engine {
         self.needs_relayout = true;
     }
 
-    pub fn toggle_layout_visible(&mut self, name: &str) {
+    pub fn toggle_layout_visible(&mut self, sink: u64, name: &str) {
         let mut found_idx = None;
         for (i, layer) in self.layout.layout_layers.iter().enumerate() {
             if LayoutEngine::layout_contains_window(layer, name) {
@@ -118,7 +120,7 @@ impl Engine {
         }
         if let Some(idx) = found_idx {
             let visible = !self.layout.layout_layers[idx].visible;
-            self.apply_layer_visibility(idx, visible);
+            self.apply_layer_visibility(sink, idx, visible);
         }
     }
 
@@ -138,9 +140,9 @@ impl Engine {
         }
     }
 
-    pub fn set_layout_visible(&mut self, name: &str, visible: bool) {
+    pub fn set_layout_visible(&mut self, sink: u64, name: &str, visible: bool) {
         if let Some(idx) = self.layer_index_of(name) {
-            self.apply_layer_visibility(idx, visible);
+            self.apply_layer_visibility(sink, idx, visible);
         }
     }
 }
