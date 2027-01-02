@@ -1,7 +1,7 @@
 // src/app/data_loader.rs
 
 use crate::app::quote_if_needed;
-use crate::app::{Component, Engine};
+use crate::app::{Component, Engine, VOID_SINK};
 use crate::exec;
 
 impl Engine {
@@ -12,6 +12,8 @@ impl Engine {
         _term_width: u16,
         _term_height: u16,
     ) {
+        // 【I1 容器】内容写入前端就位：未播种则播种（完整投影，而不是一份空白）
+        self.ensure_projection_seeded(sid);
         // 【P9】焦点与选中都读本端生效层（原全局 focus.current + t.get_selected_entity）：
         // flush/broadcast 在 sink pass 内跑（active_sink 正确）——本端 j/k 后 View 预览
         // 跟随本端选中刷新；P8 后全局层只由 operator 写入，再读它会拿冻结的旧值。
@@ -22,15 +24,15 @@ impl Engine {
             return;
         }
 
-        let selected_entity = if let Some(Component::Tree(t)) = self.components.get(tree_name) {
-            let (sel_id, _) = self.tree_selection_of(tree_name);
-            sel_id
-                .as_deref()
-                .and_then(|id| t.dataset.entity_map.get(id))
-                .cloned()
-        } else {
+        // 【阶段 3-1】数据面按端直取：sid 的分区（有则）否则蓝本
+        let Some(data) = self.tree_data_of(sid, tree_name) else {
             return;
         };
+        let (sel_id, _) = self.tree_selection_of(sid, tree_name);
+        let selected_entity = sel_id
+            .as_deref()
+            .and_then(|id| data.dataset.entity_map.get(id))
+            .cloned();
 
         let ids_str = selected_entity
             .as_ref()
@@ -46,8 +48,7 @@ impl Engine {
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self
             .sinks
-            .states
-            .get(&sid)
+            .get(sid)
             .map(|p| p.view_rect.clone())
             .unwrap_or_default();
 
@@ -90,13 +91,7 @@ impl Engine {
                 let is_empty;
                 let act;
                 {
-                    let slot = self
-                        .sinks
-                        .states
-                        .entry(sid)
-                        .or_default()
-                        .view_data
-                        .entry(view_name.clone())
+                    let slot = self.sinks.content_mut(sid).expect("上方已播种").entry(view_name.clone())
                         .or_default();
                     is_empty = matches!(slot.content, crate::app::view::ViewContent::Empty);
                     if slot.cached_entity_id == new_cached_id && !is_empty {
@@ -142,13 +137,7 @@ impl Engine {
                         exec::replace_placeholders_in_args(&template_args_vec, &ctx);
 
                     if is_empty_command(&full_cmd_args) {
-                        let slot = self
-                            .sinks
-                            .states
-                            .entry(sid)
-                            .or_default()
-                            .view_data
-                            .entry(view_name.clone())
+                        let slot = self.sinks.content_mut(sid).expect("上方已播种").entry(view_name.clone())
                             .or_default();
                         slot.content = crate::app::view::ViewContent::Empty;
                         slot.is_loading = false;
@@ -193,7 +182,7 @@ impl Engine {
         }
         // 【S6→P10】内容将变 → 仅本端（操作端）滚动归零；他端内容未变不再跟着清
         for n in scroll_resets {
-            self.reset_view_scroll_active(&n);
+            self.reset_view_scroll(sid, &n);
         }
         for name in dirty_views {
             self.mark_dirty(&name);
@@ -202,13 +191,14 @@ impl Engine {
 
     pub fn init_views(&mut self, sid: u64) {
         self.mark_all_dirty();
+        // 【I1 容器】内容写入前端就位（daemon 的 void 端 0 可能还没有投影）
+        self.ensure_projection_seeded(sid);
         // 【S6】per-sink rect 尺寸快照（循环内不再查）
         // 【S4】视图路径 {width}/{height} = 活动 sink 下各视图 rect（与 Engine::resolve_exec_dims(Some)
         // 同语义；因下方 iter_mut 可变借用，此处预取整表而非逐个调用）。
         let sink_rects = self
             .sinks
-            .states
-            .get(&sid)
+            .get(sid)
             .map(|p| p.view_rect.clone())
             .unwrap_or_default();
         let view_names: Vec<String> = self
@@ -254,13 +244,7 @@ impl Engine {
             }
 
             // 传入 PID 共享指针（本端槽专属）
-            let child_pid = self
-                .sinks
-                .states
-                .entry(sid)
-                .or_default()
-                .view_data
-                .entry(view_name.clone())
+            let child_pid = self.sinks.content_mut(sid).expect("上方已播种").entry(view_name.clone())
                 .or_default()
                 .child_pid
                 .clone();
@@ -272,13 +256,7 @@ impl Engine {
                 Ok(res) => {
                     let (content_bytes, is_graphic) = format_command_result(Ok(Ok(res)));
                     // 【P10】内容写本端槽（原共享字段）
-                    let slot = self
-                        .sinks
-                        .states
-                        .entry(sid)
-                        .or_default()
-                        .view_data
-                        .entry(view_name.clone())
+                    let slot = self.sinks.content_mut(sid).expect("上方已播种").entry(view_name.clone())
                         .or_default();
                     slot.content = if is_graphic {
                         crate::app::view::ViewContent::Graphic(content_bytes)
@@ -291,13 +269,7 @@ impl Engine {
                 }
                 Err(e) => {
                     let (content_bytes, _) = format_command_result(Ok(Err(e)));
-                    let slot = self
-                        .sinks
-                        .states
-                        .entry(sid)
-                        .or_default()
-                        .view_data
-                        .entry(view_name.clone())
+                    let slot = self.sinks.content_mut(sid).expect("上方已播种").entry(view_name.clone())
                         .or_default();
                     slot.content = crate::app::view::ViewContent::Text(
                         String::from_utf8_lossy(&content_bytes).to_string(),
@@ -368,7 +340,9 @@ impl Engine {
             "@layout-show" | "@layout-hide" => {
                 let name = args.trim();
                 match self.layer_index_of(name) {
-                    Some(idx) => self.apply_layer_visibility(idx, word == "@layout-show"),
+                    // operator 的布局指令没有事件 origin（I8 → VOID_SINK）：它不是某个端「打开」的层，
+                    // 关层时的回焦记录落在 void 端名下
+                    Some(idx) => self.apply_layer_visibility(VOID_SINK, idx, word == "@layout-show"),
                     None if name.is_empty() => {
                         self.warn_operator(&format!(
                             "{word}：缺少图层或窗口名（用法：{word} <名称>）"
@@ -424,6 +398,13 @@ impl Engine {
             }
             "@exit" | "@ping" | "@layout-reset" => {
                 self.warn_operator(&format!("{word} 不接受参数：「{args}」已忽略"));
+            }
+            // 【P-fg-exec】内联误用：argv 不走 target（128 字节天花板 + 二次 quoting），
+            // 走 stdin 的 NUL 分隔 data。已知词、参数不合法 ⇒ 告警（I9）。
+            "@exec" => {
+                self.warn_operator(
+                    "@exec 的参数不走命令行：请把 argv 以 NUL 分隔写入 stdin（如 printf '%s\\0' \"$@\" | stree update @exec）",
+                );
             }
             _ => self.warn_operator(&format!("未知的指令 {word}（已忽略）")),
         }
