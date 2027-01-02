@@ -81,6 +81,7 @@ impl LayoutEngine {
         term_height: u16,
         overrides: &mut std::collections::HashMap<String, layout::WindowSize>,
         view_snap: &std::collections::HashMap<String, (bool, usize)>,
+        tree_snap: &std::collections::HashMap<String, usize>,
     ) {
         match node {
             layout::LayoutNode::Window { name, size, .. } => {
@@ -95,26 +96,16 @@ impl LayoutEngine {
                         // 直接数它会把 Auto 压成 fallback（实测：槽 20 行但蓝本空 → Absolute(1)）。
                         let content_lines = match components.get(name) {
                             Some(Component::View(_)) => {
-                                // 【P10】per-sink 槽快照优先，蓝本 content 仅作回退
-                                view_snap.get(name).map(|(_, l)| *l).unwrap_or_else(|| {
-                                    match components.get(name) {
-                                        Some(Component::View(v)) => match &v.content {
-                                            crate::app::view::ViewContent::Text(t)
-                                                if !t.is_empty() =>
-                                            {
-                                                t.lines().count()
-                                            }
-                                            _ => *fallback as usize,
-                                        },
-                                        _ => *fallback as usize,
-                                    }
-                                })
+                                // 【阶段 3-2】行数只取本端槽快照（view_snap）；无槽 = 0 → fallback
+                                view_snap.get(name).map(|(_, l)| *l).unwrap_or(0)
                             }
-                            Some(Component::Tree(t)) => {
-                                if t.visible_ids.is_empty() {
+                            Some(Component::Tree(_)) => {
+                                // 【阶段 2-1】可见行数随端（本端的展开 / 搜索），取活动端投影的快照
+                                let lines = tree_snap.get(name).copied().unwrap_or(0);
+                                if lines == 0 {
                                     *fallback as usize
                                 } else {
-                                    t.visible_ids.len()
+                                    lines
                                 }
                             }
                             _ => *fallback as usize,
@@ -127,7 +118,14 @@ impl LayoutEngine {
             }
             layout::LayoutNode::Container { children, .. } => {
                 for child in children {
-                    Self::scan_auto_nodes(child, components, term_height, overrides, view_snap);
+                    Self::scan_auto_nodes(
+                        child,
+                        components,
+                        term_height,
+                        overrides,
+                        view_snap,
+                        tree_snap,
+                    );
                 }
             }
         }
@@ -166,7 +164,7 @@ impl LayoutEngine {
 // ============================================================================
 impl Engine {
     /// 【P2】布局输入指纹（per-sink 布局缓存的命中判定）：O(components+overrides) 廉价内容哈希。
-    pub fn layout_fingerprint(&self, term_width: u16, term_height: u16) -> u64 {
+    pub fn layout_fingerprint(&self, sink: u64, term_width: u16, term_height: u16) -> u64 {
         fn fnv1a(s: &str) -> u64 {
             let mut h: u64 = 0xcbf29ce484222325;
             for b in s.as_bytes() {
@@ -191,7 +189,7 @@ impl Engine {
                 // 【P10】加载态读本端槽（内容已 per-sink；渲染差分按端判定）
                 Component::View(_) => {
                     let loading = self
-                        .view_slot_of(self.sinks.active, k)
+                        .view_slot_of(sink, k)
                         .map(|s| s.is_loading)
                         .unwrap_or(false);
                     if loading {
@@ -283,30 +281,32 @@ impl Engine {
 
     // 预计算自适应高度，将 Auto 转化为临时的 Absolute 覆盖
     // 【P3】按端尺寸 (cols, rows) 分桶
-    pub fn precalculate_auto_sizes(&mut self, term_width: u16, term_height: u16) {
+    pub fn precalculate_auto_sizes(&mut self, sink: u64, term_width: u16, term_height: u16) {
         let mut next_overrides = std::collections::HashMap::new();
 
         // 【P10】视图加载态/内容行数快照 = 本端槽（内容已 per-sink），一次预取供 scan/冻结用
+        // 【阶段 3-2】只读本端槽：端就位时每个视图都有槽，没有「草稿区」可回退
         let view_snap: std::collections::HashMap<String, (bool, usize)> = self
             .components
             .iter()
-            .filter_map(|(n, c)| {
-                if let Component::View(v) = c {
-                    let (loading, lines) = match self.view_slot_of(self.sinks.active, n) {
-                        Some(s) => (
-                            s.is_loading,
-                            match &s.content {
-                                crate::app::view::ViewContent::Text(t) => t.lines().count(),
-                                _ => 1,
-                            },
-                        ),
-                        None => (v.is_loading, v.total_lines()),
-                    };
-                    Some((n.clone(), (loading, lines)))
-                } else {
-                    None
-                }
+            .filter(|(_, c)| matches!(c, Component::View(_)))
+            .map(|(n, _)| {
+                let slot = self.view_slot_of(sink, n);
+                let lines = match slot.map(|s| &s.content) {
+                    Some(crate::app::view::ViewContent::Text(t)) => t.lines().count(),
+                    Some(_) => 1,
+                    None => 0,
+                };
+                (n.clone(), (slot.map(|s| s.is_loading).unwrap_or(false), lines))
             })
+            .collect();
+
+        // 【阶段 2-1】树的可见行数快照 = 活动端投影（可见集已 per-sink），与 view_snap 同款预取
+        let tree_snap: std::collections::HashMap<String, usize> = self
+            .components
+            .iter()
+            .filter(|(_, c)| matches!(c, Component::Tree(_)))
+            .map(|(n, _)| (n.clone(), self.visible_ids_of(sink, n).len()))
             .collect();
 
         // 1. 扫描布局树，为非加载中的节点计算最新高度
@@ -321,6 +321,7 @@ impl Engine {
                 term_height,
                 &mut next_overrides,
                 &view_snap,
+                &tree_snap,
             );
         }
 
