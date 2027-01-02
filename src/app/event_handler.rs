@@ -1,6 +1,6 @@
 // src/app/event_handler.rs
 use crate::app::data_loader::is_empty_command;
-use crate::app::engine::write::{FocusIntent, SearchIntent};
+use crate::app::engine::write::{FocusIntent, ScrollAxis, ScrollIntent, SearchIntent};
 use crate::app::view::ViewContent;
 use crate::app::{Component, Engine, InternalCommand};
 use crate::exec;
@@ -89,14 +89,7 @@ impl Engine {
                         if let Some(_layer) = self.overlay_stack.last().cloned() {
                             if let Some((input_name, result)) = self.handle_input_key(*key) {
                                 // 【重构】调用提取的方法
-                                self.handle_input_key_result(
-                                    sink,
-                                    &input_name,
-                                    result,
-                                    all_rects,
-                                    columns,
-                                    rows,
-                                );
+                                self.handle_input_key_result(sink, &input_name, result, columns, rows);
                             }
                         } else {
                             self.toggle_expand(sink);
@@ -104,11 +97,11 @@ impl Engine {
                         }
                     }
                     InternalCommand::ActivateInput(name) => {
-                        self.activate_input(&name, "");
+                        self.activate_input(sink, &name, "");
                     }
-                    InternalCommand::ToggleLayout(name) => self.toggle_layout_visible(&name),
-                    InternalCommand::ShowLayout(name) => self.set_layout_visible(&name, true),
-                    InternalCommand::HideLayout(name) => self.set_layout_visible(&name, false),
+                    InternalCommand::ToggleLayout(name) => self.toggle_layout_visible(sink, &name),
+                    InternalCommand::ShowLayout(name) => self.set_layout_visible(sink, &name, true),
+                    InternalCommand::HideLayout(name) => self.set_layout_visible(sink, &name, false),
                     InternalCommand::ScrollLeft => self.scroll_left(sink),
                     InternalCommand::ScrollRight => self.scroll_right(sink),
                     InternalCommand::ScrollHalfUp => self.scroll_half_page(sink, true, all_rects),
@@ -123,16 +116,6 @@ impl Engine {
                     InternalCommand::CloseOverlay(name) => self.close_overlay(&name),
                     InternalCommand::CloseTopOverlay => self.close_top_overlay(),
                     InternalCommand::Noop => { /* 什么都不做，成功吞掉按键！ */ }
-                }
-                // 【S3】键盘导航可能改变 selected_idx/visible_ids/v_scroll，统一重算焦点 Tree 的 v_scroll。
-                // 渲染只读 v_scroll（render_tree_comp 已删回写），所以这里必须调。
-                // 只覆盖 internal_cmd 命中的路径；execute_binding/未绑定键由主循环渲染前的
-                // recalc_all_tree_scrolls 兜底（幂等，重复调无害）。
-                let focused = self.focused_view_of(sink);
-                if let Some(name) = focused {
-                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                        self.recalc_tree_scroll(&name, all_rects);
-                    }
                 }
             } else {
                 crate::runner::execute_binding(
@@ -149,14 +132,7 @@ impl Engine {
             if let Some(_layer) = self.overlay_stack.last().cloned() {
                 if let Some((input_name, result)) = self.handle_input_key(*key) {
                     // 【重构】调用提取的方法
-                    self.handle_input_key_result(
-                        sink,
-                        &input_name,
-                        result,
-                        all_rects,
-                        columns,
-                        rows,
-                    );
+                    self.handle_input_key_result(sink, &input_name, result, columns, rows);
                 }
             }
         }
@@ -190,16 +166,6 @@ impl Engine {
             layout_changed,
         );
 
-        // 【S3】鼠标点击/滚轮可能改变 selected_idx/v_scroll，统一重算焦点 Tree。
-        // inner 里有多个 return（悬停拦截/拖拽收尾/边缘命中），入口处兜住所有路径；
-        // 幂等，与主循环渲染前的 recalc_all_tree_scrolls 重复调无害。
-        // 【P9】读本端生效焦点（原全局 focus.current）：与点击写入面同源。
-        let focused = self.focused_view_of(sink);
-        if let Some(name) = focused {
-            if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                self.recalc_tree_scroll(&name, all_rects);
-            }
-        }
     }
 
     /// handle_mouse_event 的原主体（S3 拆分，逻辑未动）
@@ -278,7 +244,7 @@ impl Engine {
 
             if let Some((win_name, edge_mask, init_x, init_y, w, h)) = edge_hit {
                 // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
-                self.apply_focus(FocusIntent::Write {
+                let _ = self.apply_focus(FocusIntent::Write {
                     sink,
                     target: Some(win_name.clone()),
                 });
@@ -337,7 +303,7 @@ impl Engine {
                     let dir = edge.direction;
 
                     // 【P7 / R3】点击归属本端：焦点写事件 origin 端的覆盖层
-                    self.apply_focus(FocusIntent::Write {
+                    let _ = self.apply_focus(FocusIntent::Write {
                         sink,
                         target: Some(primary_id.clone()),
                     });
@@ -416,7 +382,6 @@ impl Engine {
         sink: u64,
         input_name: &str,
         result: crate::app::input::InputKeyResult,
-        all_rects: &[(WindowRect, String, BorderStyle, usize)],
         columns: u16,
         rows: u16,
     ) {
@@ -429,13 +394,6 @@ impl Engine {
                     self.submit_input(sink, input_name, &text, columns, rows);
                 }
                 self.close_overlay(input_name);
-                // 【S3】搜索提交改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.focused_view_of(sink);
-                if let Some(name) = focused {
-                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                        self.recalc_tree_scroll(&name, all_rects);
-                    }
-                }
             }
             crate::app::input::InputKeyResult::Cancelled => {
                 self.close_overlay(input_name);
@@ -455,13 +413,6 @@ impl Engine {
                     }
                     self.mark_all_dirty();
                 }
-                // 【S3】搜索取消（直接改 selected_idx/visible_ids），重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.focused_view_of(sink);
-                if let Some(name) = focused {
-                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                        self.recalc_tree_scroll(&name, all_rects);
-                    }
-                }
             }
             crate::app::input::InputKeyResult::Updated => {
                 if self.is_search_input(input_name) {
@@ -474,13 +425,6 @@ impl Engine {
                         }
                     }) {
                         self.search_focused_tree(sink, &buffer, columns, rows);
-                    }
-                }
-                // 【S3】搜索实时过滤改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll（幂等）
-                let focused = self.focused_view_of(self.sinks.active);
-                if let Some(name) = focused {
-                    if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                        self.recalc_tree_scroll(&name, all_rects);
                     }
                 }
             }
@@ -498,18 +442,20 @@ impl Engine {
 
         // 【P1-1】绑定查找与占位符上下文解耦：无 Tree 的布局也能触发内部命令。
         // 只有真正包含 {id}/{path} 的脚本命令才会拿到空字符串。
-        let tree_name = self.get_active_tree_name();
-        let tree_comp = tree_name.as_deref().and_then(|n| self.components.get(n));
-        let (selected_entity, ids_str, paths_str) = if let Some(Component::Tree(t)) = tree_comp {
+        let tree_name = self.get_active_tree_name(sink);
+        let tree_data = tree_name
+            .as_deref()
+            .and_then(|n| self.tree_data_of(sink, n));
+        let (selected_entity, ids_str, paths_str) = if let Some(data) = tree_data {
             // 【P9】选中读本端生效选中（原 t.get_selected_entity 全局字段）：P8 后全局层
             // 只由 operator 写入，键绑定命令载荷 {id}/{path} 再读它会永远命中初始化首项
             // ——"j/k 高亮在动、命令永远打第一项"的病根。
             let tn = tree_name.as_deref().unwrap();
-            let (sel_id, _) = self.tree_selection_of(tn);
+            let (sel_id, _) = self.tree_selection_of(sink, tn);
             let sel = sel_id
                 .as_deref()
-                .and_then(|id| t.dataset.entity_map.get(id));
-            let (ids, paths) = self.get_target_strings(tn);
+                .and_then(|id| data.dataset.entity_map.get(id));
+            let (ids, paths) = self.get_target_strings(sink, tn);
             (sel, ids, paths)
         } else {
             (None, String::new(), String::new())
@@ -519,7 +465,7 @@ impl Engine {
         let window_name = self.focused_view_of(sink).unwrap_or_default();
 
         // 【S4】{width}/{height} 统一走 resolve_exec_dims（事件路径 = 终端尺寸）
-        let (w_str, h_str) = self.resolve_exec_dims(None, term_width, term_height);
+        let (w_str, h_str) = self.resolve_exec_dims(sink, None, term_width, term_height);
         let ctx = Self::build_exec_context(
             selected_entity,
             &ids_str,
@@ -553,7 +499,7 @@ impl Engine {
             if let Some(name) = self.focused_view_of(sink) {
                 if let Some((_, _, _, z)) = all_rects.iter().find(|(_, n, _, _)| n == &name) {
                     if *z > 0 {
-                        self.set_layout_visible(&name, false);
+                        self.set_layout_visible(sink, &name, false);
                         hid_layer = true;
                     }
                 }
@@ -581,14 +527,6 @@ impl Engine {
                 }
                 if cleared_search {
                     self.mark_all_dirty();
-                    // 【S3】Esc 清搜索改变 visible_ids/selected_idx，重算焦点 Tree 的 v_scroll；
-                    // 非焦点 Tree 的清搜索由主循环 recalc_all_tree_scrolls 兜底（幂等）
-                    let focused = self.focused_view_of(self.sinks.active);
-                    if let Some(name) = focused {
-                        if matches!(self.components.get(&name), Some(Component::Tree(_))) {
-                            self.recalc_tree_scroll(&name, all_rects);
-                        }
-                    }
                 } else {
                     self.emit(sink, "quit_request", columns, rows, false);
                 }
@@ -756,7 +694,7 @@ impl Engine {
                     // 原直写全局 focus.current 绕过覆盖层 —— TAB（写覆盖层）与点击（写全局）
                     // 各写一层，出现"TAB 视觉切了数据面不切 / 点击数据面切了视觉不切"的双源倒挂。
                     // 变化判定改读本端生效焦点（覆盖层存在时旧的全局比较会漏判变化）。
-                    let old_eff = self.focused_view_of(self.sinks.active);
+                    let old_eff = self.focused_view_of(sink);
                     self.set_focus_for_sink(sink, name);
 
                     if old_eff.as_deref() != Some(name.as_str()) {
@@ -791,7 +729,7 @@ impl Engine {
                         false
                     };
                     let (_target_idx, clicked_id, _visible_len, tree_name) =
-                        if let Some(Component::Tree(t)) = self.components.get(name) {
+                        if let Some(Component::Tree(_)) = self.components.get(name) {
                             // 【P1-4】点击映射跟边框走，不再硬编码 Box 的 overhead
                             let (_inner_w, inner_h) = crate::layout::content_size(rect, *border);
                             let max_rows = inner_h as usize;
@@ -800,12 +738,14 @@ impl Engine {
                                 _ => 1,
                             };
                             // 【S6】v_scroll 用 per-sink 演示态（components 为不可变借用，&self 读安全）
-                            let old_v = self.tree_v_scroll_of(name).unwrap_or(0);
+                            let old_v = self.tree_v_scroll_of(sink, name);
                             // 【P8】基准行取本端生效选中（原读 t.selected_idx 全局字段）
-                            let (_, sel_idx_eff) = self.tree_selection_of(name);
+                            let (_, sel_idx_eff) = self.tree_selection_of(sink, name);
+                            // 【阶段 2-1】点击映射的行表 = 本端可见集（随本端的展开 / 搜索）
+                            let visible = self.visible_ids_of(sink, name);
                             let scroll_offset = crate::ui::calc_scroll_offset(
                                 sel_idx_eff,
-                                t.visible_ids.len(),
+                                visible.len(),
                                 max_rows,
                                 old_v,
                             );
@@ -814,18 +754,13 @@ impl Engine {
                                     .row
                                     .saturating_sub(rect.start_row.saturating_add(top_offset))
                                     as usize;
-                            let is_valid_click = target_idx < t.visible_ids.len();
+                            let is_valid_click = target_idx < visible.len();
                             let clicked_id = if is_valid_click {
-                                Some(t.visible_ids[target_idx].clone())
+                                Some(visible[target_idx].clone())
                             } else {
                                 None
                             };
-                            (
-                                target_idx,
-                                clicked_id,
-                                t.visible_ids.len(),
-                                name.to_string(),
-                            )
+                            (target_idx, clicked_id, visible.len(), name.to_string())
                         } else {
                             (0, None, 0, String::new())
                         };
@@ -867,11 +802,12 @@ impl Engine {
                         }
                         MouseEventKind::Down(MouseButton::Right) => {
                             if let Some(ref cid) = clicked_id {
-                                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                                    if let Some(_e) = t.dataset.entity_map.get(cid) {
-                                        self.select_id_for_sink(sink, &tree_name, cid);
-                                        self.emit(sink, "right_click", columns, rows, false);
-                                    }
+                                if let Some(_e) = self
+                                    .tree_data_of(sink, &tree_name)
+                                    .and_then(|d| d.dataset.entity_map.get(cid))
+                                {
+                                    self.select_id_for_sink(sink, &tree_name, cid);
+                                    self.emit(sink, "right_click", columns, rows, false);
                                 }
                             }
                         }
@@ -887,11 +823,12 @@ impl Engine {
                         }
                         MouseEventKind::Drag(MouseButton::Right) => {
                             if let Some(ref cid) = clicked_id {
-                                if let Some(Component::Tree(t)) = self.components.get(&tree_name) {
-                                    if let Some(_e) = t.dataset.entity_map.get(cid) {
-                                        self.select_id_for_sink(sink, &tree_name, cid);
-                                        self.emit(sink, "right_click", columns, rows, false);
-                                    }
+                                if let Some(_e) = self
+                                    .tree_data_of(sink, &tree_name)
+                                    .and_then(|d| d.dataset.entity_map.get(cid))
+                                {
+                                    self.select_id_for_sink(sink, &tree_name, cid);
+                                    self.emit(sink, "right_click", columns, rows, false);
                                 }
                             }
                             // 【终极防御】拖拽期间，随时打断左键的双击计时器，彻底防止幽灵双击 cd！
@@ -918,9 +855,7 @@ impl Engine {
 
                     // 检查 per-sink 内容是否为纯文本 (Sixel/Pixels 不允许拖拽)
                     let is_text = self
-                        .sinks
-                        .get_active()
-                        .and_then(|pvs| pvs.view_data.get(name))
+                        .view_slot_of(sink, name)
                         .map(|slot| matches!(slot.content, ViewContent::Text(_)))
                         .unwrap_or(false);
 
@@ -928,14 +863,9 @@ impl Engine {
                     if v.dragscroll && in_content && is_text {
                         match mouse_event.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                // 直接通过 sinks 获取当前投影的滚动偏移
-                                let pvs = self.sinks.get_active();
-                                let current_v = pvs
-                                    .and_then(|p| p.view_scroll.get(name).copied())
-                                    .unwrap_or(0);
-                                let current_h = pvs
-                                    .and_then(|p| p.view_h_scroll.get(name).copied())
-                                    .unwrap_or(0);
+                                // 事件 origin 端当前的滚动偏移（【阶段 2-2】显式带端）
+                                let current_v = self.view_scroll_of(sink, name);
+                                let current_h = self.view_h_scroll_of(sink, name);
 
                                 self.drag.content_drag_view = Some(name.clone());
                                 self.drag.content_drag_start_col = mouse_event.column;
@@ -962,8 +892,10 @@ impl Engine {
                                         .max(0)
                                         as usize;
 
-                                    // 3. 获取当前投影状态和尺寸
-                                    let pvs = self.sinks.get_active().unwrap();
+                                    // 3. 获取事件 origin 端的投影状态和尺寸（【阶段 2-2】显式带端）
+                                    let Some(pvs) = self.sinks.get(sink) else {
+                                        return;
+                                    };
                                     let max_rows = pvs
                                         .view_rect
                                         .get(name)
@@ -1000,15 +932,19 @@ impl Engine {
                                     let clamped_v = new_v.min(max_v);
                                     let clamped_h = new_h.min(max_h);
 
-                                    // 7. 写入 per-sink 演示态并标记脏区
-                                    self.sinks
-                                        .active_pvs_mut()
-                                        .view_scroll
-                                        .insert(name.clone(), clamped_v);
-                                    self.sinks
-                                        .active_pvs_mut()
-                                        .view_h_scroll
-                                        .insert(name.clone(), clamped_h);
+                                    // 7. 经动词代数写入 origin 端的演示态（【I1】滚动槽只经 Write 可写）并标记脏区
+                                    let _ = self.apply_scroll(ScrollIntent::Write {
+                                        sink,
+                                        target: name.clone(),
+                                        axis: ScrollAxis::ViewV,
+                                        position: clamped_v,
+                                    });
+                                    let _ = self.apply_scroll(ScrollIntent::Write {
+                                        sink,
+                                        target: name.clone(),
+                                        axis: ScrollAxis::ViewH,
+                                        position: clamped_h,
+                                    });
                                     self.mark_dirty(name);
                                     return; // 拦截事件，阻止传递给其他逻辑
                                 }
@@ -1061,8 +997,8 @@ impl Engine {
 
                 // 【P9】同点击路径：悬停夺焦是本端操作，写走 set_focus_for_active_sink，
                 // 变化判定读本端生效焦点（原直写全局 focus.current 的双源倒挂同款修复）
-                if self.focused_view_of(self.sinks.active).as_deref() != Some(name.as_str()) {
-                    let old_eff = self.focused_view_of(self.sinks.active);
+                if self.focused_view_of(sink).as_deref() != Some(name.as_str()) {
+                    let old_eff = self.focused_view_of(sink);
                     self.set_focus_for_sink(sink, name);
 
                     if let Some(old_name) = &old_eff {
