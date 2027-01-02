@@ -8,6 +8,7 @@ pub mod input;
 pub mod metrics;
 pub mod navigation;
 pub mod overlay;
+pub mod sink_states;
 pub mod statusbar;
 pub mod tree;
 pub mod view;
@@ -17,10 +18,11 @@ pub use statusbar::StatusBarState;
 pub use tree::TreeState;
 pub use view::ViewState;
 
+use crate::app::engine::write::Protected;
 use crate::config::BindConfig;
 use crate::layout::{self, WindowRect};
 use crate::protocol::Dataset;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
@@ -166,7 +168,9 @@ pub struct DragState {
 
 #[derive(Debug, Clone, Default)]
 pub struct FocusState {
-    pub current: Focus,
+    /// 全局焦点 = 焦点的蓝本种子（operator 经 Broadcast(All) 写入，新端就位时据此播种）。
+    /// 【I1 编译级】写入只经 engine::write（Protected）。
+    pub current: crate::app::engine::write::Protected<Focus>,
     pub main_tree_name: Option<String>,
 }
 
@@ -210,54 +214,37 @@ pub struct EngineConfig {
 /// 数据内容（逻辑态）在 Engine.components 里被所有投影共享；而"滚到哪了 / 上次多大多大"
 /// 是观看者的属性。v1 单投影：key = 0（前台与 daemon 各自进程内唯一 BasicSink::default()）。
 /// Phase 2 多投影：每客户端 sink 一个 key，互不污染 —— S1/S3 的尺寸污染残留在此收口。
+/// 【I1 编译级】交互面的值域（滚动 / 焦点 / 选中 / 树投影）以 Protected 存放：全仓可读，
+/// 可写只经动词代数（engine::write）。view_rect（布局派生）与 view_data（R1 单权威直写）不在代数之内。
 #[derive(Default, Debug)]
 pub struct ProjectionViewState {
-    pub tree_v_scroll: HashMap<String, usize>, // 原 TreeState.v_scroll
-    pub view_scroll: HashMap<String, usize>,   // 原 ViewState.scroll_offset
+    pub tree_v_scroll: Protected<HashMap<String, usize>>, // 原 TreeState.v_scroll
+    pub view_scroll: Protected<HashMap<String, usize>>,   // 原 ViewState.scroll_offset
     pub view_rect: HashMap<String, (u16, u16)>, // 原 ViewState.rect_width / rect_height
-    pub tree_h_scroll: HashMap<String, usize>, // 【P7】原 TreeState.h_scroll：水平滚动随投影
-    pub view_h_scroll: HashMap<String, usize>, // 【P7】原 ViewState.h_scroll
-    pub focused: Option<String>, // 【P7】本端焦点覆盖：Some = 本端自己点/导航的焦点；None = 跟随全局 operator 焦点
-    pub tree_selected: HashMap<String, Option<String>>, // 【P8】本端选中覆盖（key 存在 = 本端已自主选中；None = 本端显式空选）；无 key = 跟随全局组件字段
-    pub tree_selected_idx: HashMap<String, usize>, // 【P8】覆盖配套 idx（Bug #12 契约：不可见选中时 idx 原地，供后续导航）
+    pub tree_h_scroll: Protected<HashMap<String, usize>>, // 【P7】原 TreeState.h_scroll：水平滚动随投影
+    pub view_h_scroll: Protected<HashMap<String, usize>>, // 【P7】原 ViewState.h_scroll
+    /// 【P7】本端焦点。【阶段 2-2】读取零合并：Some = 本端焦点；None = 本端明确没有焦点
+    /// （Tab 遍历不到可聚焦组件时的显式空值）。新端就位时由全局焦点播种，不再「跟随全局」。
+    pub focused: Protected<Option<String>>,
+    /// 【P8】本端选中覆盖（key 存在 = 本端有选中；None = 本端显式空选）。新端就位时由蓝本种子播种。
+    pub tree_selected: Protected<HashMap<String, Option<String>>>,
+    /// 【P8】覆盖配套 idx（Bug #12 契约：不可见选中时 idx 原地，供后续导航）
+    pub tree_selected_idx: Protected<HashMap<String, usize>>,
     pub view_data: HashMap<String, crate::app::view::ViewSlot>, // 【P10】本端视图内容槽：content/cached_id/loading/图形脏标/PID 随端独立
+    /// 【阶段 2-1 / D1】每棵树在本端的交互面投影：展开态、搜索词（输入）与可见集（派生缓存）。
+    /// key = 树组件名。端创建时播种（Engine::seed_projection），任何输入变化后重建。
+    pub trees: Protected<HashMap<String, crate::app::tree::TreeProjection>>,
+    /// 【D2】本端的焦点轨迹（最近 10 个「离开的生效焦点」）：Tab / 方向键找不到目标时的恢复、
+    /// 图层循环的空间记忆都读本端这份。写入只经 FocusIntent（Write 推本端的，Broadcast 推作用域内
+    /// 每个端各自的）。新端播种时复制 sink 0 的轨迹。
+    pub focus_history: Protected<Vec<String>>,
 }
 
-/// 【Step 2 收权】per-sink 演示态容器：把 active_sink + sink_view_states 两个
-/// 原本独立可改的 pub 字段收进一个类型。
-///
-/// 收权动机：字段分离时 "active_sink = 5 但 sink_view_states 无 5 号条目"
-/// 是合法状态（pvs_mut 的 entry().or_default() 兜底），但其它读路径
-/// (sink_view_states.get(&active_sink)) 会返回 None —— 收权后 active_pvs()
-/// 保证活动投影一定存在。
-///
-/// 方法面保持最小：active_pvs_mut / get_active 是核心入口；其余调用点
-/// 直接走 sinks.states / sinks.active 字段访问（Step 2 只做收权，不改
-/// 访问模式；Step 3 若要把所有访问都收进方法，再逐点迁移）。
-#[derive(Debug, Default)]
-pub struct SinkStates {
-    pub active: u64,
-    pub states: HashMap<u64, ProjectionViewState>,
-}
-
+/// per-sink 演示态容器：每个在线端一份完整的投影态。定义与访问面在 [`sink_states`]。
+pub use crate::app::sink_states::SinkStates;
 /// 【I8】没有事件来源时使用的端号：本地键盘 / void 投影，也是 operator 触发的信号
 /// （全局数据帧、引擎初始化）的来源。它没有 client_key，脚本不会拿到 STREE_CLIENT_KEY。
 pub const VOID_SINK: u64 = 0;
-
-impl SinkStates {
-    /// 当前活动投影的可变借用（无条目按默认值建）。
-    /// 这是 pvs_mut 的唯一实现，保证 active_pvs_mut 调用后活动投影一定存在。
-    pub fn active_pvs_mut(&mut self) -> &mut ProjectionViewState {
-        self.states.entry(self.active).or_default()
-    }
-
-    /// 当前活动投影的只读借用（无条目返回 None）。
-    /// 注意：读路径不 or_default —— 读不该有副作用，调用方自己决定
-    /// 无条目时的默认值语义（滚动无记录 = 0 等）。
-    pub fn get_active(&self) -> Option<&ProjectionViewState> {
-        self.states.get(&self.active)
-    }
-}
 
 /// 【P-episode】交互段落：非静默绑定 spawn 出的子进程及其终端归属。
 /// 存在 = 有交互命令在跑。它是 I2 的唯一状态源：前台存在即抑制布局/键盘/渲染。
@@ -293,9 +280,7 @@ pub struct Engine {
     // 本旗标承接前两者（置 true → 渲染前重算布局 + render_all force_full）；
     // "渲染比对"（上次渲染矩形集）迁入 RenderSink（per-sink，见 ui::BasicSink）。
     pub needs_relayout: bool,
-    // 【S6/Step 2】活动投影声明 + 每投影演示态（收权进 SinkStates）。
-    // active 由两主循环帧起点与 render_all 入口用 sink.sink_id() 置位；
-    // 此后全部滚动读写经 pvs 辅助方法落到对应投影，互不串。
+    // 【S6/Step 2/阶段 2-2】每端演示态（收权进 SinkStates；无活动端游标，读取显式带端）。
     pub sinks: SinkStates,
     pub dirty_components: std::collections::HashSet<String>,
     pub pending_selection_changed: Option<String>,
@@ -311,16 +296,9 @@ pub struct Engine {
     /// 落盘复用的稳定身份：cwd 等 per-sink 持久分区以它为键，重连换 sid 不失忆。
     /// 无 HELLO 的旧客户端 / 前台 / void → 无条目 → 脚本环境与旧版逐位一致。
     pub sink_client_keys: HashMap<u64, String>,
-    /// 【P12b】pass 级分区水合暂存：Some((client_key, 树名 → 该树的全局内容))。
-    /// hydrate 把分区数据换入 TreeState（分区条目移出 map），全局内容停在这里；
-    /// stash 换回（分区演化结果连同 key 入库，全局内容归位 TreeState）。
-    /// None = 当前无水合。读取规则唯一收口：有分区读分区，无分区读全局 ——
-    /// 渲染/导航/状态栏照旧读 TreeState 字段，零改动（§3.3 结构不动）。
-    pub tree_partition_scratch: Option<(String, HashMap<String, crate::app::tree::TreePartition>)>,
     pub pending_view_reload: std::collections::HashSet<(u64, String)>, // 【P10】挂起重载按 (端, 视图) 记账
     pub prev_term_size: (u16, u16),
     pub ui_theme: crate::style::UiTheme,
-    pub focus_history: Vec<String>,
     pub overlay_return_focus: HashMap<u64, String>, // 【focus-fix】各端开浮层前的生效焦点, 关层恢复用
     pub overlay_stack: Vec<OverlayLayer>,           // 【新增】统一覆盖栈
     pub custom_vars: HashMap<String, String>,
@@ -514,22 +492,17 @@ impl Engine {
                 ds
             };
 
-            let root_tree = crate::tree::build_tree(&dataset);
-            let mut tree_state = TreeState {
-                dataset,
-                root_tree,
-                selected_id: None,
-                expanded_ids: HashSet::new(),
-                sink_partitions: HashMap::new(),
-                visible_ids: Vec::new(),
-                visible_depths: Vec::new(),
-                selected_idx: 0,
+            let tree_state = TreeState {
+                data: std::rc::Rc::new(crate::app::tree::TreeData::build(dataset)),
+                partitions: HashMap::new(),
+                // 种子初值（= 规范视图首项，即第一个根节点）由 init_seeds 统一写入（I1）
+                selected_id: Default::default(),
+                selected_idx: Default::default(),
                 source_cmd,
                 markable,
                 relations_path: relations_path.clone(),
                 click_to_fire,
                 focus_to_fire,
-                search_query: None,
                 h_scroll: 0,
                 title_override: None,
                 no_hover,
@@ -538,10 +511,6 @@ impl Engine {
                 keymap,
                 shell,
             };
-            tree_state.rebuild_visible_ids();
-            if let Some(first_id) = tree_state.visible_ids.first().cloned() {
-                tree_state.select_id(&first_id);
-            }
             components.insert(name, Component::Tree(tree_state));
         }
 
@@ -557,15 +526,8 @@ impl Engine {
                 name,
                 Component::View(ViewState {
                     cmd_template: cmd,
-                    content: crate::app::view::ViewContent::Empty,
-                    cached_entity_id: None,
-                    h_scroll: 0,
-                    is_loading: false,
                     no_hover,
                     no_focus,
-                    graphic_dirty: false,
-                    needs_graphic_clear: false,
-                    last_graphic_proto: None,
                     keymap,
                     tab_width,
                     dragscroll,
@@ -651,11 +613,6 @@ impl Engine {
             components.insert(name, Component::Input(input_state));
         }
 
-        let focused = first_tree_name
-            .clone()
-            .map(|n| Focus::Component(n))
-            .unwrap_or(Focus::None);
-
         let (tx, rx) = std::sync::mpsc::channel();
         let (rtx, rrx) = std::sync::mpsc::channel();
         let (etx, erx) = std::sync::mpsc::channel(); // 【新增】
@@ -668,7 +625,8 @@ impl Engine {
             border_chars: border_chars_map,
             drag: DragState::default(),
             focus: FocusState {
-                current: focused.clone(),
+                // 全局焦点种子由 init_seeds 写入（I1：值域只在代数文件里写）
+                current: Default::default(),
                 main_tree_name: first_tree_name.clone(), // ← 加 clone
             },
             mouse: MouseState {
@@ -679,10 +637,7 @@ impl Engine {
             is_initialized: false,
             max_lines,
             needs_relayout: true, // 【S5】首帧即"布局真相未渲染"，等价旧 prev_rects 为空
-            sinks: SinkStates {
-                active: 0,
-                states: HashMap::new(),
-            },
+            sinks: SinkStates::default(),
             dirty_components: std::collections::HashSet::new(),
             pending_selection_changed: None,
             pending_blur: None,
@@ -694,11 +649,9 @@ impl Engine {
             async_exec_rx: erx, // 【新增】
             attach_run_tx: None,
             sink_client_keys: HashMap::new(),
-            tree_partition_scratch: None,
             pending_view_reload: std::collections::HashSet::new(),
             prev_term_size: (0, 0),
             ui_theme: crate::style::UiTheme::parse(&ui_colors),
-            focus_history: Vec::new(),
             overlay_return_focus: HashMap::new(),
             overlay_stack: Vec::new(), // 【新增】初始化
             custom_vars: HashMap::new(),
@@ -721,10 +674,13 @@ impl Engine {
         // 这样在主循环第一帧的 flush_pending_updates 中，会自动触发：
         // 1. broadcast_selection_changed -> 让依赖 selection 的 View 自动加载首帧内容
         // 2. emit_select_if_changed -> 发出初始的 select 信号给外部脚本
-        if let Some(first_tree) = first_tree_name {
+        if let Some(first_tree) = first_tree_name.clone() {
             engine.pending_selection_changed = Some(first_tree);
         }
         // ================================================
+
+        // 【I1】蓝本种子的初始化：全局焦点 = 首棵树；每棵树的选中种子 = 第一个根节点
+        engine.init_seeds(first_tree_name.as_deref());
 
         engine
     }
