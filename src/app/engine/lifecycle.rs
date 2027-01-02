@@ -20,8 +20,10 @@ use crate::app::{Component, Engine, VOID_SINK};
 use crate::log_warn;
 
 impl Engine {
-    /// 统一消费异步通道，收口 main.rs 的零散逻辑
-    pub fn drain_async_channels(&mut self, columns: u16, rows: u16) {
+    /// 统一消费异步通道，收口 main.rs 的零散逻辑。
+    /// 【阶段 2-2】sink = 这轮刷新为哪个端而做（async_exec 完成没有事件来源：前台传本地端，
+    /// daemon 共享段传 VOID_SINK —— 与初始化信号同口径的 I8）。
+    pub fn drain_async_channels(&mut self, sink: u64, columns: u16, rows: u16) {
         // 1. 接收异步重载数据
         while let Ok((tree_name, result)) = self.async_reload_rx.try_recv() {
             match result {
@@ -48,16 +50,15 @@ impl Engine {
             self.trigger_reload();
             // 2. 清空 View 缓存
             // 【P10】缓存清所有端槽（operator 面全局刷新语义保持）
-            for p in self.sinks.states.values_mut() {
-                for slot in p.view_data.values_mut() {
+            for slots in self.sinks.each_content_mut() {
+                for slot in slots.values_mut() {
                     slot.cached_entity_id = None;
                 }
             }
             // 3. 刷新 View 内容
-            // 【P10】读本端生效焦点（原全局 focus.current）：静默脚本完成后的刷新落到
-            // 操作端聚焦的树（P9 生效层语义同款收口，多端不串刷）
-            if let Some(tree_name) = self.focused_view_of(self.sinks.active) {
-                self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
+            // 读 sink 端生效焦点：静默脚本完成后的刷新落到该端聚焦的树
+            if let Some(tree_name) = self.focused_view_of(sink) {
+                self.broadcast_selection_changed(sink, &tree_name, columns, rows);
             }
             self.mark_all_dirty();
         }
@@ -90,14 +91,14 @@ impl Engine {
     /// apply_global_tree_frame 派生 select(force) / reload 信号 → 信号脚本改写状态栏，
     /// 把段落脚本刚推的消息冲掉（同一区域多写者）。此处与 P11 对齐，消灭引擎侧竞争写者。
     /// 代价：编辑器返回后树数据不再自动刷新，由绑定脚本自己推（同步推已安全）。
-    pub fn post_interactive_refresh(&mut self, columns: u16, rows: u16) {
-        for p in self.sinks.states.values_mut() {
-            for slot in p.view_data.values_mut() {
+    pub fn post_interactive_refresh(&mut self, sink: u64, columns: u16, rows: u16) {
+        for slots in self.sinks.each_content_mut() {
+            for slot in slots.values_mut() {
                 slot.cached_entity_id = None;
             }
         }
-        if let Some(tree_name) = self.focused_view_of(self.sinks.active) {
-            self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
+        if let Some(tree_name) = self.focused_view_of(sink) {
+            self.broadcast_selection_changed(sink, &tree_name, columns, rows);
         }
     }
 
@@ -120,41 +121,6 @@ impl Engine {
         }
     }
 
-    /// 【修复】把 ViewSlot 的 is_loading / content 同步到全局 ViewState。
-    /// precalculate_auto_sizes / scan_auto_nodes 读 ViewState 做布局计算，
-    /// 但异步更新写的是 per-sink ViewSlot，两者脱节会导致 is_loading 卡 true
-    /// → 冻结魔法锁死旧高度 → UI 崩溃。
-    fn sync_view_state_from_slot(&mut self, view_name: &str) {
-        let slot_content = self
-            .sinks
-            .states
-            .values()
-            .filter_map(|s| s.view_data.get(view_name))
-            .map(|slot| (slot.is_loading, &slot.content))
-            .next();
-        if let Some((is_loading, content)) = slot_content {
-            if let Some(Component::View(v)) = self.components.get_mut(view_name) {
-                v.is_loading = is_loading;
-                v.content = match content {
-                    crate::app::view::ViewContent::Text(t) => {
-                        crate::app::view::ViewContent::Text(t.clone())
-                    }
-                    crate::app::view::ViewContent::Graphic(_) => {
-                        crate::app::view::ViewContent::Graphic(Vec::new())
-                    }
-                    crate::app::view::ViewContent::Pixels { w, h, .. } => {
-                        crate::app::view::ViewContent::Pixels {
-                            w: *w,
-                            h: *h,
-                            rgba: Vec::new(),
-                        }
-                    }
-                    crate::app::view::ViewContent::Empty => crate::app::view::ViewContent::Empty,
-                };
-            }
-        }
-    }
-
     /// 统一接收并处理异步视图更新，收口 main.rs 的零散逻辑
     pub fn process_async_view_updates(&mut self, columns: u16, rows: u16) {
         while let Ok((sid, view_name, target_id, content_bytes, is_graphic)) =
@@ -162,14 +128,11 @@ impl Engine {
         {
             // 【P10】结果写回"发起端"的槽（内容随端独立）；过期结果由 cached 比对丢弃
             let accepted = {
-                let slot = self
-                    .sinks
-                    .states
-                    .entry(sid)
-                    .or_default()
-                    .view_data
-                    .entry(view_name.clone())
-                    .or_default();
+                // 端已断开（它的投影态已回收）→ 结果无处可写，丢弃
+                let Some(p) = self.sinks.content_mut(sid) else {
+                    continue;
+                };
+                let slot = p.entry(view_name.clone()).or_default();
                 slot.is_loading = false;
                 if slot.cached_entity_id != target_id {
                     false
@@ -262,39 +225,40 @@ impl Engine {
                 }
             };
             if accepted {
-                self.sync_view_state_from_slot(&view_name);
-                // 【fix】归零"发起端"(sid) 的滚动，不是 active_sink
-                if let Some(p) = self.sinks.states.get_mut(&sid) {
-                    p.view_scroll.insert(view_name.clone(), 0);
-                    p.view_h_scroll.insert(view_name.clone(), 0);
-                }
+                // 【fix】归零"发起端"(sid) 的滚动（事务内部步骤，write.rs）
+                self.reset_view_scroll(sid, &view_name);
                 self.mark_dirty(&view_name);
             }
         }
 
         // 如果之前有因加载中而被挂起的更新，现在重新触发
-        // 【P10】挂起项按 (端, 视图) 记账；重触发仍走活动端上下文（与旧单次广播口径一致）
+        // 【P10】挂起项按 (端, 视图) 记账；【阶段 2-2】重触发按挂起项自己的端逐个广播
         if !self.pending_view_reload.is_empty() {
-            let names: Vec<String> = self
-                .pending_view_reload
-                .iter()
-                .map(|(_, vname)| vname.clone())
-                .collect();
-            for vname in &names {
-                self.sync_view_state_from_slot(vname);
-            }
+            let sids: Vec<u64> = {
+                let mut v: Vec<u64> = self
+                    .pending_view_reload
+                    .iter()
+                    .map(|(sid, _)| *sid)
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            };
             self.pending_view_reload.clear();
-            if let Some(tree_name) = self.focused_view_of(self.sinks.active) {
-                self.broadcast_selection_changed(self.sinks.active, &tree_name, columns, rows);
+            for sid in sids {
+                if let Some(tree_name) = self.focused_view_of(sid) {
+                    self.broadcast_selection_changed(sid, &tree_name, columns, rows);
+                }
             }
         }
     }
 
-    /// 初始化引擎状态，触发首次加载
-    pub fn initialize_if_needed(&mut self, columns: u16, rows: u16) {
+    /// 初始化引擎状态，触发首次加载。
+    /// 【阶段 2-2】sink = 首个跑起来的端（前台 = 本地端；daemon = void 端 0）。
+    pub fn initialize_if_needed(&mut self, sink: u64, columns: u16, rows: u16) {
         if !self.is_initialized {
             self.is_initialized = true;
-            self.init_views(self.sinks.active);
+            self.init_views(sink);
             // 【拆分 load】引擎初始化完成，触发 init 信号。
             // 此时不带选中载荷（selected_entity 为 None），纯粹通知脚本"引擎已就绪"，
             // 脚本可借此恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 select 信号。
@@ -310,13 +274,16 @@ impl Engine {
         self.interactive.is_some() && !self.is_daemon
     }
 
-    /// 【I3】完成事件 ingest。返回 true = 本 tick 有段落收尾。
+    /// 【I3】完成事件 ingest。返回 Some((origin, dims)) = 本 tick 有段落收尾，调用方
+    /// 据此做终端恢复，并经 `complete_episode` 决定刷新义务（P-fg-exec I6）。
+    /// 【P-fg-exec】刷新不再在此处做：`@exec` 请求方活着时刷新归请求方，引擎是否兜底
+    /// 只有调用方知道（它持有 parked 连接表）。
     /// 终端恢复由调用方做：恢复序列必须与首帧写进同一个 writer（D11），Engine 不持有 writer。
-    pub fn poll_interactive_episode(&mut self) -> bool {
+    pub fn poll_interactive_episode(&mut self) -> Option<(u64, (u16, u16))> {
         let outcome = match self.interactive.as_mut() {
-            None => return false,
+            None => return None,
             Some(ep) => match ep.child.try_wait() {
-                Ok(None) => return false,
+                Ok(None) => return None,
                 Ok(Some(s)) => Ok(s),
                 Err(e) => Err(e),
             },
@@ -332,24 +299,32 @@ impl Engine {
             }
             Err(e) => self.last_error = Some(format!("Failed to wait for command: {}", e)),
         }
-        self.refresh_after_episode(ep.origin, ep.dims);
         crate::runner::note_episode_ended();
-        true
+        Some((ep.origin, ep.dims))
+    }
+
+    /// 【P-fg-exec I6】段落收尾的刷新义务：判据是「有没有回执要写」。
+    /// `requestor_alive` = 存在 parked 的 `@exec` 请求方 ⇒ 它活着、马上会推更聪明的原子帧
+    /// （data+select+title），引擎再刷一次只会白起一个视图进程、结果注定被脚本帧丢弃；
+    /// 没有请求方（键绑定路径 / daemon 本地 episode / attach ExecDone）⇒ 引擎兜底。
+    /// 零新旗标：判据就是 finish_parked() 的返回值。
+    pub fn complete_episode(&mut self, origin: u64, dims: (u16, u16), requestor_alive: bool) {
+        if !requestor_alive {
+            self.refresh_after_episode(origin, dims);
+        }
+        // 【D12 修 P-fg-exec-0001】I6 转移的只是「数据刷新义务」；「重绘义务」由终端事实决定，
+        // 无条件：收尾时终端刚夺回并重进 alternate screen（空白），而 diff 基准 last_sent 仍是
+        // 段落前那幅画面 ⇒ 不置旗标则 force_full=false ⇒ diff 为空 ⇒ 整屏空白，后续数据帧
+        // 只画出改动的几格。撤销路径（parked_died）一直显式置这两个旗标，这里是补齐对称。
+        self.mark_all_dirty();
+        self.needs_relayout = true;
     }
 
     /// 【P-episode】段落收尾刷新：episode 退出与 attach ExecDone **共用**此函数。
     ///
-    /// 【A2】按 origin 端裹 hydrate/stash —— 与旧版"在 pass 内、水合之后跑"数据面等价：
-    /// post_interactive_refresh 读 sinks.active，broadcast 读 t.dataset.entity_map；
-    /// 不裹水合，分区独有的 id 会解析成 None，{path} 变空，视图命令跟着变。
-    /// 这是 refresh_partition_sinks（transactions.rs:329-341）已在用的 pass 外读取范式。
+    /// 【A2】按 origin 端刷新：数据面按端直取（plane_of），pass 之外读取与 pass 内同一口径。
     pub fn refresh_after_episode(&mut self, origin: u64, dims: (u16, u16)) {
-        let saved_active = self.sinks.active;
-        self.sinks.active = origin;
-        self.hydrate_tree_partitions();
-        self.post_interactive_refresh(dims.0, dims.1);
-        self.stash_tree_partitions();
-        self.sinks.active = saved_active;
+        self.post_interactive_refresh(origin, dims.0, dims.1);
         self.mark_all_dirty();
         self.needs_relayout = true;
     }
