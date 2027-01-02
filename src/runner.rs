@@ -105,13 +105,18 @@ pub fn restore_tui_into<W: Write>(out: &mut W) -> bool {
 
 // ================= 段落生命周期 =================
 
-fn spawn_episode(
+/// 【P-fg-exec】`cwd`：子进程工作目录（`@exec --cwd`）。None = 继承 stree 的启动目录
+/// （引擎从不 chdir）。路径不存在 → `spawn` 返 Err → 走既有的失败分支（interactive 保持 None、
+/// last_error 有值），调用方据此 Reject，不需要额外校验。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_episode(
     engine: &mut Engine,
     origin: u64,
     args: &[String],
     columns: u16,
     rows: u16,
     want_tty: bool,
+    cwd: Option<&std::path::Path>,
 ) {
     use std::os::unix::process::CommandExt;
 
@@ -121,6 +126,9 @@ fn spawn_episode(
 
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     if own_group {
         cmd.process_group(0);
     }
@@ -277,7 +285,7 @@ pub fn execute_binding(
 
     if engine.is_daemon && !is_silent {
         // 【P-episode I1】原 status() 阻塞 → spawn + 登记；收尾在主循环 ingest 阶段。
-        spawn_episode(engine, origin, full_cmd_args, columns, rows, false);
+        spawn_episode(engine, origin, full_cmd_args, columns, rows, false, None);
         return;
     }
 
@@ -299,6 +307,6 @@ pub fn execute_binding(
         drain_terminal_events();
     } else {
         // 【P-episode I1/I2】前台：挂起 TUI + 建组 + 移交终端 + 登记，立即返回。
-        spawn_episode(engine, origin, full_cmd_args, columns, rows, true);
+        spawn_episode(engine, origin, full_cmd_args, columns, rows, true, None);
     }
 }
