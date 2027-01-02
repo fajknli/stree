@@ -2,30 +2,69 @@
 
 use crate::protocol::Dataset;
 use crate::tree::TreeNode;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// 【P12b】per-client_key 数据分区（脚本私有缓存，设计评审 §3.3）：
-/// 首次 `stree update --sink <key>` 写入某树时，以该树当前全局内容播种（数据 + 展开态克隆），
-/// 此后与全局独立演化 —— reload/全局 IPC 不碰分区（引擎 owns 全局，分区由脚本推送自愈）。
-/// 读取规则唯一收口在 Engine 的 pass 级水合（hydrate/stash_tree_partitions）：
-/// 活动端登记了 client_key 且该树存在其分区 → 分区换入 TreeState，pass 尾换回；
-/// 无分区端逐位走全局，渲染/导航/状态栏代码零改动。
-///
-/// 【展开态与搜索词】阶段 1 两者都按数据面存放（蓝本一份、每个分区一份），随水合一起换入
-/// 换出；写入只经动词代数（engine/write.rs 的 apply_expand / apply_search），按事件 origin 端
-/// 定位到所属数据面。设计文档裁定它们属于交互面（D1），搬到每端的投影状态是阶段 2 的工作。
+/// 数据面（一代）：dataset + 由它建出的树。蓝本与每个 client_key 的分区各持一份，
+/// 按 Rc 共享（设计文档 §4 代际化）：某端解析所依据的数据 = 它 client_key 的分区（有则用之），
+/// 否则蓝本的当前代。换代 = 换入新的 Rc，不做任何字段搬运，所以不需要 pass 级水合。
 #[derive(Debug)]
-pub struct TreePartition {
+pub struct TreeData {
     pub dataset: Dataset,
     pub root_tree: Vec<TreeNode>,
+}
+
+impl TreeData {
+    /// 由数据集建出一代数据面（root_tree 与 dataset 同源）。
+    pub fn build(dataset: Dataset) -> Self {
+        let root_tree = crate::tree::build_tree(&dataset);
+        Self { dataset, root_tree }
+    }
+}
+
+/// 【阶段 2-1 / D1】一棵树在某个端上的交互面投影。
+/// 展开态与搜索词是输入（属观看者：一个端折叠的节点，另一个端未必该折叠，§3.3）；
+/// visible_ids / visible_depths 是派生缓存（设计文档 §2.4：数据 × 展开态 × 搜索词，
+/// 写入时重建，永不独立演化）。蓝本 TreeState 与分区 TreePartition 都不再持有这四项。
+#[derive(Debug, Default, Clone)]
+pub struct TreeProjection {
     pub expanded_ids: HashSet<String>,
-    /// 本分区的搜索词；None 或空串 = 无搜索。
+    /// 本端的搜索词；None 或空串 = 无搜索。
     pub search_query: Option<String>,
     pub visible_ids: Vec<String>,
     pub visible_depths: Vec<usize>,
 }
 
-/// 可见集的派生规则（设计文档 §2.4）：数据 × 展开态 × 搜索词。蓝本与分区共用这一份实现。
+fn collect_visible(
+    node: &TreeNode,
+    expanded_ids: &HashSet<String>,
+    visible_ids: &mut Vec<String>,
+    visible_depths: &mut Vec<usize>,
+) {
+    visible_ids.push(node.entity.id.clone());
+    visible_depths.push(node.depth);
+    if expanded_ids.contains(&node.entity.id) {
+        for child in &node.children {
+            collect_visible(child, expanded_ids, visible_ids, visible_depths);
+        }
+    }
+}
+
+fn collect_matched(
+    node: &TreeNode,
+    matched: &HashSet<String>,
+    visible_ids: &mut Vec<String>,
+    visible_depths: &mut Vec<usize>,
+) {
+    if matched.contains(&node.entity.id) {
+        visible_ids.push(node.entity.id.clone());
+        visible_depths.push(node.depth);
+    }
+    for child in &node.children {
+        collect_matched(child, matched, visible_ids, visible_depths);
+    }
+}
+
+/// 可见集的派生规则（设计文档 §2.4）：数据 × 展开态 × 搜索词。
 /// 有搜索词 = 只列匹配项（不看展开态）；否则按展开态裁剪。
 fn collect_visible_set(
     dataset: &Dataset,
@@ -41,12 +80,12 @@ fn collect_visible_set(
     if let Some(query) = search_query.filter(|q| !q.is_empty()) {
         let matched = crate::search::match_entities(&dataset.entities, query, search_scope);
         for root in root_tree {
-            TreeState::collect_matched(root, &matched, visible_ids, visible_depths);
+            collect_matched(root, &matched, visible_ids, visible_depths);
         }
         return;
     }
     for root in root_tree {
-        TreeState::collect_visible(root, expanded_ids, visible_ids, visible_depths);
+        collect_visible(root, expanded_ids, visible_ids, visible_depths);
     }
 }
 
@@ -55,30 +94,14 @@ fn node_has_children(root_tree: &[TreeNode], id: &str) -> bool {
     crate::tree::find_node_in_roots(root_tree, id).is_some_and(|n| !n.children.is_empty())
 }
 
-/// 切换一个 id 的展开态。
-fn toggle_expanded_id(expanded_ids: &mut HashSet<String>, id: &str) {
-    if expanded_ids.contains(id) {
-        expanded_ids.remove(id);
-    } else {
-        expanded_ids.insert(id.to_string());
-    }
-}
-
-/// 展开态的保持性重校验（E2 / E3 的展开半边）：剔除数据面里已不存在的 id。
-/// 返回是否剔除过（调用方据此决定是否重建可见集）。
-fn retain_existing_expanded(dataset: &Dataset, expanded_ids: &mut HashSet<String>) -> bool {
-    let before = expanded_ids.len();
-    expanded_ids.retain(|id| dataset.entity_map.contains_key(id));
-    expanded_ids.len() != before
-}
-
-impl TreePartition {
-    /// 分区可见集重建（与蓝本同一条派生规则）。搜索范围 search_scope 属配置面，只存在
-    /// 蓝本 TreeState 上，由调用方传入。
-    pub fn rebuild_visible_ids(&mut self, search_scope: &str) {
+impl TreeProjection {
+    /// 派生缓存重建：按该端此刻的数据面（dataset / root_tree）与本端的展开态、搜索词。
+    /// search_scope 属配置面（蓝本 TreeState 常驻），由调用方传入。
+    /// 任何一项输入变化（展开切换、搜索写入、数据换代、端的数据面切换）之后都必须调用。
+    pub fn rebuild(&mut self, dataset: &Dataset, root_tree: &[TreeNode], search_scope: &str) {
         collect_visible_set(
-            &self.dataset,
-            &self.root_tree,
+            dataset,
+            root_tree,
             &self.expanded_ids,
             self.search_query.as_deref(),
             search_scope,
@@ -87,147 +110,49 @@ impl TreePartition {
         );
     }
 
-    /// 与 TreeState::toggle_expanded 同契约：只动展开态 + 重建可见集，不碰选中；
-    /// 返回是否实际发生了切换（无子节点 = false）。
-    pub fn toggle_expanded(&mut self, id: &str, search_scope: &str) -> bool {
-        if !node_has_children(&self.root_tree, id) {
+    /// 全折叠、无搜索的规范投影：只列根节点。蓝本种子没有观看者，其行号按这份规范视图解析。
+    pub fn canonical(dataset: &Dataset, root_tree: &[TreeNode]) -> Self {
+        let mut proj = Self::default();
+        proj.rebuild(dataset, root_tree, "");
+        proj
+    }
+
+    /// E1：切换一个 id 的展开态（无子节点 = 无操作，返回 false）。调用方随后须 rebuild。
+    pub fn toggle_expanded(&mut self, root_tree: &[TreeNode], id: &str) -> bool {
+        if !node_has_children(root_tree, id) {
             return false;
         }
-        toggle_expanded_id(&mut self.expanded_ids, id);
-        self.rebuild_visible_ids(search_scope);
+        if !self.expanded_ids.remove(id) {
+            self.expanded_ids.insert(id.to_string());
+        }
         true
     }
 
-    /// 展开态的保持性重校验（E3 的展开半边）：剔除数据面里已不存在的 id。
-    /// 返回是否剔除过（调用方据此决定是否重建可见集）。
-    pub fn retain_existing_expanded(&mut self) -> bool {
-        retain_existing_expanded(&self.dataset, &mut self.expanded_ids)
+    /// 展开态的保持性重校验（E2 / E3）：剔除数据面里已不存在的 id。
+    /// 返回是否剔除过。调用方随后须 rebuild（数据换代本身就需要重建）。
+    pub fn retain_existing_expanded(&mut self, dataset: &Dataset) -> bool {
+        let before = self.expanded_ids.len();
+        self.expanded_ids
+            .retain(|id| dataset.entity_map.contains_key(id));
+        self.expanded_ids.len() != before
     }
 
-    /// 【P8】resolve_selection 的分区形态：对分区数据集按同一契约解析（Bug #12 契约不变）：
-    /// id 在分区数据集 → 选中该 id（可见跟行 / 不可见 idx 原地）；不在 → 回退可见项。
-    pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
-        if self.dataset.entity_map.contains_key(id) {
-            let idx = self
-                .visible_ids
-                .iter()
-                .position(|v| v == id)
-                .unwrap_or(cur_idx);
-            (Some(id.to_string()), idx)
-        } else {
-            let new_len = self.visible_ids.len();
-            let idx = if cur_idx >= new_len && new_len > 0 {
-                new_len - 1
-            } else {
-                cur_idx
-            };
-            (self.visible_ids.get(idx).cloned(), idx)
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct TreeState {
-    pub dataset: Dataset,
-    pub root_tree: Vec<TreeNode>,
-    pub selected_id: Option<String>,
-    pub expanded_ids: HashSet<String>,
-    /// 【P12b】client_key → 数据分区。写入面：handle_tree_partition_update（IPC --sink）；
-    /// 读取面：Engine::hydrate_tree_partitions 按 active_sink 的 client_key 换入。
-    /// 分区生命周期 = daemon 进程内（重连同 key 直接着上；daemon 退出即清，§7.2）。
-    pub sink_partitions: HashMap<String, TreePartition>,
-    pub markable: bool,
-    pub visible_ids: Vec<String>,
-    pub visible_depths: Vec<usize>,
-    pub selected_idx: usize,
-    pub source_cmd: Option<String>,
-    pub shell: bool,
-    pub relations_path: Option<String>,
-    pub click_to_fire: bool,          // click: 前缀
-    pub focus_to_fire: bool,          // focus: 前缀
-    pub search_query: Option<String>, // 搜索状态
-    pub h_scroll: usize,
-    // 【S6】v_scroll 已迁 Engine.sink_view_states（每投影视图状态）；渲染只读，回写收口
-    // 在 recalc_tree_scroll / scroll_half_page（均走当前活动投影的 context）。
-    pub title_override: Option<String>, // 动态边框标题
-    pub no_hover: bool,                 // 免疫鼠标悬停夺焦
-    pub no_focus: bool,                 // 【新增】完全不可聚焦
-    pub search_scope: String,
-    pub keymap: String,
-}
-
-impl TreeState {
-    /// 【P12b】以当前全局内容播种新分区（首次 `--sink <key>` 写入该树时调用）：
-    /// 数据集深拷贝 + 树重建（不克隆 TreeNode，build_tree 同款重建）+ 展开态克隆。
-    /// 播种后分区展开独立演化（§3.3：A 折叠的节点 B 未必该折叠）。
-    /// 搜索词不随播种克隆：新分区从无搜索开始（蓝本上正在生效的搜索是别的观看者的交互态）。
-    pub fn seed_partition(&self) -> TreePartition {
-        let mut part = TreePartition {
-            dataset: self.dataset.clone(),
-            root_tree: Vec::new(),
-            expanded_ids: self.expanded_ids.clone(),
-            search_query: None,
-            visible_ids: Vec::new(),
-            visible_depths: Vec::new(),
-        };
-        part.root_tree = crate::tree::build_tree(&part.dataset);
-        part.rebuild_visible_ids(&self.search_scope);
-        part
+    /// 本数据面的首项（无可见项 = 空选）。
+    pub fn first_visible(&self) -> Option<String> {
+        self.visible_ids.first().cloned()
     }
 
-    pub fn rebuild_visible_ids(&mut self) {
-        collect_visible_set(
-            &self.dataset,
-            &self.root_tree,
-            &self.expanded_ids,
-            self.search_query.as_deref(),
-            &self.search_scope,
-            &mut self.visible_ids,
-            &mut self.visible_depths,
-        );
-    }
-
-    fn collect_visible(
-        node: &TreeNode,
-        expanded_ids: &HashSet<String>,
-        visible_ids: &mut Vec<String>,
-        visible_depths: &mut Vec<usize>,
-    ) {
-        visible_ids.push(node.entity.id.clone());
-        visible_depths.push(node.depth);
-        if expanded_ids.contains(&node.entity.id) {
-            for child in &node.children {
-                Self::collect_visible(child, expanded_ids, visible_ids, visible_depths);
-            }
-        }
-    }
-
-    fn collect_matched(
-        node: &TreeNode,
-        matched: &std::collections::HashSet<String>,
-        visible_ids: &mut Vec<String>,
-        visible_depths: &mut Vec<usize>,
-    ) {
-        if matched.contains(&node.entity.id) {
-            visible_ids.push(node.entity.id.clone());
-            visible_depths.push(node.depth);
-        }
-        for child in &node.children {
-            Self::collect_matched(child, matched, visible_ids, visible_depths);
-        }
-    }
-
-    pub fn get_selected_entity(&self) -> Option<&crate::protocol::Entity> {
-        let id = self.selected_id.as_ref()?;
-        self.dataset.entity_map.get(id)
-    }
-
-    /// 【P8】选中解析纯函数（select_id 的无副作用形态，Bug #12 契约单一事实源）：
-    /// - id 在数据集中：选中该 id；可见则 idx 跟到它的行，不可见（被折叠）则 idx 原地不动（防视图跳动）；
+    /// 【P8】选中解析（Bug #12 契约的单一事实源）：
+    /// - id 在数据集中：选中该 id；可见则 idx 跟到它的行，不可见（被折叠 / 被过滤）则 idx 原地不动（防视图跳动）；
     /// - id 不在数据集中（数据集更新丢失）：尽量保持原地索引，回退到当前可见项。
-    /// 返回 (新选中 id, 新 idx)。Engine 层 per-sink 导航与全局 select_id 共用本契约。
-    pub fn resolve_selection(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
-        if self.dataset.entity_map.contains_key(id) {
+    /// `contains` = 该端数据面的成员判定（蓝本或其分区）。
+    pub fn resolve_selection(
+        &self,
+        contains: impl Fn(&str) -> bool,
+        id: &str,
+        cur_idx: usize,
+    ) -> (Option<String>, usize) {
+        if contains(id) {
             let idx = self
                 .visible_ids
                 .iter()
@@ -245,32 +170,37 @@ impl TreeState {
             (self.visible_ids.get(idx).cloned(), idx)
         }
     }
+}
 
-    pub fn select_id(&mut self, id: &str) {
-        let cur_idx = self.selected_idx;
-        let (new_id, new_idx) = self.resolve_selection(id, cur_idx);
-        self.selected_id = new_id;
-        self.selected_idx = new_idx;
-    }
-
-    /// 【P8】toggle_expand 的展开/收起半边：只动 expanded_ids + 重建可见集，
-    /// 不碰选中（选中随投影，由 Engine 层按本端覆盖解析）。返回是否实际发生了切换
-    /// （无子节点 = false，调用方据此保持旧的无操作语义）。
-    /// 唯一的调用方是动词代数 apply_expand（engine/write.rs）。
-    pub fn toggle_expanded(&mut self, id: &str) -> bool {
-        if !node_has_children(&self.root_tree, id) {
-            return false;
-        }
-        toggle_expanded_id(&mut self.expanded_ids, id);
-        self.rebuild_visible_ids();
-        true
-    }
-
-    /// 展开态的保持性重校验（E2 的展开半边）：剔除数据面里已不存在的 id。
-    /// 返回是否剔除过（调用方据此决定是否重建可见集）。
-    pub fn retain_existing_expanded(&mut self) -> bool {
-        retain_existing_expanded(&self.dataset, &mut self.expanded_ids)
-    }
+/// 蓝本：数据面当前代 + 各 client_key 分区的当前代 + 配置面 + 种子。
+#[derive(Debug)]
+pub struct TreeState {
+    /// 蓝本数据面的当前代（全局帧 / reload 换代时替换整个 Rc）。
+    pub data: std::rc::Rc<TreeData>,
+    /// 【P12b】client_key → 该分区的当前代。首次 `stree update --sink <key>` 写入某树时以蓝本
+    /// 当前代播种（Rc 克隆），此后与蓝本独立演化 —— reload/全局 IPC 不碰分区。
+    /// 分区生命周期 = daemon 进程内（重连同 key 直接着上；daemon 退出即清，§7.2）。
+    pub partitions: std::collections::HashMap<String, std::rc::Rc<TreeData>>,
+    /// 蓝本种子（R8）：operator 的全局选中意图落在这里，是新端选中覆盖层的初值来源。
+    /// 【I1 编译级】写入只经 engine::write（Protected）。
+    pub selected_id: crate::app::engine::write::Protected<Option<String>>,
+    /// 种子的行号：按规范视图（全折叠、无搜索，只列根节点）解析的行；种子 id 不可见时原地不动。
+    pub selected_idx: crate::app::engine::write::Protected<usize>,
+    pub markable: bool,
+    pub source_cmd: Option<String>,
+    pub shell: bool,
+    pub relations_path: Option<String>,
+    pub click_to_fire: bool,          // click: 前缀
+    pub focus_to_fire: bool,          // focus: 前缀
+    pub h_scroll: usize,
+    // 【S6】v_scroll 已迁每端投影态（ProjectionViewState.tree_v_scroll）；渲染只读，写入只走
+    // ScrollIntent（动词代数）与选中跟随滚动的派生步骤（write.rs follow_selection）。
+    // 【阶段 2-1】展开态 / 搜索词 / 可见集已迁 TreeProjection（每端交互面）。
+    pub title_override: Option<String>, // 动态边框标题
+    pub no_hover: bool,                 // 免疫鼠标悬停夺焦
+    pub no_focus: bool,                 // 【新增】完全不可聚焦
+    pub search_scope: String,
+    pub keymap: String,
 }
 
 #[cfg(test)]
@@ -278,65 +208,83 @@ mod tests {
     use super::*;
     use crate::protocol::{Dataset, Entity};
 
-    fn create_test_tree() -> TreeState {
-        let mut dataset = Dataset::new();
-        dataset.entities.push(Entity {
-            id: "U-01".into(),
-            display: "Root".into(),
-            path: "/root.md".into(),
-            tags: "live".into(),
-        });
-        dataset
-            .entity_map
-            .insert("U-01".into(), dataset.entities[0].clone());
-
-        let root_tree = vec![TreeNode::new(dataset.entities[0].clone(), 0)];
-
-        let mut state = TreeState {
-            dataset,
-            markable: true,
-            root_tree,
-            selected_id: None,
-            expanded_ids: HashSet::new(),
-            sink_partitions: HashMap::new(),
-            visible_ids: vec!["U-01".into()],
-            visible_depths: vec![0],
-            selected_idx: 0,
-            source_cmd: None,
-            shell: false,
-            relations_path: None,
-            click_to_fire: false,
-            focus_to_fire: false,
-            search_query: None,
-            h_scroll: 0,
-            title_override: None,
-            no_hover: false,
-            no_focus: false,
-            search_scope: "all".to_string(),
-            keymap: "default".to_string(), // 【修复】补上测试用例的初始化
-        };
-        state.select_id("U-01");
-        state
+    fn dataset_of(ids: &[&str]) -> Dataset {
+        let mut ds = Dataset::new();
+        for id in ids {
+            let e = Entity {
+                id: id.to_string(),
+                display: id.to_string(),
+                path: format!("/{}.md", id),
+                tags: String::new(),
+            };
+            ds.entities.push(e.clone());
+            ds.entity_map.insert(e.id.clone(), e);
+        }
+        ds
     }
 
     #[test]
-    fn test_select_id_invisible_keeps_logical_selection() {
-        let mut state = create_test_tree();
-        state.visible_ids.clear();
-        state.visible_ids.push("U-02".into());
-        state.select_id("U-01");
-        // 【契约更新】对齐 select_id 的 Bug #12 修复注释：节点存在但被折叠不可见时，
-        // 逻辑选中保持在该节点本身（selected_id = "U-01"），selected_idx 不动（防视图跳动），
-        // 不再回退到当前可见项（旧断言期待 Some("U-02")，是修复前的行为）。
-        assert_eq!(state.selected_idx, 0);
-        assert_eq!(state.selected_id, Some("U-01".into()));
+    fn resolve_selection_keeps_the_logical_selection_when_the_node_is_collapsed() {
+        let ds = dataset_of(&["U-01", "U-02"]);
+        // 端上的可见集被人为改成只列 U-02（等价于 U-01 被折叠 / 过滤）
+        let mut proj = TreeProjection::default();
+        proj.visible_ids = vec!["U-02".into()];
+        let contains = |id: &str| ds.entity_map.contains_key(id);
+        // 【契约】对齐 Bug #12 修复注释：节点存在但不可见时，逻辑选中保持在该节点本身
+        // （selected_id = "U-01"），idx 不动（防视图跳动），不再回退到当前可见项。
+        assert_eq!(
+            proj.resolve_selection(contains, "U-01", 0),
+            (Some("U-01".into()), 0)
+        );
+        assert_eq!(proj.resolve_selection(contains, "U-01", 3), (Some("U-01".into()), 3));
+        // 可见：idx 跟到所在行
+        assert_eq!(
+            proj.resolve_selection(contains, "U-02", 0),
+            (Some("U-02".into()), 0)
+        );
     }
 
     #[test]
-    fn test_select_id_nonexistent() {
-        let mut state = create_test_tree();
-        state.select_id("NONEXISTENT");
-        assert_eq!(state.selected_idx, 0);
-        assert_eq!(state.selected_id, Some("U-01".into()));
+    fn resolve_selection_falls_back_to_the_row_for_a_missing_id() {
+        let ds = dataset_of(&["U-01", "U-02"]);
+        let mut proj = TreeProjection::default();
+        proj.visible_ids = vec!["U-01".into(), "U-02".into()];
+        let contains = |id: &str| ds.entity_map.contains_key(id);
+        assert_eq!(
+            proj.resolve_selection(contains, "NONEXISTENT", 0),
+            (Some("U-01".into()), 0)
+        );
+        // 原地索引越界 → 钳到末行
+        assert_eq!(
+            proj.resolve_selection(contains, "NONEXISTENT", 9),
+            (Some("U-02".into()), 1)
+        );
+    }
+
+    #[test]
+    fn canonical_projection_lists_roots_only_and_full_rebuild_follows_expand_state() {
+        let mut ds = dataset_of(&["P", "C"]);
+        ds.relations = vec![crate::protocol::Relation {
+            parent_id: "P".into(),
+            child_id: "C".into(),
+        }];
+        ds.child_index = crate::protocol::build_child_index(&ds.relations);
+        let roots = crate::tree::build_tree(&ds);
+        let canonical = TreeProjection::canonical(&ds, &roots);
+        assert_eq!(canonical.visible_ids, vec!["P".to_string()]);
+
+        let mut proj = TreeProjection::default();
+        proj.rebuild(&ds, &roots, "all");
+        assert_eq!(proj.visible_ids, vec!["P".to_string()]);
+        assert!(proj.toggle_expanded(&roots, "P"));
+        assert!(!proj.toggle_expanded(&roots, "C"), "叶子节点 = 无操作");
+        proj.rebuild(&ds, &roots, "all");
+        assert_eq!(proj.visible_ids, vec!["P".to_string(), "C".to_string()]);
+        assert_eq!(proj.visible_depths, vec![0, 1]);
+
+        // 搜索只列匹配项，不看展开态
+        proj.search_query = Some("c".into());
+        proj.rebuild(&ds, &roots, "all");
+        assert_eq!(proj.visible_ids, vec!["C".to_string()]);
     }
 }
