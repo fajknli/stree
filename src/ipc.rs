@@ -13,9 +13,14 @@
 //   sink=ck        client_key（分区路由；缺省 = 全局）
 //   select=id      数据落地后立即应用的选中项（同帧原子）
 //   title=xxx      同帧应用的树标题
+//   cwd=path       【P-fg-exec】@exec 子进程的工作目录（CLI --cwd；值不得含 '|'）
 //   规则：未知键忽略；重复键后者生效；值可含 '='（按第一个 '=' 切分）；
 //   值不得含 '|' —— 唯一生产者是本文件的 encode_meta，出口处拒绝。
 //   meta_len = 0 即无 meta。
+//
+// 【P-fg-exec】应答三态（IpcReply）：Ack = 已应用（写 OK 后断开）；Reject = 引擎侧拒绝
+// （写 "ERROR: …" 后断开）；Park = 已受理、回执延后到 episode 结束（连接保留并标记
+// parked，停止切帧；请求方死亡 = 该连接 EOF ⇒ 撤销 episode，I2 三一）。
 
 use crate::{log_error, log_warn};
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -41,6 +46,34 @@ pub struct FrameMeta {
     pub stream: Option<String>, // 【B方案新增】若为 "1"，表示流式持续推送，引擎不清零滚动且保持连接
     /// 【Pixels】"WxH"：data 是 base64(RGBA)，引擎解码后光栅化。缺省 = 纯文本。
     pub pixels: Option<String>,
+    /// 【P-fg-exec】@exec 子进程的工作目录（CLI `--cwd`）。只对 `@exec` 有意义。
+    pub cwd: Option<String>,
+}
+
+/// 【P-fg-exec】帧处理方（handler）的应答。见文件头「应答三态」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcReply {
+    /// 已应用：写 `OK` 后断开（stree update / @ping 等一次性帧的既有契约）
+    Ack,
+    /// 引擎侧拒绝：写 `ERROR: <msg>` 后断开，CLI 退出码 4
+    Reject(String),
+    /// 已受理、回执延后：连接保留并标记 parked，episode 结束时由 `finish_parked` 写 `OK`
+    Park,
+}
+
+/// 【P-fg-exec】`@exec` 的 data 解析：NUL 分隔 argv，execvp 口径零 quoting。
+/// 只弹掉**末尾那一个**空串（`printf '%s\0'` 的尾随 NUL），中间的空参数原样保留
+/// （空参数是合法 argv）；不以 NUL 结尾也接受。
+/// 返回 None = 没有可执行的东西：切完为空，或程序名（argv[0]）为空串。
+pub fn parse_exec_argv(data: &str) -> Option<Vec<String>> {
+    let mut argv: Vec<String> = data.split('\0').map(str::to_string).collect();
+    if argv.last().map(String::is_empty) == Some(true) {
+        argv.pop();
+    }
+    match argv.first() {
+        Some(prog) if !prog.is_empty() => Some(argv),
+        _ => None,
+    }
 }
 
 impl FrameMeta {
@@ -82,6 +115,7 @@ pub fn parse_meta(s: &str) -> FrameMeta {
                 "title" => meta.title = Some(v.to_string()),
                 "stream" => meta.stream = Some(v.to_string()), // 【B方案新增】
                 "pixels" => meta.pixels = Some(v.to_string()), // 【Pixels】"WxH"
+                "cwd" => meta.cwd = Some(v.to_string()), // 【P-fg-exec】@exec 工作目录
                 _ => {}
             }
         }
@@ -130,6 +164,31 @@ pub fn encode_meta(
         return Err(format!("meta 总长越界（≤{META_MAX_SIZE} 字节）"));
     }
     Ok(meta)
+}
+
+/// 【P-fg-exec】把 `--cwd` 追加进 meta 串。照 pixels 先例在 encode_meta 之后追加，
+/// 不改 encode_meta 签名（十来处测试调用不必动）。与 pixels 不同的是：cwd 是**用户给的**，
+/// 「引擎自造整数不含 '|'」的前提不成立 ⇒ 含 '|' 必须在此拒绝（fail-loud，与 --sink 同款）。
+/// 追加后复查总长：越界的帧会被 slice_frame 当坏头整帧拒收，不如在 CLI 侧说清楚。
+pub fn append_cwd_meta(meta: &str, cwd: Option<&str>) -> Result<String, String> {
+    let Some(cwd) = cwd else {
+        return Ok(meta.to_string());
+    };
+    if cwd.is_empty() {
+        return Err("--cwd 不能为空".into());
+    }
+    if cwd.contains('|') {
+        return Err("--cwd 值含 '|'，无法编码".into());
+    }
+    let joined = if meta.is_empty() {
+        format!("cwd={cwd}")
+    } else {
+        format!("{meta}|cwd={cwd}")
+    };
+    if joined.len() > META_MAX_SIZE {
+        return Err(format!("meta 总长越界（≤{META_MAX_SIZE} 字节）"));
+    }
+    Ok(joined)
 }
 
 /// 帧编码：16 字节头 + target + data + meta（run_ctrl_command / send_frame 共用）。
@@ -268,6 +327,8 @@ fn slice_frame(acc: &[u8], at: usize) -> Result<Option<(IpcFrame, usize)>, ()> {
 struct IpcConn {
     stream: UnixStream,
     acc: Vec<u8>,
+    /// 【P-fg-exec】已受理 @exec、回执延后：停止切帧，只探测连接存活性（EOF = 请求方死亡）
+    parked: bool,
 }
 
 pub struct IpcServer {
@@ -300,14 +361,16 @@ impl IpcServer {
     }
 
     /// 【B-fix】每 tick：收新连接 → 逐连接非阻塞 drain → 增量切帧 → 合并应用。
-    /// handler 返回 true = 一次性帧（回 OK 后断开）；false = 流式帧（保持连接）。
+    /// handler 返回 IpcReply：Ack = 一次性帧（回 OK 后断开）；Park = 【P-fg-exec】已受理、
+    /// 回执延后（连接标记 parked 并停止切帧）；流式帧的返回值按既有契约丢弃。
+    /// 返回 true = 本 tick 有 parked 连接观察到 EOF（请求方死亡 ⇒ 调用方须撤销 episode，I2）。
     /// 两个原病灶在此根治：
     ///   ① 半包失步：不再对 socket 调 read_exact，改 acc + slice_frame；
     ///   ② 无合并：本 tick 把 socket 读干，流帧按 target 只留最后一帧（latest-wins），
     ///      producer 快于渲染也不再堆积延迟。
-    pub fn try_accept_and_poll<F>(&mut self, mut handler: F)
+    pub fn try_accept_and_poll<F>(&mut self, mut handler: F) -> bool
     where
-        F: FnMut(&IpcFrame) -> bool,
+        F: FnMut(&IpcFrame) -> IpcReply,
     {
         // 1. 收新连接（listener 非阻塞）
         loop {
@@ -324,6 +387,7 @@ impl IpcServer {
                     self.conns.push(IpcConn {
                         stream,
                         acc: Vec::new(),
+                        parked: false,
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -334,18 +398,85 @@ impl IpcServer {
             }
         }
 
-        // 2. 逐连接 drain + 切帧 + 应用
-        self.conns.retain_mut(|conn| pump_conn(conn, &mut handler));
+        // 2. 逐连接 drain + 切帧 + 应用（不用 retain_mut：要回收「parked 连接死亡」这个事件）
+        let mut parked_died = false;
+        let mut i = 0;
+        while i < self.conns.len() {
+            match pump_conn(&mut self.conns[i], &mut handler) {
+                ConnOutcome::Keep => i += 1,
+                ConnOutcome::Drop => {
+                    self.conns.remove(i);
+                }
+                ConnOutcome::ParkedDied => {
+                    self.conns.remove(i);
+                    parked_died = true;
+                }
+            }
+        }
+        parked_died
+    }
+
+    /// 【P-fg-exec】episode 结束时给所有 parked 连接写回执并关闭。
+    /// 返回 true = 确有 parked 请求方（它活着、马上会推更聪明的帧 ⇒ 引擎不再刷新，I6）。
+    pub fn finish_parked(&mut self) -> bool {
+        finish_parked_conns(&mut self.conns)
     }
 }
 
+/// 【P-fg-exec】`finish_parked` 的自由函数形态（可单测）。
+/// 写 `OK` 后 shutdown 并移除连接；写失败（请求方恰好刚死）同样移除。
+fn finish_parked_conns(conns: &mut Vec<IpcConn>) -> bool {
+    let mut had = false;
+    conns.retain_mut(|conn| {
+        if !conn.parked {
+            return true;
+        }
+        had = true;
+        let _ = conn.stream.write_all(b"OK");
+        let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+        false
+    });
+    had
+}
+
+/// 【P-fg-exec】`pump_conn` 的结果：保留 / 移除 / parked 连接观察到 EOF。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnOutcome {
+    Keep,
+    Drop,
+    ParkedDied,
+}
+
 /// 【B-fix】单连接一 tick 的处理：非阻塞 drain → 增量切帧 → 应用。
-/// 返回 false = 该连接应从池中移除（EOF / 错误 / 坏头 / 一次性完成 / 洪泛）。
+/// 返回值决定该连接去留：Drop = 移除（EOF / 错误 / 坏头 / 一次性完成 / 洪泛）；
+/// ParkedDied = 【P-fg-exec】parked 连接观察到 EOF（请求方死亡）。
 /// 抽成自由函数是为了可单测（UnixStream::pair 直接喂字节，不用起真 server）。
-fn pump_conn<F>(conn: &mut IpcConn, handler: &mut F) -> bool
+fn pump_conn<F>(conn: &mut IpcConn, handler: &mut F) -> ConnOutcome
 where
-    F: FnMut(&IpcFrame) -> bool,
+    F: FnMut(&IpcFrame) -> IpcReply,
 {
+    // 0. 【P-fg-exec】parked 连接：只探测存活性。请求方（CLI）在 read_to_end 上等待，
+    //    不会再发字节；意外到达的字节丢弃（协议上不存在后续帧）。
+    //    Ok(0) = EOF = 请求方死亡 ⇒ 调用方撤销 episode（I2：请求存活 == 连接存活 == episode 存活）。
+    if conn.parked {
+        let mut scratch = [0u8; 512];
+        let mut budget = 0usize;
+        loop {
+            match conn.stream.read(&mut scratch) {
+                Ok(0) => return ConnOutcome::ParkedDied,
+                Ok(n) => {
+                    budget += n; // 意外字节：丢弃，继续探测（同样受每 tick 读预算约束）
+                    if budget >= IPC_READ_BUDGET {
+                        return ConnOutcome::Keep;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return ConnOutcome::Keep,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return ConnOutcome::ParkedDied,
+            }
+        }
+    }
+
     // 1. 非阻塞读干（带预算）：字节只进 acc，绝不丢
     let mut died = false;
     let mut budget = 0usize;
@@ -375,6 +506,7 @@ where
     // 2. 增量切帧：流帧按 target 合并（latest-wins），非流帧按序立即应用（命令不可吞）
     let mut consumed = 0usize;
     let mut close = false;
+    let mut parked = false;
     let mut bad = false;
     let mut latest: std::collections::HashMap<String, IpcFrame> = std::collections::HashMap::new();
     loop {
@@ -383,10 +515,26 @@ where
                 consumed = next;
                 if frame.meta.stream.as_deref() == Some("1") {
                     latest.insert(frame.target.clone(), frame);
-                } else if handler(&frame) {
-                    // 一次性契约不变：回 OK 后断开（stree update / @ping 逐位照旧）
-                    let _ = conn.stream.write_all(b"OK");
-                    close = true;
+                } else {
+                    match handler(&frame) {
+                        IpcReply::Ack => {
+                            // 一次性契约不变：回 OK 后断开（stree update / @ping 逐位照旧）
+                            let _ = conn.stream.write_all(b"OK");
+                            close = true;
+                        }
+                        IpcReply::Reject(msg) => {
+                            // 【P-fg-exec】引擎侧拒绝：带原因回 ERROR 后断开（CLI 退出码 4）
+                            let _ = conn.stream.write_all(format!("ERROR: {msg}").as_bytes());
+                            close = true;
+                        }
+                        IpcReply::Park => {
+                            // 【P-fg-exec】回执延后：停止切帧（后续帧不得越过 Park 被应用），
+                            // 连接保留；本 tick 已读到的多余字节留在 acc 也不再解释。
+                            conn.parked = true;
+                            parked = true;
+                            break;
+                        }
+                    }
                 }
             }
             Ok(None) => break, // 半包：留 acc 等下 tick
@@ -400,17 +548,24 @@ where
     // 【调优】只量未消费的半包尾巴：完整帧已合并释放，爆发型合法 producer 不再被误杀
     if conn.acc.len() > IPC_ACC_MAX {
         log_warn!("IPC 累积超限（畸形半包），断开该连接");
-        return false;
+        return ConnOutcome::Drop;
     }
     for (_, frame) in latest {
-        let _ = handler(&frame);
+        let _ = handler(&frame); // 流式帧：返回值按既有契约丢弃（@exec 对 stream=1 只 Reject 不 Park）
     }
 
     if bad {
         let _ = conn.stream.write_all(b"ERROR: Invalid header");
-        return false;
+        return ConnOutcome::Drop;
     }
-    !died && !close
+    if parked {
+        return ConnOutcome::Keep;
+    }
+    if died || close {
+        ConnOutcome::Drop
+    } else {
+        ConnOutcome::Keep
+    }
 }
 
 pub fn run_ctrl_command(
@@ -422,6 +577,7 @@ pub fn run_ctrl_command(
     follow: bool,
     pixels: Option<&str>,
     nul: bool,
+    cwd: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if target.is_empty() {
         eprintln!("[stree-ctl] Usage: stree update <target_window> [--sink <client_key>] [--after-select <id>] [--after-title <title>]");
@@ -568,7 +724,9 @@ pub fn run_ctrl_command(
     }
 
     // meta 编码：任一参数非法 → 报错退出（不发出残帧）
-    let meta = match encode_meta(sink, after_select, after_title, None) {
+    let meta = match encode_meta(sink, after_select, after_title, None)
+        .and_then(|m| append_cwd_meta(&m, cwd))
+    {
         Ok(m) => m,
         Err(e) => {
             eprintln!("[stree-ctl] Error: {e}");
@@ -742,6 +900,7 @@ mod tests {
         let mut conn = IpcConn {
             stream: r,
             acc: Vec::new(),
+            parked: false,
         };
 
         // 同 target 三帧 + 另一 target 一帧 → 只应用 2 帧（各 target 最后一帧）
@@ -754,9 +913,9 @@ mod tests {
         {
             let mut h = |f: &IpcFrame| {
                 seen.push(format!("{}={}", f.target, f.data));
-                false
+                IpcReply::Ack
             };
-            assert!(pump_conn(&mut conn, &mut h), "流连接应保持");
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::Keep, "流连接应保持");
         }
         seen.sort();
         assert_eq!(seen, vec!["Other=o1".to_string(), "Wave=f3".to_string()]);
@@ -768,13 +927,160 @@ mod tests {
         {
             let mut h2 = |f: &IpcFrame| {
                 seen2.push(f.data.clone());
-                true
+                IpcReply::Ack
             };
-            assert!(!pump_conn(&mut conn, &mut h2), "一次性连接应移除");
+            assert_eq!(pump_conn(&mut conn, &mut h2), ConnOutcome::Drop, "一次性连接应移除");
         }
         assert_eq!(seen2, vec!["d".to_string()]);
         let mut resp = [0u8; 2];
         w.read_exact(&mut resp).unwrap();
         assert_eq!(&resp, b"OK");
+    }
+
+    fn conn_pair() -> (UnixStream, IpcConn) {
+        let (w, r) = UnixStream::pair().unwrap();
+        r.set_nonblocking(true).unwrap();
+        (
+            w,
+            IpcConn {
+                stream: r,
+                acc: Vec::new(),
+                parked: false,
+            },
+        )
+    }
+
+    /// 【P-fg-exec】Park：连接保留、停止切帧、不写任何回执；finish_parked 写 OK 并移除。
+    #[test]
+    fn park_keeps_conn_silently_and_finish_writes_ok() {
+        let (mut w, mut conn) = conn_pair();
+        // 同一 acc 里塞两帧：第二帧不得越过 Park 被应用
+        w.write_all(&encode_frame("@exec", "nvim\0", ""))
+            .unwrap();
+        w.write_all(&encode_frame("T", "later", "")).unwrap();
+        let mut calls = 0;
+        {
+            let mut h = |_f: &IpcFrame| {
+                calls += 1;
+                IpcReply::Park
+            };
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::Keep);
+        }
+        assert_eq!(calls, 1, "Park 后必须停止切帧");
+        assert!(conn.parked, "连接应标记 parked");
+        w.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut probe = [0u8; 4];
+        assert!(w.read(&mut probe).is_err(), "Park 时不得写任何回执");
+        w.set_read_timeout(None).unwrap();
+
+        // parked 期间的空转 tick：无数据 → Keep，不调 handler
+        {
+            let mut h = |_f: &IpcFrame| IpcReply::Ack;
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::Keep);
+        }
+
+        let mut conns = vec![conn];
+        assert!(finish_parked_conns(&mut conns), "确有 parked 请求方");
+        assert!(conns.is_empty(), "写完回执即移除");
+        let mut resp = Vec::new();
+        w.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"OK");
+        let mut none: Vec<IpcConn> = Vec::new();
+        assert!(!finish_parked_conns(&mut none), "无 parked ⇒ 引擎兜底刷新");
+    }
+
+    /// 【P-fg-exec】请求方死亡（连接 EOF）必须被观察到：Park 只能由本地 try_wait 完成，
+    /// 不存在配对协议，所以存活判据就是这条连接。
+    #[test]
+    fn parked_conn_eof_is_reported_as_parked_died() {
+        let (mut w, mut conn) = conn_pair();
+        w.write_all(&encode_frame("@exec", "nvim\0", "")).unwrap();
+        {
+            let mut h = |_f: &IpcFrame| IpcReply::Park;
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::Keep);
+        }
+        drop(w); // CLI 被杀 ⇒ 内核回 EOF
+        {
+            let mut h = |_f: &IpcFrame| IpcReply::Ack;
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::ParkedDied);
+        }
+    }
+
+    /// 【P-fg-exec】Reject：带原因回 ERROR 并断开（CLI 精确比 OK ⇒ 退出码 4）。
+    #[test]
+    fn reject_writes_error_and_drops_conn() {
+        let (mut w, mut conn) = conn_pair();
+        w.write_all(&encode_frame("@exec", "x\0", "")).unwrap();
+        {
+            let mut h = |_f: &IpcFrame| IpcReply::Reject("slot busy".into());
+            assert_eq!(pump_conn(&mut conn, &mut h), ConnOutcome::Drop);
+        }
+        drop(conn); // 服务端连接对象不 drop，客户端读不到 EOF
+        let mut resp = Vec::new();
+        w.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"ERROR: slot busy");
+    }
+
+    /// 【P-fg-exec F2】argv 口径 = execvp 零 quoting：空格/单引号/换行/`$`/`;` 全部无损。
+    #[test]
+    fn exec_argv_is_verbatim() {
+        // printf '%s\0' "$@" 的形状：每个参数后面恰好一个 NUL
+        let data = "nvim\0/path/a'b c.txt\0line1\nline2\0$(rm -rf /);\0";
+        let argv = parse_exec_argv(data).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "nvim".to_string(),
+                "/path/a'b c.txt".to_string(),
+                "line1\nline2".to_string(),
+                "$(rm -rf /);".to_string(),
+            ]
+        );
+        // 中间空参数保留；不以 NUL 结尾也接受
+        assert_eq!(
+            parse_exec_argv("prog\0\0arg").unwrap(),
+            vec!["prog".to_string(), String::new(), "arg".to_string()]
+        );
+        // 只弹掉末尾那一个空串：两个尾随 NUL 留下一个空参数（中间空参不丢的同一规则）
+        assert_eq!(
+            parse_exec_argv("prog\0\0").unwrap(),
+            vec!["prog".to_string(), String::new()]
+        );
+        // 没有可执行的东西 → None
+        assert_eq!(parse_exec_argv(""), None);
+        assert_eq!(parse_exec_argv("\0"), None);
+        assert_eq!(parse_exec_argv("\0\0"), None);
+        assert_eq!(parse_exec_argv("\0ls"), None, "程序名为空串不可执行");
+    }
+
+    /// 【P-fg-exec F3】argv 走 data，不受 target 128 字节天花板约束。
+    #[test]
+    fn exec_argv_can_exceed_target_limit() {
+        let long_path = "x".repeat(300);
+        let data = format!("cat\0{long_path}\0");
+        assert!(data.len() > TARGET_MAX_SIZE);
+        let argv = parse_exec_argv(&data).unwrap();
+        assert_eq!(argv[1].len(), 300);
+        // 经帧线格式往返后仍完整
+        let f = feed(&encode_frame("@exec", &data, ""));
+        assert_eq!(parse_exec_argv(&f.data).unwrap()[1].len(), 300);
+    }
+
+    /// 【P-fg-exec F11】--cwd 进 meta：追加、拒 '|'、拒空、经 parse_meta 往返。
+    #[test]
+    fn cwd_meta_append_reject_pipe_and_roundtrip() {
+        assert_eq!(append_cwd_meta("", Some("/tmp/a b")).unwrap(), "cwd=/tmp/a b");
+        assert_eq!(
+            append_cwd_meta("sink=ck", Some("/x")).unwrap(),
+            "sink=ck|cwd=/x"
+        );
+        assert_eq!(append_cwd_meta("sink=ck", None).unwrap(), "sink=ck");
+        assert!(append_cwd_meta("", Some("/a|b")).is_err(), "含 '|' 必须拒绝");
+        assert!(append_cwd_meta("", Some("")).is_err(), "空 cwd 必须拒绝");
+        let too_long = "/x".repeat(600);
+        assert!(append_cwd_meta("", Some(&too_long)).is_err(), "meta 总长越界");
+        let meta = parse_meta("sink=ck|cwd=/some/dir");
+        assert_eq!(meta.cwd.as_deref(), Some("/some/dir"));
+        assert_eq!(meta.sink.as_deref(), Some("ck"));
     }
 }
