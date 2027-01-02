@@ -21,13 +21,14 @@
 //                                                数据集」分支）
 // ApplyResult 的三个计数 = 这条链三个出口各走了多少端。
 //
-// 【数据面】某端解析所依据的数据 = 该端 client_key 的分区（有则用之），否则蓝本。
-// pass 内水合期间（partitions.rs 的 swap 水合）坐标会变：
-//   * TreeState 此时装的是活动端的分区，蓝本被换到 tree_partition_scratch；
-//   * t.sink_partitions 里此刻没有活动端 key 的条目（它就是 TreeState 本身）。
-// 所以「某端的数据面」不能直接读 t：读取统一由 plane_of 判定，写入统一由
-// locate_plane_mut 定位（两者同一套判定）。阶段 3 代际化
-// （Rc<TreeData>，按 sink_client_keys[sid] 直取）后，本判定收敛为一次查表。
+// 【数据面 · 阶段 3-1 代际化】某端解析所依据的数据 = 该端 client_key 的分区（有则用之），
+// 否则蓝本 —— 两处各持一个 Rc<TreeData>（当前代）。plane_of 就是这一次查表，没有 pass 级
+// 水合、没有暂存区、没有坐标变换：换代 = 换入新的 Rc，所有读该数据面的端下一刻就看到新代。
+//
+// 【阶段 2-1 / D1】展开态与搜索词属交互面：存放在每端的投影（ProjectionViewState.trees，
+// TreeProjection），不再随数据面存放。Write 落到事件 origin 端的投影，解析「能否展开」
+// （有无子节点）与重建可见集时按该端的数据面取数据；Revalidate 只处理数据面被换代的
+// 那些端（sinks_on_plane），作用域外的端零触碰。蓝本与分区只剩数据面。
 //
 // 【种子在写入集里的位置】scope: All 的 Broadcast 与 Seed 会写蓝本种子：种子是
 // 晚附着端的初值来源（§3.4 判据 c），operator 的全局意图必须落到种子上，后来者
@@ -56,9 +57,54 @@
 // ============================================================================
 
 use crate::app::engine::layout::LayoutEngine;
-use crate::app::tree::{TreePartition, TreeState};
-use crate::app::{Component, Engine, Focus};
+use crate::app::tree::{TreeData, TreeProjection};
+use crate::app::{Component, Engine, Focus, ProjectionViewState};
 use std::collections::HashMap;
+
+// ============================================================================
+// 【I1 编译级】受保护的值域存储
+// ----------------------------------------------------------------------------
+// I1「每值单存储；所有写入走动词代数（原语或事务）」此前靠约定：值域字段是 pub 的，任何拿到
+// &mut Engine 的代码都能 `engine.sinks.get_mut(&1)..tree_selected.insert(..)` 绕过代数。
+// Rust 没有「字段只读可见」的修饰，所以把交互面的存储包进 Protected：
+//   * 读取走 Deref —— `p.tree_selected.get(..)`、`p.focused.clone()` 等读取代码零改动；
+//   * 写入只有 get_mut(permit)，而 WritePermit 的构造函数是本模块私有 —— 只有本文件能签发；
+//   * 没实现 DerefMut，Default 只能造出空值：别的文件对值域的任何 &mut 访问都是编译错误。
+// 覆盖：选中（覆盖层 + 蓝本种子）、焦点（覆盖层 + 全局种子）、四条滚动轴、树的投影
+// （展开 / 搜索 / 可见集）。视图内容槽（R1：单权威直写）与布局矩形不在代数之内，保持原样。
+// 容器层（阶段 3-5）：投影态的容器 SinkStates 也收成私有字段（见 app/sink_states.rs），
+// 取 &mut ProjectionViewState 要本模块签发的许可；整份替换在 write.rs 之外不可表达。
+// ============================================================================
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Protected<T>(T);
+
+impl<T> std::ops::Deref for Protected<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Protected<T> {
+    /// 值域写入的唯一入口（许可只由本模块签发）。
+    pub(crate) fn get_mut(&mut self, _permit: WritePermit) -> &mut T {
+        &mut self.0
+    }
+
+    /// 测试夹具直接摆状态（特征测试需要构造代数之外的初态）；生产代码不可达。
+    #[cfg(test)]
+    pub(crate) fn get_mut_for_test(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// 写入许可：字段私有，只能在 engine::write 内构造。
+#[derive(Clone, Copy)]
+pub struct WritePermit(());
+
+fn permit() -> WritePermit {
+    WritePermit(())
+}
 
 /// ApplyResult.dirty 的元素类型：组件名。
 pub type ComponentKey = String;
@@ -150,16 +196,15 @@ pub enum ScrollIntent {
 /// 展开值域的意图（§3.4 裁剪表：Write / Revalidate，无 Broadcast ——
 /// 祖先展开是 selection Broadcast 的解析步骤）。
 ///
-/// 阶段 1 展开态仍按数据面存放：蓝本一份，每个 client_key 分区一份。Write 按事件 origin 端
-/// 定位到它自己的数据面；Revalidate 只处理被换代的那个数据面，阶段 2 把展开态搬到每端的
-/// 投影状态后改为按作用域逐端。
+/// 展开态属交互面（D1），存放在每端的投影（阶段 2-1 起）。Write 落事件 origin 端；
+/// Revalidate 只处理数据面被换代的那些端，逐端剔除其数据面里已不存在的 id。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpandIntent {
     /// 本端切换一个节点的展开 / 收起（E1）。无子节点的 id 是无操作。
     Write { sink: u64, tree: String, id: String },
-    /// 数据换代后的保持性重校验（E2 / E3）：只在被换代的那个数据面上剔除已不存在的 id
-    /// （None = 蓝本，Some(key) = 该 client_key 的分区，与 apply_data_update 的 partition 同义）。
-    /// 其他数据面的数据没有变化，不触碰。
+    /// 数据换代后的保持性重校验（E2 / E3）：只处理读被换代那个数据面的在线端
+    /// （None = 蓝本，Some(key) = 该 client_key 的分区，与 apply_data_update 的 partition 同义），
+    /// 在各端自己的展开态里剔除已不存在的 id。其他端的数据没有变化，零触碰。
     Revalidate {
         tree: String,
         partition: Option<String>,
@@ -168,7 +213,7 @@ pub enum ExpandIntent {
 
 /// 搜索值域的意图（§3.4 裁剪表：单变体）。
 ///
-/// 搜索词与展开态一样按数据面存放。搜索引起的选中调整是 apply 内部的派生步骤：
+/// 搜索词属交互面，存放在每端的投影（阶段 2-1 起）。搜索引起的选中调整是 apply 内部的派生步骤：
 /// 搜索词变化后，该端的选中落到重建后可见集的首项（无可见项 = 显式空选）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchIntent {
@@ -182,7 +227,12 @@ pub enum SearchIntent {
 
 /// 一次 apply 的正向验收面。三个计数是解析链三个出口各走了多少端（只计端，
 /// 不计蓝本种子）；dirty 是本次 apply 触达、调用方应当标脏的组件。
+///
+/// 【阶段 3-4 / R18】`#[must_use]`：dirty 与计数是交给调用方处理的（标脏、挂起刷新），
+/// 语句位置直接丢弃返回值等于放弃这些后果。确实不需要后果的调用点必须写 `let _ =`，
+/// 让「有意识地丢弃」在源码里可见。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use]
 pub struct ApplyResult {
     pub applied: usize,
     pub revalidated: usize,
@@ -219,105 +269,58 @@ enum Target<'a> {
     Keep,
 }
 
-/// 某端解析所依据的数据面（只读借用，解析期间有效）。
-enum Plane<'a> {
-    /// TreeState 的当前内容：无水合时是蓝本；水合期间是活动端的分区。
-    Tree(&'a TreeState),
-    /// 未被换入的分区，或被水合换出的蓝本（两者同为 TreePartition）。
-    Partition(&'a TreePartition),
-}
-
-impl Plane<'_> {
-    fn contains(&self, id: &str) -> bool {
-        match self {
-            Plane::Tree(t) => t.dataset.entity_map.contains_key(id),
-            Plane::Partition(p) => p.dataset.entity_map.contains_key(id),
-        }
-    }
-
-    /// Bug #12 契约的事实源仍是 TreeState::resolve_selection 与
-    /// TreePartition::resolve_selection（二者同体），这里只做分派：
-    /// id 在数据集 → 选中它（可见则 idx 跟到所在行，不可见则 idx 原地）；
-    /// id 不在 → 保持原地索引，回退到该行的可见项。
-    fn resolve(&self, id: &str, cur_idx: usize) -> (Option<String>, usize) {
-        match self {
-            Plane::Tree(t) => t.resolve_selection(id, cur_idx),
-            Plane::Partition(p) => p.resolve_selection(id, cur_idx),
-        }
-    }
-
-    /// 带空选的解析：None = 显式空选（idx 原地）。
-    fn resolve_opt(&self, target: Option<&str>, cur_idx: usize) -> (Option<String>, usize) {
-        match target {
-            Some(id) => self.resolve(id, cur_idx),
-            None => (None, cur_idx),
-        }
-    }
-
-    /// 本数据面的首项（无可见项 = 空选）。
-    fn first_visible(&self) -> (Option<String>, usize) {
-        let first = match self {
-            Plane::Tree(t) => t.visible_ids.first().cloned(),
-            Plane::Partition(p) => p.visible_ids.first().cloned(),
-        };
-        (first, 0)
-    }
-
-    /// 本数据面当前没有任何可见项。
-    fn has_no_visible(&self) -> bool {
-        match self {
-            Plane::Tree(t) => t.visible_ids.is_empty(),
-            Plane::Partition(p) => p.visible_ids.is_empty(),
-        }
-    }
-
-    /// 数据面没有可见项时的选中：空选，行号归零。
-    /// resolve_selection 在空可见集上会保留原行号；行号非零的空选在数据恢复后
-    /// 会让「下移」原地不动，所以在这里归零（与迁移前数据更新路径的钳制一致）。
-    fn empty() -> (Option<String>, usize) {
-        (None, 0)
-    }
-}
-
-/// 某端数据面的可变定位（写入展开态 / 搜索词用）。判定与只读的 plane_of 同构，
-/// 所以写入落到的数据面，就是该端读取时解析所依据的那个数据面。
-enum PlaneMut<'a> {
-    /// TreeState 的当前内容：无水合时是蓝本；水合期间是活动端自己的分区。
-    Tree(&'a mut TreeState),
-    /// 未被换入的分区，或水合期间被换出的蓝本。
-    Partition(&'a mut TreePartition),
-}
-
-/// parked = 取出后的 tree_partition_scratch（水合期停放着被换出的蓝本）。
-fn locate_plane_mut<'a>(
-    t: &'a mut TreeState,
-    parked: &'a mut Option<(String, HashMap<String, TreePartition>)>,
+/// 某端数据面的判定（读路径与写路径共用同一套判定，所以写入展开 / 搜索时取到的数据，
+/// 就是该端读取时解析所依据的数据）：该端 client_key 的分区当前代，否则蓝本当前代。
+/// 返回 (数据面, 是否分区)。字段逐一传入而非 `&self`：调用方常需同时可变借用
+/// `self.sinks`（投影），disjoint 借用只有直取字段才成立。
+fn plane_of<'a>(
+    components: &'a HashMap<String, Component>,
     keys: &HashMap<u64, String>,
     tree: &str,
     sink: u64,
-) -> PlaneMut<'a> {
-    let key = keys.get(&sink);
-    let has_partition = |t: &TreeState| key.is_some_and(|k| t.sink_partitions.contains_key(k));
-    if let Some((hydrated_key, scratch)) = parked {
-        if let Some(blueprint) = scratch.get_mut(tree) {
-            // 水合期：TreeState 装的是 hydrated_key 那份分区，蓝本在 parked 里。
-            if key.map(String::as_str) == Some(hydrated_key.as_str()) {
-                return PlaneMut::Tree(t);
-            }
-            if has_partition(t) {
-                let k = key.expect("has_partition 已确认 key 存在");
-                return PlaneMut::Partition(
-                    t.sink_partitions.get_mut(k).expect("has_partition 已确认"),
-                );
-            }
-            return PlaneMut::Partition(blueprint);
-        }
+) -> Option<(&'a TreeData, bool)> {
+    let Some(Component::Tree(t)) = components.get(tree) else {
+        return None; // 无此树：调用方按「无此树」早退
+    };
+    match keys.get(&sink).and_then(|k| t.partitions.get(k)) {
+        Some(part) => Some((part, true)),
+        None => Some((&t.data, false)),
     }
-    if has_partition(t) {
-        let k = key.expect("has_partition 已确认 key 存在");
-        return PlaneMut::Partition(t.sink_partitions.get_mut(k).expect("has_partition 已确认"));
+}
+
+/// 蓝本所在的数据面（种子没有观看者，按蓝本解析）。
+fn blueprint_of<'a>(components: &'a HashMap<String, Component>, tree: &str) -> Option<&'a TreeData> {
+    match components.get(tree) {
+        Some(Component::Tree(t)) => Some(&t.data),
+        _ => None,
     }
-    PlaneMut::Tree(t)
+}
+
+/// 数据面被换代时受影响的在线端（升序）：None = 读蓝本的端；Some(key) = 该 client_key 的端。
+/// 其他端的数据没有变化，任何换代派生的重校验都不得触碰它们（R13 / R20）。
+fn sinks_on_plane(
+    components: &HashMap<String, Component>,
+    states: &HashMap<u64, crate::app::ProjectionViewState>,
+    keys: &HashMap<u64, String>,
+    tree: &str,
+    partition: Option<&str>,
+) -> Vec<u64> {
+    let mut sids: Vec<u64> = states
+        .keys()
+        .copied()
+        .filter(|sid| match partition {
+            Some(key) => keys.get(sid).map(String::as_str) == Some(key),
+            None => matches!(plane_of(components, keys, tree, *sid), Some((_, false))),
+        })
+        .collect();
+    sids.sort_unstable();
+    sids
+}
+
+/// 空选：行号归零。resolve_selection 在空可见集上会保留原行号；行号非零的空选在数据恢复后
+/// 会让「下移」原地不动，所以在这里归零（与迁移前数据更新路径的钳制一致）。
+fn empty_selection() -> (Option<String>, usize) {
+    (None, 0)
 }
 
 /// 单端解析结论。纯数据：解析阶段只持只读借用，全部算完后再落地。
@@ -357,12 +360,12 @@ impl Engine {
     /// 在线 = 已有投影态（sinks.states 有条目）。
     pub(in crate::app) fn sinks_in_scope(&self, scope: &BroadcastScope) -> Vec<u64> {
         let mut sids: Vec<u64> = match scope {
-            BroadcastScope::All => self.sinks.states.keys().copied().collect(),
+            BroadcastScope::All => self.sinks.keys().copied().collect(),
             BroadcastScope::ClientKey(key) => self
                 .sink_client_keys
                 .iter()
                 .filter(|(sid, k)| {
-                    k.as_str() == key.as_str() && self.sinks.states.contains_key(sid)
+                    k.as_str() == key.as_str() && self.sinks.contains_key(**sid)
                 })
                 .map(|(sid, _)| *sid)
                 .collect(),
@@ -371,66 +374,39 @@ impl Engine {
         sids
     }
 
-    /// 该端解析所依据的数据面，以及它是否是一份分区（而非蓝本）。
-    fn plane_of<'a>(&'a self, t: &'a TreeState, tree: &str, sink: u64) -> (Plane<'a>, bool) {
-        let key = self.sink_client_keys.get(&sink);
-        let own_partition = || key.and_then(|k| t.sink_partitions.get(k));
-        if let Some((hydrated_key, scratch)) = &self.tree_partition_scratch {
-            if let Some(blueprint) = scratch.get(tree) {
-                // 水合期：TreeState 装的是 hydrated_key 那份分区，蓝本在 scratch。
-                return if key == Some(hydrated_key) {
-                    (Plane::Tree(t), true)
-                } else if let Some(part) = own_partition() {
-                    (Plane::Partition(part), true)
-                } else {
-                    (Plane::Partition(blueprint), false)
-                };
-            }
-        }
-        match own_partition() {
-            Some(part) => (Plane::Partition(part), true),
-            None => (Plane::Tree(t), false),
-        }
-    }
-
-    /// 蓝本所在的数据面：水合期间蓝本在 scratch，否则就是 TreeState 本身。
-    fn blueprint_plane<'a>(&'a self, t: &'a TreeState, tree: &str) -> Plane<'a> {
-        match &self.tree_partition_scratch {
-            Some((_, scratch)) => match scratch.get(tree) {
-                Some(blueprint) => Plane::Partition(blueprint),
-                None => Plane::Tree(t),
-            },
-            None => Plane::Tree(t),
-        }
-    }
-
-    /// 指定端的生效选中（覆盖层优先，无覆盖层跟随蓝本种子）。显式指定端，不读 active。
-    fn selection_of_sink(&self, t: &TreeState, tree: &str, sink: u64) -> (Option<String>, usize) {
-        match self.sinks.states.get(&sink) {
-            Some(p) if p.tree_selected.contains_key(tree) => (
-                p.tree_selected.get(tree).cloned().flatten(),
-                p.tree_selected_idx.get(tree).copied().unwrap_or(0),
-            ),
-            _ => (t.selected_id.clone(), t.selected_idx),
-        }
-    }
-
     /// 解析链（§3.2）。cur = 该端生效选中；seed = 进入 apply 时的蓝本种子值。
+    /// 成员判定按数据面 plane，行号按该端的可见集 proj 解析（可见集随端的展开 / 搜索走）。
     fn resolve_chain(
-        plane: Plane,
+        plane: &TreeData,
+        proj: &TreeProjection,
         target: Target,
         cur: (Option<String>, usize),
         seed: Option<&str>,
     ) -> (Branch, (Option<String>, usize)) {
+        let contains = |id: &str| plane.dataset.entity_map.contains_key(id);
+        // 种子回退：种子为空（蓝本无种子）时取本端数据面的首项 —— 种子是蓝本里的 id，
+        // 未必在该端的分区里，所以始终按本端数据面解析
+        let seed_fallback = |cur_idx: usize| match seed {
+            Some(s) => proj.resolve_selection(contains, s, cur_idx),
+            None => (proj.first_visible(), 0),
+        };
         match target {
-            Target::Select(Some(id)) if plane.contains(id) => {
-                (Branch::Applied, plane.resolve(id, cur.1))
+            Target::Select(Some(id)) if plane.dataset.entity_map.contains_key(id) => {
+                (Branch::Applied, proj.resolve_selection(contains, id, cur.1))
             }
             Target::Select(None) => (Branch::Applied, (None, cur.1)),
             _ => match cur.0.as_deref() {
-                Some(id) if plane.contains(id) => (Branch::Revalidated, plane.resolve(id, cur.1)),
+                Some(id) if plane.dataset.entity_map.contains_key(id) => {
+                    (Branch::Revalidated, proj.resolve_selection(contains, id, cur.1))
+                }
+                // 原本无选中的端：数据换代后仍无可选项 → 保持空选；有了可选项（端附着时数据面
+                // 还是空的，分区 / 数据随后才到）→ 与「原无种子取首项」同一条规则：按种子在
+                // 本端数据面解析，种子为空取首项
+                None if !proj.visible_ids.is_empty() => {
+                    (Branch::Seeded, seed_fallback(cur.1))
+                }
                 None => (Branch::Revalidated, (None, cur.1)),
-                Some(_) => (Branch::Seeded, plane.resolve_opt(seed, cur.1)),
+                Some(_) => (Branch::Seeded, seed_fallback(cur.1)),
             },
         }
     }
@@ -446,6 +422,13 @@ impl Engine {
         target: Target,
     ) -> ApplyResult {
         let mut result = ApplyResult::default();
+        if !matches!(self.components.get(tree), Some(Component::Tree(_))) {
+            return result;
+        }
+        // 各端的交互面就位（尚未播种的端在此播种；正常流程里端创建时已播种）。
+        for &sid in sids {
+            self.ensure_projection_seeded(sid);
+        }
         let Some(Component::Tree(t)) = self.components.get(tree) else {
             return result;
         };
@@ -454,35 +437,35 @@ impl Engine {
         let seed = t.selected_id.as_deref();
         let mut writes: Vec<SinkWrite> = Vec::new();
         for &sid in sids {
-            let (plane, partitioned) = self.plane_of(t, tree, sid);
+            let Some((plane, _)) = plane_of(
+                &self.components,
+                &self.sink_client_keys,
+                tree,
+                sid,
+            ) else {
+                continue;
+            };
+            let Some(proj) = self.tree_projection_of(sid, tree) else {
+                continue;
+            };
             let has_overlay = self
                 .sinks
-                .states
-                .get(&sid)
+                .get(sid)
                 .map_or(false, |p| p.tree_selected.contains_key(tree));
-            let mut cur = self.selection_of_sink(t, tree, sid);
-            if !has_overlay && partitioned {
-                // 无覆盖层的分区端不能直接「跟随种子」：种子是蓝本里的 id，未必在该分区里。
-                // 把种子按本端数据面解析成该端实际显示的值（种子为空 → 分区首项），
-                // 这一步即原分区更新路径里的「播种」。
-                cur = match seed {
-                    Some(s) => plane.resolve(s, cur.1),
-                    None => plane.first_visible(),
-                };
-            }
-            let no_visible = plane.has_no_visible();
-            let (branch, (mut id, mut idx)) = Self::resolve_chain(plane, target, cur, seed);
+            // 【阶段 2-2】cur 就是本端自己的选中（端创建时已由种子播入覆盖层，seed_projection）。
+            let cur = self.tree_selection_of(sid, tree);
+            let no_visible = proj.visible_ids.is_empty();
+            let (branch, (mut id, mut idx)) = Self::resolve_chain(&plane, proj, target, cur, seed);
             if no_visible {
-                (id, idx) = Plane::empty();
+                (id, idx) = empty_selection();
             }
             match branch {
                 Branch::Applied => result.applied += 1,
                 Branch::Revalidated => result.revalidated += 1,
                 Branch::Seeded => result.seeded += 1,
             }
-            // 保持分支：已有覆盖层的端刷新 idx；无覆盖层的蓝本端不写，继续跟随种子；
-            // 无覆盖层的分区端写入（播种，此后随分区重校验）。
-            if branch != Branch::Revalidated || has_overlay || partitioned {
+            // 保持分支刷新 idx（不可见选中按本端可见集重解析）；无覆盖层 = 未播种的端，不写。
+            if branch != Branch::Revalidated || has_overlay {
                 writes.push(SinkWrite { sink: sid, id, idx });
             }
         }
@@ -492,26 +475,43 @@ impl Engine {
         let seed_write: Option<(Option<String>, usize)> = if !with_seed {
             None
         } else {
-            let plane = self.blueprint_plane(t, tree);
-            let cur = (t.selected_id.clone(), t.selected_idx);
+            let Some(plane) = blueprint_of(&self.components, tree) else {
+                return result;
+            };
+            // 种子没有观看者：行号按规范视图（全折叠、无搜索）解析。
+            let canonical = TreeProjection::canonical(&plane.dataset, &plane.root_tree);
+            let cur = ((*t.selected_id).clone(), *t.selected_idx);
             let own = cur.0.clone();
-            let no_visible = plane.has_no_visible();
-            let (_, value) = Self::resolve_chain(plane, target, cur, own.as_deref());
-            Some(if no_visible { Plane::empty() } else { value })
+            let no_visible = canonical.visible_ids.is_empty();
+            let (_, value) = Self::resolve_chain(&plane, &canonical, target, cur, own.as_deref());
+            Some(if no_visible {
+                empty_selection()
+            } else {
+                value
+            })
         };
 
         // ---- 落地阶段 ----
         let seed_written = seed_write.is_some();
+        let permit = permit();
+        let follow: Vec<u64> = writes.iter().map(|w| w.sink).collect();
         for w in writes {
-            let p = self.sinks.states.entry(w.sink).or_default();
-            p.tree_selected.insert(tree.to_string(), w.id);
-            p.tree_selected_idx.insert(tree.to_string(), w.idx);
+            let Some(p) = self.sinks.get_mut(permit, w.sink) else {
+                continue;
+            };
+            p.tree_selected.get_mut(permit).insert(tree.to_string(), w.id);
+            p.tree_selected_idx.get_mut(permit).insert(tree.to_string(), w.idx);
         }
         if let Some((id, idx)) = seed_write {
             if let Some(Component::Tree(t)) = self.components.get_mut(tree) {
-                t.selected_id = id;
-                t.selected_idx = idx;
+                *t.selected_id.get_mut(permit) = id;
+                *t.selected_idx.get_mut(permit) = idx;
             }
+        }
+
+        // 派生步骤：选中 / 行号变了的端，让选中项留在视口内
+        for sid in follow {
+            self.follow_selection(sid, tree);
         }
 
         if result.applied + result.revalidated + result.seeded > 0 || seed_written {
@@ -525,7 +525,13 @@ impl Engine {
     pub fn apply_focus(&mut self, intent: FocusIntent) -> ApplyResult {
         match intent {
             FocusIntent::Write { sink, target } => {
-                self.sinks.states.entry(sink).or_default().focused = target.clone();
+                self.ensure_projection_seeded(sink);
+                let Some(p) = self.sinks.get_mut(permit(), sink) else {
+                    return ApplyResult::default();
+                };
+                let cur = (*p.focused).clone();
+                *p.focused.get_mut(permit()) = target.clone();
+                Self::push_focus_history(p, permit(), cur.as_deref(), target.as_deref());
                 let mut result = ApplyResult {
                     applied: 1,
                     ..Default::default()
@@ -542,15 +548,16 @@ impl Engine {
                     return result;
                 }
                 if scope == BroadcastScope::All {
-                    self.focus.current = Focus::Component(target.clone());
+                    *self.focus.current.get_mut(permit()) = Focus::Component(target.clone());
                 }
                 let sids = self.sinks_in_scope(&scope);
                 for sid in &sids {
-                    self.sinks
-                        .states
-                        .get_mut(sid)
-                        .expect("作用域内的端必有投影态")
-                        .focused = Some(target.clone());
+                    let Some(p) = self.sinks.get_mut(permit(), *sid) else {
+                        continue;
+                    };
+                    let cur = (*p.focused).clone();
+                    *p.focused.get_mut(permit()) = Some(target.clone());
+                    Self::push_focus_history(p, permit(), cur.as_deref(), Some(target.as_str()));
                 }
                 result.applied = sids.len();
                 result.dirty.push(target);
@@ -560,18 +567,20 @@ impl Engine {
                 let mut result = ApplyResult::default();
                 let sids = self.sinks_in_scope(&scope);
                 for sid in sids {
-                    let Some(name) = self.sinks.states.get(&sid).and_then(|p| p.focused.clone())
+                    let Some(name) = self
+                        .sinks
+                        .get(sid)
+                        .and_then(|p| (*p.focused).clone())
                     else {
                         continue;
                     };
                     if self.focus_target_visible(&name) {
                         result.revalidated += 1;
                     } else {
-                        self.sinks
-                            .states
-                            .get_mut(&sid)
-                            .expect("作用域内的端必有投影态")
-                            .focused = None;
+                        let permit = permit();
+                        if let Some(p) = self.sinks.get_mut(permit, sid) {
+                            *p.focused.get_mut(permit) = None;
+                        }
                         result.seeded += 1;
                         result.dirty.push(name);
                     }
@@ -579,6 +588,43 @@ impl Engine {
                 result
             }
         }
+    }
+
+    /// 【D2】焦点轨迹的推进：本端「离开的生效焦点」入本端历史（与原 set_focus 同款：去重、
+    /// 上限 10）。cur 为空或与 target 相同时不记。只在 Write / Broadcast 落地处调用；
+    /// Revalidate 是结构变化后的重解析，不算用户移动，不记。
+    fn push_focus_history(
+        p: &mut ProjectionViewState,
+        permit: WritePermit,
+        cur: Option<&str>,
+        target: Option<&str>,
+    ) {
+        let Some(old) = cur else { return };
+        if target == Some(old) {
+            return;
+        }
+        let h = p.focus_history.get_mut(permit);
+        h.retain(|n| n != old);
+        h.push(old.to_string());
+        if h.len() > 10 {
+            h.remove(0);
+        }
+    }
+
+    /// 【D2】本端的焦点轨迹（只读）。未播种的端 = 空。
+    pub fn focus_history_of(&self, sink: u64) -> &[String] {
+        self.sinks
+            .get(sink)
+            .map(|p| p.focus_history.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 【D2】从本端轨迹里弹出最近一个（图层关闭时的恢复用）。未播种 / 轨迹为空 = None。
+    pub fn pop_focus_history(&mut self, sink: u64) -> Option<String> {
+        let permit = permit();
+        self.sinks
+            .get_mut(permit, sink)
+            .and_then(|p| p.focus_history.get_mut(permit).pop())
     }
 
     /// 焦点目标当前是否可见：位于某个可见层里。
@@ -599,19 +645,23 @@ impl Engine {
             axis,
             position,
         } = intent;
-        let p = self.sinks.states.entry(sink).or_default();
+        self.ensure_projection_seeded(sink);
+        let permit = permit();
+        let Some(p) = self.sinks.get_mut(permit, sink) else {
+            return ApplyResult::default();
+        };
         match axis {
             ScrollAxis::TreeV => {
-                p.tree_v_scroll.insert(target.clone(), position);
+                p.tree_v_scroll.get_mut(permit).insert(target.clone(), position);
             }
             ScrollAxis::ViewV => {
-                p.view_scroll.insert(target.clone(), position);
+                p.view_scroll.get_mut(permit).insert(target.clone(), position);
             }
             ScrollAxis::TreeH => {
-                p.tree_h_scroll.insert(target.clone(), position);
+                p.tree_h_scroll.get_mut(permit).insert(target.clone(), position);
             }
             ScrollAxis::ViewH => {
-                p.view_h_scroll.insert(target.clone(), position);
+                p.view_h_scroll.get_mut(permit).insert(target.clone(), position);
             }
         }
         ApplyResult {
@@ -622,26 +672,318 @@ impl Engine {
         }
     }
 
+    // ================= 投影播种（阶段 2-1） =================
+
+    /// 某端某树的数据面（该端 client_key 的分区当前代，否则蓝本当前代）。
+    /// 导航 / 信号载荷 / 指标里读实体、父子关系一律经这里，按端直取（阶段 3-1）。
+    pub fn tree_data_of(&self, sink: u64, tree: &str) -> Option<&TreeData> {
+        plane_of(&self.components, &self.sink_client_keys, tree, sink).map(|(d, _)| d)
+    }
+
+    /// 同上，但交出一代的 Rc 克隆（引用计数 +1，零拷贝）：调用方随后还要可变借用 components
+    /// 的场合（渲染路径）用它，不把引擎的不可变借用压在后面。
+    pub fn tree_generation_of(&self, sink: u64, tree: &str) -> Option<std::rc::Rc<TreeData>> {
+        let Some(Component::Tree(t)) = self.components.get(tree) else {
+            return None;
+        };
+        let generation = match self.sink_client_keys.get(&sink).and_then(|k| t.partitions.get(k)) {
+            Some(part) => part,
+            None => &t.data,
+        };
+        Some(std::rc::Rc::clone(generation))
+    }
+
+    /// 某端某树的交互面投影（只读）。端尚未播种 → None（读取无副作用，不建条目）。
+    pub fn tree_projection_of(&self, sink: u64, tree: &str) -> Option<&TreeProjection> {
+        self.sinks.get(sink)?.trees.get(tree)
+    }
+
+    /// sink 端某树的投影（端尚未播种 = 空投影，不建条目）。渲染器需要完整投影
+    /// （展开标记 / 搜索高亮 / 深度）时读这里。
+    pub fn tree_projection_or_empty(&self, sink: u64, tree: &str) -> &TreeProjection {
+        static EMPTY: std::sync::OnceLock<TreeProjection> = std::sync::OnceLock::new();
+        self.tree_projection_of(sink, tree)
+            .unwrap_or_else(|| EMPTY.get_or_init(TreeProjection::default))
+    }
+
+    /// sink 端某树的可见 id（端尚未播种 = 空集）。导航 / 点击映射 / 滚动重算 / 指标统一读这里。
+    pub fn visible_ids_of(&self, sink: u64, tree: &str) -> &[String] {
+        &self.tree_projection_or_empty(sink, tree).visible_ids
+    }
+
+    /// 【阶段 2】投影播种（seed 权威）：端就位时给它一份完整的交互面初值，此后读取零合并
+    /// （I2：本端投影里有的就是本端的值，没有的就是零值，不回退任何别的来源）。
+    /// 种子来源分三类：
+    /// * 蓝本种子（operator 的全局意图，R8）：焦点 = 全局焦点 focus.current；
+    ///   选中 = 蓝本种子 id 在本端数据面上的解析值（种子为空 → 本端数据面首项）；
+    /// * 主屏（sink 0）的当前值：树的展开态（设计文档 E4「展开克隆 = 数据播种，保持」在
+    ///   投影模型下的形态；sink 0 自己从全折叠开始）、视图内容槽（P10：新接入端立即看到
+    ///   前台已加载内容）；
+    /// * 零值：四条滚动轴（每个组件一条记录）、搜索词（R16：瞬态输入，不是种子值）。
+    /// 可见集按该端此刻的数据面（分区或蓝本）重建。
+    pub fn seed_projection(&mut self, sink: u64) {
+        let from_zero = if sink == 0 {
+            None
+        } else {
+            self.sinks.get(0).map(|p| {
+                (
+                    p.trees.clone(),
+                    p.view_data
+                        .iter()
+                        .map(|(n, s)| (n.clone(), s.seed_clone()))
+                        .collect::<HashMap<_, _>>(),
+                )
+            })
+        };
+        let global_focus = match &*self.focus.current {
+            Focus::Component(n) => Some(n.clone()),
+            Focus::None => None,
+        };
+        // 【D2】焦点轨迹随端播种：新端复制 sink 0 的轨迹（它隐含跟随过的 operator 焦点序列）
+        let history_seed = if sink == 0 {
+            Vec::new()
+        } else {
+            self.sinks
+                .get(0)
+                .map(|p| p.focus_history.to_vec())
+                .unwrap_or_default()
+        };
+        let mut trees = HashMap::new();
+        let mut selected = HashMap::new();
+        let mut selected_idx = HashMap::new();
+        let mut scroll = Vec::new(); // (组件名, 是否树组件)
+        let mut view_slots = HashMap::new();
+        for (name, comp) in &self.components {
+            match comp {
+                Component::Tree(t) => {
+                    let Some((plane, _)) = plane_of(
+                        &self.components,
+                        &self.sink_client_keys,
+                        name,
+                        sink,
+                    ) else {
+                        continue;
+                    };
+                    let mut proj = TreeProjection::default();
+                    if let Some((src, _)) = from_zero.as_ref() {
+                        if let Some(src) = src.get(name) {
+                            proj.expanded_ids = src.expanded_ids.clone();
+                        }
+                    }
+                    proj.rebuild(&plane.dataset, &plane.root_tree, &t.search_scope);
+                    // 选中种子按本端数据面解析：可见则 idx 跟到所在行，不可见（折叠）则 idx 原地（种子行号）
+                    let contains = |id: &str| plane.dataset.entity_map.contains_key(id);
+                    let (id, idx) = match &*t.selected_id {
+                        Some(id) => proj.resolve_selection(contains, id, *t.selected_idx),
+                        None => (proj.first_visible(), 0),
+                    };
+                    selected.insert(name.clone(), id);
+                    selected_idx.insert(name.clone(), idx);
+                    scroll.push((name.clone(), true));
+                    trees.insert(name.clone(), proj);
+                }
+                Component::View(v) => {
+                    scroll.push((name.clone(), false));
+                    // 每个视图在本端都有一个槽（sink 0 空槽；其他端随后复制 sink 0 的内容）。
+                    // tab_width 取自配置（渲染读槽，此前槽里恒为 8、与配置脱节）。
+                    let mut slot = crate::app::view::ViewSlot::default();
+                    slot.tab_width = v.tab_width;
+                    view_slots.insert(name.clone(), slot);
+                }
+                _ => {}
+            }
+        }
+        let permit = permit();
+        let p = self.sinks.seed_blank(permit, sink);
+        *p.trees.get_mut(permit) = trees;
+        *p.focused.get_mut(permit) = global_focus;
+        *p.focus_history.get_mut(permit) = history_seed;
+        *p.tree_selected.get_mut(permit) = selected;
+        *p.tree_selected_idx.get_mut(permit) = selected_idx;
+        for (name, is_tree) in scroll {
+            if is_tree {
+                p.tree_v_scroll.get_mut(permit).insert(name.clone(), 0);
+                p.tree_h_scroll.get_mut(permit).insert(name.clone(), 0);
+            } else {
+                p.view_scroll.get_mut(permit).insert(name.clone(), 0);
+                p.view_h_scroll.get_mut(permit).insert(name.clone(), 0);
+            }
+        }
+        // 视图槽：sink 0 每个视图一个空槽；其他端在此基础上覆盖 sink 0 当前的槽
+        // （内容 clone 一次；tab_width 仍以配置为准）
+        p.view_data = view_slots;
+        if let Some((_, slots)) = from_zero {
+            for (name, slot) in p.view_data.iter_mut() {
+                if let Some(src) = slots.get(name) {
+                    *slot = src.seed_clone();
+                    slot.tab_width = self
+                        .components
+                        .get(name)
+                        .and_then(|c| match c {
+                            Component::View(v) => Some(v.tab_width),
+                            _ => None,
+                        })
+                        .unwrap_or(slot.tab_width);
+                }
+            }
+        }
+    }
+
+    /// 端就位（幂等）：尚未播种则播种。正常流程里端在创建时（Engine::new / 首个 pass 起点）
+    /// 播种；写路径与读取器也经它兜底，保证任何端在被写到时交互面完整。
+    pub fn ensure_projection_seeded(&mut self, sink: u64) {
+        if !self.sinks.contains_key(sink) {
+            self.seed_projection(sink);
+        }
+    }
+
+    /// 端的数据面切换后（HELLO 登记身份而该 client_key 已有分区）：保留本端的展开态与搜索词，
+    /// 只按新数据面重建可见集。未播种的端无操作。
+    pub fn rebuild_tree_projections(&mut self, sink: u64) {
+        let permit = permit();
+        let Some(mut trees) = self
+            .sinks
+            .get_mut(permit, sink)
+            .map(|p| std::mem::take(p.trees.get_mut(permit)))
+        else {
+            return;
+        };
+        for (name, proj) in trees.iter_mut() {
+            if let Some(Component::Tree(t)) = self.components.get(name) {
+                let Some((plane, _)) = plane_of(
+                    &self.components,
+                    &self.sink_client_keys,
+                    name,
+                    sink,
+                ) else {
+                    continue;
+                };
+                proj.rebuild(&plane.dataset, &plane.root_tree, &t.search_scope);
+            }
+        }
+        if let Some(p) = self.sinks.get_mut(permit, sink) {
+            *p.trees.get_mut(permit) = trees;
+        }
+    }
+
+    /// 蓝本种子的初始化（Engine::new 末尾调用；构造期唯一一次值域写入）：
+    /// 全局焦点 = 首棵树（配置顺序）；每棵树的选中种子 = 规范视图首项，即第一个根节点。
+    pub(in crate::app) fn init_seeds(&mut self, first_tree: Option<&str>) {
+        let permit = permit();
+        *self.focus.current.get_mut(permit) = match first_tree {
+            Some(n) => Focus::Component(n.to_string()),
+            None => Focus::None,
+        };
+        for comp in self.components.values_mut() {
+            if let Component::Tree(t) = comp {
+                let first = t.data.root_tree.first().map(|n| n.entity.id.clone());
+                *t.selected_id.get_mut(permit) = first;
+                *t.selected_idx.get_mut(permit) = 0;
+            }
+        }
+    }
+
+    // ================= 派生步骤：选中跟随滚动 =================
+    // 【I3 / C14】「选中项必须在视口内」是选中值域的派生规则，不是渲染的工作：选中（或它所在的
+    // 可见集）变化的每一次 apply 都在这里重算该端 Tree 的竖向滚动。此前它是主循环渲染前的
+    // 全体重算（recalc_all_tree_scrolls）加事件路径的事后补算 —— 渲染路径写交互态，正是 C14。
+    // 视口高度取本端记录的布局矩形（update_view_rects 每帧维护）；尚无记录（端还没经历过
+    // 一次布局）时不做，首次布局后由 update_view_rects 补做一次。
+
+    fn follow_selection(&mut self, sink: u64, tree: &str) {
+        let permit = permit();
+        let Some(p) = self.sinks.get_mut(permit, sink) else {
+            return;
+        };
+        let Some(&(_, height)) = p.view_rect.get(tree) else {
+            return;
+        };
+        let (sel_idx, visible_len, old) = {
+            let sel_idx = p.tree_selected_idx.get(tree).copied().unwrap_or(0);
+            let visible_len = p.trees.get(tree).map(|t| t.visible_ids.len()).unwrap_or(0);
+            let old = p.tree_v_scroll.get(tree).copied().unwrap_or(0);
+            (sel_idx, visible_len, old)
+        };
+        let new = crate::ui::calc_scroll_offset(sel_idx, visible_len, height as usize, old);
+        if new != old {
+            p.tree_v_scroll.get_mut(permit).insert(tree.to_string(), new);
+        }
+    }
+
+    /// 布局步骤的入口：sink 端某 Tree 的视口高度变化后（首次布局 / resize）补做一次跟随。
+    pub fn follow_selection_after_layout(&mut self, sink: u64, tree: &str) {
+        self.follow_selection(sink, tree);
+    }
+
+    // ================= 事务内部步骤：滚动整批归零 / 钳制 =================
+    // 设计文档 §3.4：滚动值域只有 Write；内容变更后的整批归零与布局钳制不是「某个端的意图」，
+    // 是事务 / 布局的内部步骤，所以放在代数文件里、不经 Intent，但同样只在这里写滚动槽。
+
+    /// 内容变更后仅 sink 端该 View 的两条滚动轴归零。
+    pub fn reset_view_scroll(&mut self, sink: u64, name: &str) {
+        let permit = permit();
+        if let Some(p) = self.sinks.get_mut(permit, sink) {
+            p.view_scroll.get_mut(permit).insert(name.to_string(), 0);
+            p.view_h_scroll.get_mut(permit).insert(name.to_string(), 0);
+        }
+    }
+
+    /// operator 面全局内容写入后，所有端该 View 的两条滚动轴归零。
+    pub fn reset_view_scroll_all(&mut self, name: &str) {
+        let permit = permit();
+        for p in self.sinks.values_mut(permit) {
+            p.view_scroll.get_mut(permit).insert(name.to_string(), 0);
+            p.view_h_scroll.get_mut(permit).insert(name.to_string(), 0);
+        }
+    }
+
+    /// 布局钳制：sink 端该 View 的竖向滚动不超过 max_off。
+    pub fn clamp_view_scroll(&mut self, sink: u64, name: &str, max_off: usize) {
+        let permit = permit();
+        if let Some(p) = self.sinks.get_mut(permit, sink) {
+            let cur = p.view_scroll.get(name).copied().unwrap_or(0);
+            if cur > max_off {
+                p.view_scroll.get_mut(permit).insert(name.to_string(), max_off);
+            }
+        }
+    }
+
     // ================= 展开值域 =================
 
     /// 展开值域的写入入口。
     pub fn apply_expand(&mut self, intent: ExpandIntent) -> ApplyResult {
         match intent {
             ExpandIntent::Write { sink, tree, id } => {
-                // 先把停放着的蓝本取出来：它可能正是这次写入的目标数据面。
-                let mut parked = std::mem::take(&mut self.tree_partition_scratch);
-                let toggled = match self.components.get_mut(&tree) {
-                    Some(Component::Tree(t)) => {
-                        let scope = t.search_scope.clone();
-                        match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink)
-                        {
-                            PlaneMut::Tree(t) => t.toggle_expanded(&id),
-                            PlaneMut::Partition(p) => p.toggle_expanded(&id, &scope),
-                        }
-                    }
-                    _ => false,
+                if !matches!(self.components.get(&tree), Some(Component::Tree(_))) {
+                    return ApplyResult::default();
+                }
+                self.ensure_projection_seeded(sink);
+                let Some(Component::Tree(t)) = self.components.get(&tree) else {
+                    unreachable!("上方已确认是 Tree")
                 };
-                self.tree_partition_scratch = parked;
+                let Some((plane, _)) = plane_of(&self.components, &self.sink_client_keys, &tree, sink) else {
+                    unreachable!("上方已确认是 Tree")
+                };
+                let scope = t.search_scope.clone();
+                let toggled = match self
+                    .sinks
+                    .get_mut(permit(), sink)
+                    .and_then(|p| p.trees.get_mut(permit()).get_mut(&tree))
+                {
+                    Some(proj) => {
+                        // 能否展开按该端的数据面判定（分区里没有子节点的 id = 无操作）
+                        let toggled = proj.toggle_expanded(&plane.root_tree, &id);
+                        if toggled {
+                            proj.rebuild(&plane.dataset, &plane.root_tree, &scope);
+                        }
+                        toggled
+                    }
+                    None => false,
+                };
+                if toggled {
+                    // 可见集变了，行号随之移动：选中项留在视口内
+                    self.follow_selection(sink, &tree);
+                }
                 ApplyResult {
                     applied: usize::from(toggled),
                     dirty: if toggled { vec![tree] } else { Vec::new() },
@@ -649,61 +991,41 @@ impl Engine {
                 }
             }
             ExpandIntent::Revalidate { tree, partition } => {
-                let mut parked = std::mem::take(&mut self.tree_partition_scratch);
                 let mut result = ApplyResult::default();
-                if let Some(Component::Tree(t)) = self.components.get_mut(&tree) {
-                    let scope = t.search_scope.clone();
-                    let mut pruned = false;
-                    let mut found = false;
-                    // 只处理被换代的那个数据面。水合期间被换入 TreeState 的就是活动端的分区，
-                    // 此时蓝本停在 parked 里；其余情况下蓝本就是 TreeState，分区在 sink_partitions 里。
-                    match partition.as_deref() {
-                        None => {
-                            found = true;
-                            if matches!(&parked, Some((_, scratch)) if scratch.contains_key(&tree))
-                            {
-                                let Some((_, scratch)) = &mut parked else {
-                                    unreachable!("上方已确认")
-                                };
-                                let blueprint = scratch.get_mut(&tree).expect("上方已确认");
-                                pruned = blueprint.retain_existing_expanded();
-                                if pruned {
-                                    blueprint.rebuild_visible_ids(&scope);
-                                }
-                            } else {
-                                pruned = t.retain_existing_expanded();
-                                if pruned {
-                                    t.rebuild_visible_ids();
-                                }
-                            }
-                        }
-                        Some(key) => {
-                            let in_tree_state = matches!(&parked, Some((hydrated_key, _)) if hydrated_key.as_str() == key);
-                            if in_tree_state {
-                                found = true;
-                                pruned = t.retain_existing_expanded();
-                                if pruned {
-                                    t.rebuild_visible_ids();
-                                }
-                            } else if let Some(part) = t.sink_partitions.get_mut(key) {
-                                found = true;
-                                pruned = part.retain_existing_expanded();
-                                if pruned {
-                                    part.rebuild_visible_ids(&scope);
-                                }
-                            }
-                        }
-                    }
-                    if found {
-                        if pruned {
-                            result.applied = 1;
-                        } else {
-                            result.revalidated = 1;
-                        }
-                        result.dirty.push(tree);
-                    }
+                let sids = sinks_on_plane(
+                    &self.components,
+                    self.sinks.map(),
+                    &self.sink_client_keys,
+                    &tree,
+                    partition.as_deref(),
+                );
+                if sids.is_empty() {
+                    return result;
                 }
-                self.tree_partition_scratch = parked;
+                let Some(Component::Tree(t)) = self.components.get(&tree) else {
+                    return result;
+                };
+                let scope = t.search_scope.clone();
+                for sid in sids {
+                    let Some((plane, _)) = plane_of(&self.components, &self.sink_client_keys, &tree, sid) else {
+                        continue;
+                    };
+                    let Some(proj) = self
+                        .sinks
+                        .get_mut(permit(), sid)
+                        .and_then(|p| p.trees.get_mut(permit()).get_mut(&tree))
+                    else {
+                        continue;
+                    };
+                    if proj.retain_existing_expanded(&plane.dataset) {
+                        result.applied += 1;
+                    } else {
+                        result.revalidated += 1;
+                    }
+                    // 数据换代了，可见集无论如何都要重建
+                    proj.rebuild(&plane.dataset, &plane.root_tree, &scope);
+                }
+                result.dirty.push(tree);
                 result
             }
         }
@@ -716,38 +1038,39 @@ impl Engine {
     pub fn apply_search(&mut self, intent: SearchIntent) -> ApplyResult {
         let SearchIntent::Write { sink, tree, query } = intent;
         let query = if query.is_empty() { None } else { Some(query) };
-        let mut parked = std::mem::take(&mut self.tree_partition_scratch);
-        let outcome = match self.components.get_mut(&tree) {
-            Some(Component::Tree(t)) => {
-                let scope = t.search_scope.clone();
-                match locate_plane_mut(t, &mut parked, &self.sink_client_keys, &tree, sink) {
-                    PlaneMut::Tree(t) => {
-                        let changed = t.search_query != query;
-                        t.search_query = query;
-                        t.rebuild_visible_ids();
-                        Some((changed, t.visible_ids.first().cloned()))
-                    }
-                    PlaneMut::Partition(p) => {
-                        let changed = p.search_query != query;
-                        p.search_query = query;
-                        p.rebuild_visible_ids(&scope);
-                        Some((changed, p.visible_ids.first().cloned()))
-                    }
-                }
-            }
-            _ => None,
+        if !matches!(self.components.get(&tree), Some(Component::Tree(_))) {
+            return ApplyResult::default();
+        }
+        self.ensure_projection_seeded(sink);
+        let Some(Component::Tree(t)) = self.components.get(&tree) else {
+            unreachable!("上方已确认是 Tree")
         };
-        self.tree_partition_scratch = parked;
+        let Some((plane, _)) = plane_of(&self.components, &self.sink_client_keys, &tree, sink) else {
+            unreachable!("上方已确认是 Tree")
+        };
+        let scope = t.search_scope.clone();
+        let outcome = self
+            .sinks
+            .get_mut(permit(), sink)
+            .and_then(|p| p.trees.get_mut(permit()).get_mut(&tree))
+            .map(|proj| {
+                let changed = proj.search_query != query;
+                proj.search_query = query;
+                proj.rebuild(&plane.dataset, &plane.root_tree, &scope);
+                (changed, proj.first_visible())
+            });
         let Some((changed, first)) = outcome else {
             return ApplyResult::default();
         };
         let mut result = ApplyResult::default();
         if changed {
+            // 可见集变了：先让原选中留在视口内（随后的派生选中写入会再跟随一次）
+            self.follow_selection(sink, &tree);
             // 搜索引起的选中调整（派生步骤）：落到重建后可见集的首项；无可见项 = 显式空选。
             // applied 只计搜索词这一次写入；派生的选中写入不并入计数（同一棵树，已在 dirty 里）。
             result.applied = 1;
             result.dirty.push(tree.clone());
-            self.apply_selection(SelectionIntent::Write {
+            let _ = self.apply_selection(SelectionIntent::Write {
                 sink,
                 tree,
                 id: first,
@@ -756,7 +1079,7 @@ impl Engine {
         result
     }
 
-    /// 数据换代的派生步骤，只在事务 apply_data_update 内部调用：换代的那个数据面上
+    /// 数据换代的派生步骤，只在事务 apply_data_update 内部调用：读被换代那个数据面的各端，
     /// 搜索词清空、可见集按新数据重建（partition = Some(key) 指分区，None 指蓝本）。
     ///
     /// 这一步不带端，也不能触发 Write 的「选中落到首项」派生步骤 —— 数据更新后各端的选中
@@ -768,23 +1091,36 @@ impl Engine {
         partition: Option<&str>,
     ) -> ApplyResult {
         let mut result = ApplyResult::default();
-        let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
+        let sids = sinks_on_plane(
+            &self.components,
+            self.sinks.map(),
+            &self.sink_client_keys,
+            tree,
+            partition,
+        );
+        let Some(Component::Tree(t)) = self.components.get(tree) else {
             return result;
         };
-        match partition {
-            Some(key) => {
-                let scope = t.search_scope.clone();
-                if let Some(part) = t.sink_partitions.get_mut(key) {
-                    part.search_query = None;
-                    part.rebuild_visible_ids(&scope);
-                    result.dirty.push(tree.to_string());
-                }
-            }
-            None => {
-                t.search_query = None;
-                t.rebuild_visible_ids();
-                result.dirty.push(tree.to_string());
-            }
+        let scope = t.search_scope.clone();
+        for sid in sids {
+            let Some((plane, _)) = plane_of(
+                &self.components,
+                &self.sink_client_keys,
+                tree,
+                sid,
+            ) else {
+                continue;
+            };
+            let Some(proj) = self
+                .sinks
+                .get_mut(permit(), sid)
+                .and_then(|p| p.trees.get_mut(permit()).get_mut(tree))
+            else {
+                continue;
+            };
+            proj.search_query = None;
+            proj.rebuild(&plane.dataset, &plane.root_tree, &scope);
+            result.dirty.push(tree.to_string());
         }
         result
     }
