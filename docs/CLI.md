@@ -174,19 +174,19 @@ area(size)[border,drag]:Name
 - **内部指令直连**：若信号绑定的命令解析为内部 UI 指令（如 `__SHOW_LAYER__`），引擎在内存中同步执行，零进程开销。
 - **外部降级**：非内部指令则降级为外部 Shell 执行（按 `@` 前缀决定静默或阻塞，见 §5.2）。
 
-#### 信号池（共 8 个，触发条件严格对照源码）
+#### 信号池（共 9 个）
 
-| 信号 | 触发源（什么操作/事件 emit 它） | 前置条件 | 多端行为 | 已知限制 / 陷阱 |
+| 信号 | 触发源 | 前置条件 | 多端行为 | 已知限制 / 陷阱 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`select`** | 焦点树（`effective_focused_view()` 返回的 Tree）的选中发生变化：j/k/Enter/鼠标左键单击/双击/滚轮/搜索过滤/`@select`/`--after-select`/数据重载后选中重解析 | 当前生效焦点必须是 Tree 组件；选中 id 或 `{ids}`/`{paths}` 聚合串**相对上一次 emit 有变化** | 去重键按 sink 分桶——双端各自选中互不吞并；200ms 节流 + 尾沿兜底：窗口内不发也不记键，`flush_pending_updates` 每帧重试，最终选中 ≤200ms 必达 | 快速连按 j 只发一次（设计如此，不是 bug）；焦点不在 Tree 上时**永不触发**（即便选中 id 在数据里变了） |
-| **`click`** | 鼠标左键**单击** Tree 节点（`handle_content_click` 的 Down 分支） | Tree 必须声明 `click:` 前缀；单击同时会切换焦点到该节点 | 仅本端（点击来源端）emit | 不声明 `click:` 则单击只切焦点不发信号；双击会先发 `click` 再发 `confirm`（两个信号都到） |
-| **`confirm`** | ① 鼠标左键**双击** Tree 节点（间隔 < 300ms，`last_click_time` 判定）<br>② 按 Enter（`__ENTER__` 内部指令） | ① 双击路径：Tree 节点命中<br>② Enter 路径：焦点在 Tree 上 | 仅本端 | Enter 同时会**展开/折叠**当前节点（`__EXPAND__` 语义）再发 `confirm`——脚本若只想要"确认"不想要"展开"，需自己判断 |
-| **`right_click`** | 鼠标右键**单击或拖拽** Tree 节点 | 右键命中 Tree 节点 | 仅本端；**拖拽时连续 emit**（每帧一次，适合"刷漆式"批量标记） | 单击只发一次；拖拽中每帧都发，脚本需自己做去重或节流 |
-| **`focus`** | 组件**获得**键盘焦点：TAB / 方向键 / 图层循环 / 鼠标悬停 / 左键点击 / `@focus` / 图层显隐自动聚焦 / 浮层焦点恢复 | Tree 必须声明 `focus:` 前缀；写入本端投影覆盖层（operator 级 `@focus` 写全局账本并清本端覆盖层） | 仅本端（焦点变化来源端）emit | 不声明 `focus:` 则焦点切换静默；多端下 A 端 TAB 不会让 B 端收到 `focus` |
-| **`blur`** | 组件**失去**键盘焦点（被另一个组件取代） | 旧焦点组件存在 | 仅本端（失去焦点的那端）emit | 通过 `pending_blur` 挂起，由 `flush_pending_updates` 在渲染前统一消费——脚本在 blur 里推 IPC 是安全的（不会撞借用冲突） |
-| **`init`** | 引擎初始化完成后触发（全局仅一次）。 | **不带选中载荷**（`selected_entity` 为 `None`），纯粹通知脚本"引擎已就绪"。适合用于恢复 CWD、加载初始状态。需要选中项信息的脚本应绑定 `select` 信号。 |
-| **`reload`** | IPC 刷新 Tree 数据或分区数据后触发。 | 带有完整的选中载荷，脚本可据此刷新依赖该树的预览或状态。 |
-| **`quit_request`** | 用户按 `Esc`，且引擎处于**最干净状态**（无激活 Input、无浮动层、无搜索词） | Esc 先级联回退：关 Input → 关浮动层 → 清搜索；只有回到最干净状态再按 Esc 才 emit | 仅本端（按键来源端） | 引擎**绝不**自作主张退出——`quit_request` 是纯上下文钩子，脚本通过 `--on "quit_request=..."` 决定是弹确认框、保存草稿、还是 `@exit`；daemon 模式下 `q` = 断开本端投影（会话继续），`quit_request` 与进程形态无关 |
+| **`select`** | Tree 选中变化 | 焦点在 Tree | 去重键按 sink 分桶；200ms 节流 + 尾沿补发 | 快速连按只发一次 |
+| **`click`** | 鼠标左键单击 | Tree 声明 `click:` | 仅本端 | 双击会先发 `click` 再发 `confirm` |
+| **`confirm`** | 双击或 Enter | - | 仅本端 | Enter 同时会展开/折叠节点 |
+| **`right_click`** | 右键按下或拖拽 | - | 仅本端；拖拽时连续 emit | 适合框选标记，需脚本自行去重 |
+| **`focus`** | 组件获焦点 | Tree 声明 `focus:` | 仅本端 | TAB/方向键/点击均触发 |
+| **`blur`** | 组件失焦 | - | 仅本端 | **当前无法执行外部脚本**（仅支持内部指令，且实现有局限） |
+| **`init`** | 引擎初始化完成 | 全局仅一次 | 全局 | 不带选中载荷 |
+| **`reload`** | IPC 刷新数据后 | - | 全局/分区 | 携带完整选中载荷 |
+| **`quit_request`** | 最干净状态下按 Esc | 无浮层/输入/搜索 | 仅本端 | 引擎不自行退出，交脚本决策 |
 
 **信号时序契约**（脚本可依赖）：
 
@@ -321,17 +321,25 @@ area(size)[border,drag]:Name
 | 外部变量 | `{stree_var_KEY}` | 由 `@set-var KEY VALUE` 注入的自定义变量 |
 
 ### 5.2 双轨制执行模式
-- **默认模式**：挂起 TUI → 释放 TTY → 子进程继承终端 → 恢复 TUI → 触发 `refresh_engine_state`（清空 View 缓存并重载）。
-- **静默模式 (`@`)**：保留 TUI。引擎将命令派发至后台线程（`std::thread::spawn`）异步执行，stdin/stdout/stderr 重定向至 `/dev/null`。此举彻底切断了主线程与外部脚本的生命周期绑定，防止脚本内部回调 `stree update` 时导致 IPC 管道死锁。成功退出后通过通道通知主线程触发刷新——刷新落到**发起端生效焦点树**（多端运行时各端互不串刷）。失败不报错，交由脚本 IPC 推送。
-- **端身份传递（V5.0）**：静默执行的子进程环境自动携带发起端身份 `$STREE_CLIENT_KEY`。脚本将其回填给 `stree update --sink "$STREE_CLIENT_KEY"` 即可实现"哪个端发起，数据就写到哪个端"的定向反馈；省略 `--sink` 则写全局分区（与旧版逐位一致）。
+- **默认模式（交互式）**：引擎将命令作为子进程 spawn 并移交 TTY，主线程**不阻塞**（每 tick `try_wait` 探测退出）。在此期间，IPC 照常处理，因此**交互式脚本可以安全地同步调用 `stree update`**（如推送进度或状态栏消息），且能保证数据在编辑器退出前落地。
+- **静默模式 (`@`)**：引擎将命令派发至后台线程异步执行，stdio 重定向至 `/dev/null`。适用于不需要 TTY 的批量操作。
+- **前台执行 (`@exec`)**：通过 IPC `stree update @exec --cwd <dir> argv...` 触发。引擎将 argv 作为自己的子进程在前台运行，暂停绘制直到退出。这是“把要不要终端”的决策权交给运行时脚本的唯一方式（见 §8.0 `update` 子命令）。
+- **端身份传递（V5.0）**：所有子进程环境自动携带 `$STREE_CLIENT_KEY`。脚本将其回填给 `stree update --sink "$STREE_CLIENT_KEY"` 即可实现定向反馈。
 
 ---
 
-## 6. IPC 协议与系统指令
+### 6. IPC 协议与系统指令
 
-Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序，P13 起为单一格式；无版本位、无兼容读——CLI 与引擎同仓同编译，不存在混版本窗口）：
-`[4B target_len u32][8B data_len u64][4B meta_len u32][target (UTF-8)][data (UTF-8)][meta (UTF-8)]`
-（硬限制：`target_len ∈ 1..=128`，`data_len ≤ 512KB`，`meta_len ≤ 1024`；引擎处理完回写 `OK`，头校验失败回 `ERROR: Invalid header`）。
+Socket 路径通过 `$STREE_SOCK` 暴露。帧结构（大端序）：
+`[4B target_len u32][8B data_len u64][4B meta_len u32][target][data][meta]`
+（硬限制：`target_len ∈ 1..=128`，`data_len ≤ 512KB`，`meta_len ≤ 1024`）。
+
+**通信安全**：服务端采用非阻塞 I/O + 单连接每 tick 4MB 读预算防洪泛，不设硬性超时。
+
+#### View 图形与像素流
+View 组件现在原生支持两种图形内容：
+1. **`Graphic`**：预编码的 Kitty/Sixel 字节流。通过 `stree update ViewName` 推送，引擎自动处理 OSC 过滤与终端状态机保护。
+2. **`Pixels`**：裸 RGBA 数据。通过 `stree update ViewName --follow --pixels WxH` 推送，引擎按窗格尺寸重采样为半块字符（`▀`）渲染。Producer 无需关心终端尺寸。
 
 **meta 段（P13 单帧原子提交）**：极简键值对串 `"k=v|k=v"`，随数据帧携带元指令，与数据在同一 handler 栈内原子落地（`meta_len = 0` 即无 meta，纯数据帧行为与旧版逐位一致）：
 
@@ -506,7 +514,7 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 | `--on` | 可重复 | 内置默认 | 绑定按键/信号到行为，格式 `Where:What=Do` |
 | `--border-chars` | 可重复 | 无 | 自定义边框字符，格式 `Name:┌┐└┘│─`（按窗口名作用域；6 个字符依次为左上/右上/左下/右下/竖线/横线，不可有空格分隔） |
 | `--status-col` | String | `""` | 数据状态颜色规则 |
-| `--ui-colors` | String | `""` | UI 框架颜色主题 |
+| `--ui-colors` | String | `""` | UI 框架颜色主题（键：border_focused, view_focused 等） |
 | `--select` | String | 无 | 启动时预选指定 ID |
 | `--no-mouse` | Flag | false | 禁用鼠标 |
 | `--scroll-step` | u8 | `1` | 滚轮每次移动行数 |
@@ -547,23 +555,22 @@ printf "STREE_GRAPHIC\n" | cat - <(chafa -f sixel image.jpg) | stree update Prev
 
 ---
 
-## 10. 异步边界与防死锁契约 (必读)
+## 10. 新执行模型契约 (P-episode & P-fg-exec)
 
-引擎与外部脚本的混合执行模型极其强大，但若不遵守异步边界契约，极易引发主线程死锁或状态机混乱。以下是必须严格遵守的固定用法：
+### 10.1 交互式脚本现已安全
+由于引擎采用了 spawn + `try_wait` 模型，**交互式脚本（无 `@`）现在可以同步调用 `stree update`**。这保证了状态栏消息或数据刷新能在编辑器退出前准确落地，且不会导致主线程死锁。
 
-### 10.1 交互式脚本严禁回调 IPC (绝对红线)
-当 `--on` 绑定的脚本**不带 `@` 前缀**时，引擎会挂起 TUI，**阻塞主线程**等待脚本退出。
-* **死锁场景**：如果脚本内部调用了 `stree update` (如推送状态栏消息或刷新面板)，引擎主线程正在等待脚本退出，根本无法处理 IPC 请求，导致双方互相等待，终端彻底卡死。
-* **正确用法**：交互式脚本（如 `vim` 编辑文件）执行完毕后，**只能修改底层数据文件**（如 TSV、日志）。脚本 `exit 0` 后，引擎会自动恢复 TUI，并因检测到底层数据变化或自动触发 `refresh_engine_state` 来拉取最新数据。
-* **禁止指令**：在无 `@` 脚本中严禁出现 `stree update`、`stree @select`、`ipc_ok` 等任何 IPC 调用。
+### 10.2 `@exec` 前台执行
+当脚本需要在运行时决定是否交出终端（如根据文件类型决定是用 `nvim` 还是只推消息）时，应使用：
+```bash
+stree update @exec --cwd "$(dirname "$FILE")" nvim "$FILE"
+```
 
-### 10.2 静默脚本 (`@`) 的状态同步策略
-当绑定脚本带 `@` 前缀时，引擎将其丢入后台线程异步执行，不阻塞主循环。
-* **自动刷新机制**：引擎在静默脚本成功退出（`exit 0`）后，会自动触发 `trigger_reload()` 重新加载数据源。
-* **即时反馈**：如果需要在不退出脚本时更新 UI（如批量操作时实时显示红标），可以在脚本内部调用 `stree update MainTree` 和 `stree update "@set-var ..."`。因为主线程没被阻塞，IPC 请求能被正常处理。
-* **清理状态**：静默脚本在完成破坏性或批量操作后，应直接清理外部状态文件（如 `: > mark_pool`），并推送一次 UI 刷新，让状态变更即时生效。
+引擎会暂停绘制直到 nvim 退出，然后向脚本返回 OK。脚本可在收到 OK 后继续执行刷新逻辑。
 
-### 10.3 状态分层管理 (内部 vs 外部)
-* **引擎内部状态**：焦点位置、选中项 ID、滚动偏移、图层显隐。这些状态必须通过引擎的系统指令（如 `@select`、`@layout-show`）或内部指令（`__DOWN__`）来修改，绝不能由外部脚本直接重写引擎内存。
-* **业务外部状态**：文件标记池、剪贴板、书签列表、笔记拓扑关系。这些状态必须由外部脚本通过文件系统（如 `~/.config/stree-fm/mark_pool`）管理。在 `SourceCmd` 生成 TSV 流时，读取这些外部状态文件并附加为 `Tags`（如 `__marked__`），从而实现 UI 渲染与业务逻辑的解耦。引擎对此过程完全无感。
+### 10.3 状态分层管理
+
+引擎内部状态：焦点、选中、滚动、展开态。通过 IPC 元指令（--after-select）或系统指令（@select）修改。
+
+业务外部状态：标记池、剪贴板。由脚本通过文件系统管理，并在生成 TSV 时附加为 Tags。
 

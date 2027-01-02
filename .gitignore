@@ -10,4 +10,4 @@ Cargo.lock
 *.swo
 *.sh
 test/
-setset.sh
+rec/
