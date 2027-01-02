@@ -184,37 +184,8 @@ pub fn render_all<W: Write>(
     all_rects: &[(WindowRect, String, BorderStyle, usize)],
     out: &mut W,
 ) -> std::io::Result<()> {
-    // 【S6】声明本帧活动投影（原 impl 内逻辑前置：【P10】水合必须在 active_sink 就位后进行）
-    ctx.engine.sinks.active = sink.sink_id();
-
-    // 【P10】per-sink 视图内容水合：本端槽 ↔ 共享草稿字段零拷贝 swap —— 渲染管线照旧
-    // 读写 ViewState.content/graphic_dirty/needs_graphic_clear，帧尾换回本端槽。
-    // 本端缺槽时 hydrate 已懒种子（复制前台槽）。渲染体带 ? 提前返回也必须换回 →
-    // 拆 render_all_impl 包裹，换回无条件执行。
-    let mut view_scratch = ctx.engine.hydrate_view_scratch();
-    for (name, comp) in ctx.engine.components.iter_mut() {
-        if let Component::View(v) = comp {
-            if let Some(s) = view_scratch.get_mut(name) {
-                std::mem::swap(&mut v.content, &mut s.content);
-                std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
-                std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
-                std::mem::swap(&mut v.last_graphic_proto, &mut s.last_graphic_proto);
-            }
-        }
-    }
-    let r = render_all_impl(ctx, sink, all_rects, out);
-    for (name, comp) in ctx.engine.components.iter_mut() {
-        if let Component::View(v) = comp {
-            if let Some(s) = view_scratch.get_mut(name) {
-                std::mem::swap(&mut v.content, &mut s.content);
-                std::mem::swap(&mut v.graphic_dirty, &mut s.graphic_dirty);
-                std::mem::swap(&mut v.needs_graphic_clear, &mut s.needs_graphic_clear);
-                std::mem::swap(&mut v.last_graphic_proto, &mut s.last_graphic_proto);
-            }
-        }
-    }
-    ctx.engine.stash_view_scratch(view_scratch);
-    r
+    // 【阶段 3-2】不再有视图槽 ↔ 草稿区的 swap 水合：渲染器直接读 / 写本端（sid）的槽。
+    render_all_impl(ctx, sink, all_rects, out)
 }
 
 fn render_all_impl<W: Write>(
@@ -223,14 +194,11 @@ fn render_all_impl<W: Write>(
     all_rects: &[(WindowRect, String, BorderStyle, usize)],
     out: &mut W,
 ) -> std::io::Result<()> {
+    // 【阶段 2-2】本帧渲染的端：全部 per-sink 读取按它显式带端
+    let sid = sink.sink_id();
     let sink_size = sink.term_size();
     let term_width = sink_size.columns as usize;
     let term_height = sink_size.rows as usize;
-
-    // 【S6】声明本帧活动投影：per-sink 演示态（滚动/矩形）随 sink.sink_id 走。
-    // v1 单 sink id=0；Phase 2 多投影逐 sink 调 render_all 时天然 per-projection。
-    // 【P10】已在包裹层赋值（水合依赖），此处保留为幂等声明。
-    ctx.engine.sinks.active = sink.sink_id();
 
     // 【S5】force_full 两个来源：Engine.needs_relayout（布局真相/脏标记，原 prev_rects.clear() 语义）
     // 或本 sink 从未渲染过（per-sink prev_rects 为空，原"首帧 prev_rects.is_empty"语义）。
@@ -246,11 +214,12 @@ fn render_all_impl<W: Write>(
         out.queue(crossterm::terminal::Clear(
             crossterm::terminal::ClearType::All,
         ))?;
-        for comp in ctx.engine.components.values_mut() {
-            if let Component::View(v) = comp {
-                // 【修改】如果是 Graphic 且非空，则标记 dirty
-                if matches!(v.content, ViewContent::Graphic(_)) {
-                    v.graphic_dirty = true;
+        // 【修改】Graphic 且非空的视图标记 dirty（全量帧要重发图形）
+        // 【阶段 3-2】标记落在本端（正在渲染的端）的槽上
+        if let Some(p) = ctx.engine.sinks.content_mut(sid) {
+            for slot in p.values_mut() {
+                if matches!(slot.content, ViewContent::Graphic(_)) {
+                    slot.graphic_dirty = true;
                 }
             }
         }
@@ -297,22 +266,31 @@ fn render_all_impl<W: Write>(
             target_name
         };
 
-        // 【S6】per-sink 演示态在 components 可变借用前取好（滚动随投影，不随组件走）
-        let sink_tree_v = ctx.engine.tree_v_scroll_of(&rendering_name);
-        let sink_view_v = ctx.engine.view_scroll_of(&rendering_name);
-        // 【P7】h_scroll 与焦点同样随投影（本地覆盖 || 全局）
-        let sink_tree_h = ctx.engine.tree_h_scroll_of(&rendering_name);
-        let sink_view_h = ctx.engine.view_h_scroll_of(&rendering_name);
-        // 【P8】选中随投影（本端覆盖 || 全局组件字段）：渲染高亮行读本端生效选中
-        let (sink_tree_sel, _) = ctx.engine.tree_selection_of(&rendering_name);
+        // 【S6 / 阶段 2-2】per-sink 演示态按「正在渲染的端」(sid) 读取，在 components 可变借用前取好
+        let sink_tree_v = ctx.engine.tree_v_scroll_of(sid, &rendering_name);
+        let sink_view_v = ctx.engine.view_scroll_of(sid, &rendering_name);
+        // 【P7】h_scroll 与焦点同样随投影
+        let sink_tree_h = ctx.engine.tree_h_scroll_of(sid, &rendering_name);
+        let sink_view_h = ctx.engine.view_h_scroll_of(sid, &rendering_name);
+        // 【P8】选中随投影：渲染高亮行读本端生效选中
+        let (sink_tree_sel, _) = ctx.engine.tree_selection_of(sid, &rendering_name);
+        // 【阶段 2-1】可见集 / 展开标记 / 搜索高亮随端：读本端投影（数据面仍读 TreeState）。
+        // 直取字段而不调 &self 方法：下方还要可变借用 components，方法借用会与之互斥。
+        let sink_tree_proj = ctx
+            .engine
+            .sinks
+            .get(sid)
+            .and_then(|p| p.trees.get(&rendering_name));
+        // 【阶段 3-1】该端的数据面当前代（分区或蓝本），渲染器不再接触 TreeState
+        let sink_tree_data = ctx.engine.tree_generation_of(sid, &rendering_name);
 
-        // 【P7】焦点高亮读本端生效焦点（本地覆盖 || 全局）：双端各自聚焦互不抢框。
+        // 【P7】焦点高亮读本端生效焦点：双端各自聚焦互不抢框。
         // 必须在 components 可变借用之前取值 —— focused_view_of 是 &self 全引擎
-        // 方法，与下方 get_mut 字段借用互斥（旧代码读 focus.current 字段可拆借，方法不行）。
-        // 渲染期无事件上下文：本帧渲染的即前台端，sinks.active 就是本帧渲染端 sid。
+        // 方法，与下方 get_mut 字段借用互斥。
+        // 【阶段 2-2】按正在渲染的端 sid 读取，不再经共享游标。
         let is_focused = ctx
             .engine
-            .focused_view_of(ctx.engine.sinks.active)
+            .focused_view_of(sid)
             .as_deref()
             == Some(name.as_str());
 
@@ -348,7 +326,11 @@ fn render_all_impl<W: Write>(
         // 不能与 renderer 对 sink.cursor_slot() 的借用共存；其余组件照旧。
         if let Some(comp) = comp_opt {
             match comp {
-                Component::Tree(t) => {
+                Component::Tree(_) => {
+                    // 组件存在则数据面必存在（plane_of 对 Tree 组件恒有值）
+                    let Some(data) = sink_tree_data else {
+                        continue;
+                    };
                     let mut renderer = WindowRenderer::new(
                         &mut curr_buffer,
                         safe_rect,
@@ -359,27 +341,37 @@ fn render_all_impl<W: Write>(
                     );
                     render_tree_comp(
                         &mut renderer,
-                        t,
+                        &data,
                         ctx.style_engine,
-                        sink_tree_v.unwrap_or(0),
-                        sink_tree_h.unwrap_or(0),
+                        sink_tree_v,
+                        sink_tree_h,
                         sink_tree_sel.as_deref(),
+                        sink_tree_proj,
                         is_focused,
                         &ctx.engine.ui_theme,
                     )?;
                 }
-                Component::View(v) => {
+                Component::View(_) => {
+                    // 本端的视图槽（端就位时播种；【阶段 3-2】渲染器直接读写它）
+                    let Some(slot) = ctx
+                        .engine
+                        .sinks
+                        .content_mut(sid)
+                        .and_then(|slots| slots.get_mut(&rendering_name))
+                    else {
+                        continue;
+                    };
                     render_view_cached(
                         sink,
                         &mut curr_buffer,
-                        v,
+                        slot,
                         safe_rect,
                         *border,
                         is_floating,
                         is_focused,
                         &rendering_name,
-                        sink_view_v.unwrap_or(0),
-                        sink_view_h.unwrap_or(0),
+                        sink_view_v,
+                        sink_view_h,
                         &mut pending_graphics,
                         &mut pending_clears,
                         &ctx.engine.ui_theme,
@@ -447,6 +439,7 @@ fn render_all_impl<W: Write>(
         // kitty GTP 图像在独立图形层，空格擦不掉；在擦除前发删除信号。
         // 单窗格场景下 d=A（删全部）够用；多窗格时需改为按 ID 删。
         // BAD SMELL ! HERE is POLICY
+        //Kitty 全局擦除债务 (BAD SMELL)：L450 的 \x1b_Ga=d,d=A\x1b\\ 是硬编码的全局擦除策略。当前单实例 Kitty 够用，但若支持 Sixel 或多 Kitty ID 局部擦除，此处必须重构为按 pending_clears 遍历发送特定 ID 的删除指令。严禁在此处盲目追加其他图形协议的擦除符。
         let _ = out.write_all(b"\x1b_Ga=d,d=A\x1b\\");
     }
     clear_pending_graphics(out, &pending_clears)?;
@@ -484,8 +477,14 @@ fn render_all_impl<W: Write>(
 
     // 4. 将内容放回视图，供下次全屏重绘使用
     for (view_name, content) in recovered_content {
-        if let Some(Component::View(v)) = ctx.engine.components.get_mut(&view_name) {
-            v.content = ViewContent::Graphic(content);
+        // 【阶段 3-2】内容放回本端的槽
+        if let Some(slot) = ctx
+            .engine
+            .sinks
+            .content_mut(sid)
+            .and_then(|slots| slots.get_mut(&view_name))
+        {
+            slot.content = ViewContent::Graphic(content);
         }
     }
 
@@ -536,23 +535,28 @@ pub fn calc_scroll_offset(
 
 fn render_tree_comp(
     renderer: &mut WindowRenderer,
-    t: &mut crate::app::TreeState,
+    data: &crate::app::tree::TreeData,
     style_engine: &crate::style::StyleEngine,
     scroll_offset: usize,
     h_scroll: usize,
     selected_id: Option<&str>,
+    proj: Option<&crate::app::tree::TreeProjection>,
     is_focused: bool,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
     let max_rows = renderer.content_height() as usize;
-    // 【S3】渲染只读滚动：回写收口在导航期（event_handler 四条事件路径 + navigation 的
-    // scroll_half_page）与主循环渲染前（Engine::recalc_all_tree_scrolls）。
+    // 端尚未播种（理论不达：端在创建时播种）→ 空投影，渲染为「No data available」
+    let empty = crate::app::tree::TreeProjection::default();
+    let proj = proj.unwrap_or(&empty);
+    // 【S3】渲染只读滚动：回写收口在选中值域的派生步骤（write.rs follow_selection，随每次
+    // 选中/可见集 apply 落到本端滚动槽；原主循环渲染前的 recalc_all_tree_scrolls 已随 C14 删除）。
     // 【S6】scroll_offset 由 render_all 按 per-sink 演示态传入（原读 t.v_scroll 字段）。
     // 【P7】h_scroll 同样由 render_all 按 per-sink 演示态传入（原读 t.h_scroll 字段）。
     // 【P8】selected_id 由 render_all 按 per-sink 生效选中传入（原读 t.selected_id 字段）。
     let drawn = draw_tree_window(
         renderer,
-        t,
+        data,
+        proj,
         style_engine,
         scroll_offset,
         h_scroll,
@@ -568,7 +572,7 @@ fn render_tree_comp(
 
 fn render_view_comp(
     renderer: &mut WindowRenderer,
-    v: &mut crate::app::ViewState,
+    slot: &mut crate::app::view::ViewSlot,
     safe_rect: WindowRect,
     is_focused: bool,
     rendering_name: &str,
@@ -578,9 +582,9 @@ fn render_view_comp(
     pending_clears: &mut Vec<(u16, u16, u16, u16, bool)>,
     ui_theme: &crate::style::UiTheme,
 ) -> std::io::Result<()> {
-    match &v.content {
+    match &slot.content {
         ViewContent::Graphic(_) => {
-            if v.graphic_dirty {
+            if slot.graphic_dirty {
                 let offset_x = safe_rect.start_col + 1;
                 let offset_y = safe_rect.start_row + 1;
                 let img_w = renderer.content_width();
@@ -588,7 +592,7 @@ fn render_view_comp(
 
                 // 【核心优化】用 mem::take 移走内容，避免 4MB clone！
                 // 渲染完毕后在函数末尾放回去
-                if let ViewContent::Graphic(bytes) = std::mem::take(&mut v.content) {
+                if let ViewContent::Graphic(bytes) = std::mem::take(&mut slot.content) {
                     pending_graphics.push((
                         offset_x,
                         offset_y,
@@ -598,27 +602,27 @@ fn render_view_comp(
                         bytes,
                     ));
                 }
-                v.graphic_dirty = false;
+                slot.graphic_dirty = false;
             }
         }
         ViewContent::Text(text) => {
-            if v.needs_graphic_clear {
+            if slot.needs_graphic_clear {
                 let offset_x = safe_rect.start_col + 1;
                 let offset_y = safe_rect.start_row + 1;
                 let img_w = renderer.content_width();
                 let img_h = renderer.content_height();
-                let need_gtp = v.last_graphic_proto == Some(crate::app::view::GraphicProto::Kitty);
+                let need_gtp = slot.last_graphic_proto == Some(crate::app::view::GraphicProto::Kitty);
                 pending_clears.push((offset_x, offset_y, img_w, img_h, need_gtp));
-                v.needs_graphic_clear = false;
+                slot.needs_graphic_clear = false;
             }
 
             // 【S6】scroll_offset / 【P7】h_scroll 均由 render_all 按 per-sink 演示态传入
-            // （原读 v.scroll_offset / v.h_scroll 字段）
+            // （原读 ViewState.scroll_offset / h_scroll 字段）
 
             let lines: Vec<&str> = text.lines().collect();
             let max_rows = renderer.content_height() as usize;
             // 【S1】max_offset 不再存储，渲染用本窗口尺寸现算（多投影各算各的，互不污染）
-            let actual_offset = scroll_offset.min(v.max_offset_for(max_rows));
+            let actual_offset = scroll_offset.min(slot.max_offset_for(max_rows));
             let color = if is_focused {
                 ui_theme.view_focused
             } else {
@@ -707,7 +711,7 @@ fn render_input_comp(
 fn render_view_cached(
     sink: &mut dyn RenderSink,
     buffer: &mut Buffer,
-    v: &mut crate::app::ViewState,
+    slot: &mut crate::app::view::ViewSlot,
     safe_rect: WindowRect,
     border: BorderStyle,
     is_floating: bool,
@@ -730,12 +734,12 @@ fn render_view_cached(
     let base_y = safe_rect.start_row + offset_y;
 
     let cacheable = !view_cache_disabled()
-        && matches!(v.content, ViewContent::Text(_))
-        && !v.needs_graphic_clear;
+        && matches!(slot.content, ViewContent::Text(_))
+        && !slot.needs_graphic_clear;
 
     if cacheable {
         let key = view_cache_key(
-            v,
+            slot,
             content_w,
             content_h,
             scroll_v,
@@ -763,11 +767,11 @@ fn render_view_cached(
             border,
             is_floating,
             &mut dummy_cursor,
-            v.tab_width,
+            slot.tab_width,
         );
         render_view_comp(
             &mut renderer,
-            v,
+            slot,
             safe_rect,
             is_focused,
             name,
@@ -791,11 +795,11 @@ fn render_view_cached(
         border,
         is_floating,
         &mut dummy_cursor,
-        v.tab_width,
+        slot.tab_width,
     );
     render_view_comp(
         &mut renderer,
-        v,
+        slot,
         safe_rect,
         is_focused,
         name,
@@ -811,7 +815,7 @@ fn render_view_cached(
 /// 【Phase3】缓存键：内容 FNV-1a 哈希 + 尺寸/滚动/tab/焦点/浮层 混入。
 /// 用哈希不用版本号：哈希自维护，版本号要在每个内容写入点手动 bump，漏一个就串帧。
 fn view_cache_key(
-    v: &crate::app::ViewState,
+    slot: &crate::app::view::ViewSlot,
     cw: u16,
     ch: u16,
     scroll_v: usize,
@@ -820,7 +824,7 @@ fn view_cache_key(
     floating: bool,
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    if let ViewContent::Text(t) = &v.content {
+    if let ViewContent::Text(t) = &slot.content {
         for b in t.as_bytes() {
             h ^= *b as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -831,7 +835,7 @@ fn view_cache_key(
         ch as u64,
         scroll_v as u64,
         scroll_h as u64,
-        v.tab_width as u64,
+        slot.tab_width as u64,
         focused as u64,
         floating as u64,
     ] {
