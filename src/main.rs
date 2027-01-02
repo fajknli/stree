@@ -122,6 +122,10 @@ enum Commands {
         /// 【Phase2】多行文本帧分隔：以 \0 为帧边界（默认行分隔只适合单行帧）。隐含 --follow。
         #[arg(long)]
         nul: bool,
+        /// 【P-fg-exec】仅配合 target=@exec：子进程的工作目录。引擎从不 chdir，
+        /// 不指定时继承 stree 的启动目录（不是浏览目录）。
+        #[arg(long)]
+        cwd: Option<String>,
     },
     /// 列出注册表中的 stree 实例（ping 探活）
     Ls,
@@ -151,6 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         follow,
         pixels,
         nul,
+        cwd,
     }) = cli.command
     {
         return ipc::run_ctrl_command(
@@ -162,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             follow,
             pixels.as_deref(),
             nul,
+            cwd.as_deref(),
         );
     }
     if let Some(Commands::Ls) = cli.command {
@@ -257,7 +263,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = app::Engine::new(engine_config);
 
     if let Some(ref id) = cli.select {
-        let focused_name = if let app::Focus::Component(name) = &engine.focus.current {
+        let focused_name = if let app::Focus::Component(name) = &*engine.focus.current {
             name.clone()
         } else {
             String::new()
@@ -337,10 +343,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 【I3】完成事件先于传输帧。终端恢复写进 out，与首帧同批 flush（D11）。
-        if engine.poll_interactive_episode() {
+        // 【P-fg-exec I6】先给 parked 的 @exec 请求方写回执：它活着 ⇒ 刷新归它；
+        // 没有 parked ⇒ 引擎兜底（键绑定路径与旧版逐位一致）。
+        if let Some((origin, dims)) = engine.poll_interactive_episode() {
             if runner::restore_tui_into(&mut out) {
                 runner::drain_terminal_events();
             }
+            let requestor_alive = ipc_server.finish_parked();
+            engine.complete_episode(origin, dims, requestor_alive);
         }
 
         let owned_by_child = engine.terminal_owned_by_child();
@@ -369,23 +379,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             engine.mark_all_dirty();
         }
         sink.set_term_size(ui::TermSize { columns, rows });
-        engine.sinks.active = sink.sink_id();
+        // 【阶段 2-1】端就位：帧起点播种交互面（与 daemon_sink_pass 同一处位置；幂等）
+        engine.ensure_projection_seeded(sink.sink_id());
 
         if signal::check_and_clear_reload() {
             engine.overlay_stack.clear();
             engine.trigger_reload();
         }
 
-        ipc_server.try_accept_and_poll(|frame| {
-            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
-            frame.meta.stream.as_deref() != Some("1")
+        // 【P-fg-exec】@exec 在此受理并 spawn（引擎此刻在前台组，tcsetpgrp 合法）。
+        // 返回 true = 有 parked 请求方死亡（连接 EOF）⇒ 撤销 episode（I2 三一）。
+        let parked_died = ipc_server.try_accept_and_poll(|frame| {
+            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows)
         });
 
-        engine.drain_async_channels(columns, rows);
+        // 【P-fg-exec I2】撤销序列：请求方死了，episode 必须跟着结束。
+        // teardown 只杀组 + 夺回终端，不做 TUI 恢复（它此前只在进程退出路径用过）；
+        // 这是第一次在「引擎继续运行」前提下调用 ⇒ 必须补齐到与正常收尾同态：
+        // 恢复 TUI + force_full，否则屏幕停在 suspend 态。
+        if parked_died && engine.interactive.is_some() {
+            if runner::teardown_episode(&mut engine) {
+                let _ = runner::restore_tui_into(&mut out);
+            }
+            engine.needs_relayout = true;
+            engine.mark_all_dirty();
+        }
+
+        engine.drain_async_channels(sink.sink_id(), columns, rows);
 
         // 【P-episode I2】终端归子进程：不布局、不读键盘、不渲染。
         // IPC 照常 apply（所以 OK 语义不变，仍是"已应用"），只是画不出去。
-        if owned_by_child {
+        // 【P-fg-exec I3】门控必须读活值：顶部的 owned_by_child 只是快照，供 size/layout 用；
+        // 上面的 IPC drain 可能刚 spawn 了 @exec，若放行进 event::poll/read，
+        // 后台组读控制终端会收 SIGTTIN 被停住 ⇒ 主循环冻死、收不了尸、还不回终端。
+        if engine.terminal_owned_by_child() {
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
@@ -394,7 +421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 1. 布局系统：只计算一次，得到物理真相
         // ==========================================
         // 【新增】在计算布局前，先解析 Auto 高度
-        engine.precalculate_auto_sizes(columns, rows);
+        engine.precalculate_auto_sizes(sink.sink_id(), columns, rows);
 
         let mut all_rects = engine.layout.calc_all_rects(columns, rows);
 
@@ -405,13 +432,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut view_rects_info = std::collections::HashMap::new();
 
+        // View 与 Tree 窗口都记（View：滚动钳制；Tree：选中跟随滚动的视口高度）
         for (rect, name, border, _z) in all_rects.iter() {
-            if let Some(app::Component::View(_)) = engine.components.get(name) {
+            if let Some(app::Component::View(_) | app::Component::Tree(_)) =
+                engine.components.get(name)
+            {
                 let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
                 view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
             }
         }
-        engine.update_view_rects(view_rects_info);
+        engine.update_view_rects(sink.sink_id(), view_rects_info);
 
         // ==========================================
         // 2. 事件处理 (拖拽系统：纯物理拦截)
@@ -540,7 +570,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             for key_event in &key_events {
-                // 【R3】事件 origin = 本地 sink；选中写入按它落端，不依赖 sinks.active
+                // 【R3】事件 origin = 本地 sink；选中写入按它落端
                 if engine.handle_key_event(sink.sink_id(), key_event, &all_rects, columns, rows) {
                     break 'main_loop;
                 }
@@ -583,18 +613,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         engine.flush_pending_updates(sink.sink_id(), columns, rows);
 
         // 【新增】预计算状态栏文本
-        engine.update_status_bars(columns, rows, &all_rects);
+        engine.update_status_bars(sink.sink_id(), columns, rows, &all_rects);
 
         // 【重构】统一收口异步视图接收逻辑
         engine.process_async_view_updates(columns, rows);
 
         // 【重构】初始化引擎状态
-        engine.initialize_if_needed(columns, rows);
-
-        // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（渲染只读，回写收口在导航期+此处）。
-        // 覆盖：启动 select_id、IPC @select/@update、异步数据装载，以及事件路径的兜底。
-        // 老行为=渲染期逐 Tree 回写（含非焦点 Tree），此处全体重算是其等价替代；幂等。
-        engine.recalc_all_tree_scrolls(&all_rects);
+        engine.initialize_if_needed(sink.sink_id(), columns, rows);
 
         let mut ctx = ui::RenderCtx {
             engine: &mut engine,
@@ -624,9 +649,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 【P9】前台退出打印 = sink 0 生效焦点的生效选中（TAB/点击现走覆盖层，全局字段可能滞后）
     // 退出打印无事件上下文：读活动端生效焦点（同 P9 口径）。
-    if let Some(name) = engine.focused_view_of(engine.sinks.active) {
+    if let Some(name) = engine.focused_view_of(0) {
         if let Some(app::Component::Tree(_)) = engine.components.get(&name) {
-            let (sel_id, _) = engine.tree_selection_of(&name);
+            let (sel_id, _) = engine.tree_selection_of(0, &name);
             if let Some(id) = sel_id {
                 println!("{}", id);
             }
@@ -791,7 +816,11 @@ fn run_daemon_loop(
         }
 
         // ---- 【P-episode I3】ingest 内序：完成事件 → 段落收尾 → 传输帧 → 异步 ----
-        let _ = engine.poll_interactive_episode();
+        // 【P-fg-exec I6】daemon 同样按「有没有回执要写」分流（phase 1 无 parked，恒走兜底）
+        if let Some((origin, dims)) = engine.poll_interactive_episode() {
+            let requestor_alive = ipc_server.finish_parked();
+            engine.complete_episode(origin, dims, requestor_alive);
+        }
 
         for sid in attach.accept_pending() {
             let mut s = ui::BasicSink::with_sink_id(sid);
@@ -826,12 +855,11 @@ fn run_daemon_loop(
         // 【I3】IPC drain 从原 L772 移到此处（完成事件之后）。
         // 因果：apply → 写 OK → CLI 读到 EOF → 脚本 exit → ExecDone/try_wait 观察到退出
         // ⇒ 观察到退出时帧必已在内核收缓冲 ⇒ 同 tick 必被读到 ⇒ 一帧。
-        ipc_server.try_accept_and_poll(|frame| {
-            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows);
-            frame.meta.stream.as_deref() != Some("1")
+        let _ = ipc_server.try_accept_and_poll(|frame| {
+            engine.handle_ipc_update(&frame.target, &frame.data, &frame.meta, columns, rows)
         });
 
-        engine.drain_async_channels(columns, rows);
+        engine.drain_async_channels(app::VOID_SINK, columns, rows);
 
         while let Ok((rsid, rcmd)) = run_rx.try_recv() {
             attach.send_run_frame(rsid, &rcmd);
@@ -851,7 +879,7 @@ fn run_daemon_loop(
                 sink_layouts.remove(id);
                 // 【P7a】断连回收：该投影的演示态（滚动/焦点/h_scroll）一并清除，
                 // 防止长会话多端进出导致 sink_view_states 无界增长（P6a' 审计项）
-                engine.sinks.states.remove(id);
+                engine.sinks.disconnect(*id);
                 // 【P12a】端身份映射随会话移除（重连 = 新 sid 重新 HELLO 登记）
                 engine.sink_client_keys.remove(id);
             }
@@ -923,7 +951,7 @@ fn run_daemon_loop(
         if let Some(id) = detached {
             sinks.remove(&id);
             sink_layouts.remove(&id);
-            engine.sinks.states.remove(&id);
+            engine.sinks.disconnect(id);
             engine.sink_client_keys.remove(&id); // 【P12a】端身份同款回收（重连 = 新 sid 重新 HELLO）
         }
 
@@ -973,6 +1001,10 @@ fn daemon_sink_pass(
                     // 【P12a】端身份登记：cwd 等 per-sink 持久分区以 client_key 为键
                     // （重连换 sid 不失忆；HELLO 到达于该端首个 sink pass = 键处理前，时序天然正确）
                     engine.sink_client_keys.insert(sid, key.clone());
+                    // 【阶段 2-1】身份可能让该端的数据面从蓝本切到它的分区：树投影就位后
+                    // 按新数据面重建可见集（展开态 / 搜索词是本端的，保留）
+                    engine.ensure_projection_seeded(sid);
+                    engine.rebuild_tree_projections(sid);
                 }
                 // 【P-episode】ExecDone 在共享段 retain 已被全部摘走（不限 eid），
                 // 此处不可达。用通配符而非具名臂：一是穷尽性要求，二是不留“像在生效”的假分支。
@@ -1010,12 +1042,9 @@ fn daemon_sink_pass(
     }
 
     // 【S6】帧起点声明活动投影（per-sink 演示态随 sid 落位）
-    engine.sinks.active = sid;
-    // 【P12b】pass 级分区水合：该端 HELLO 登记了 client_key 且某树存在其分区 →
-    // 分区数据换入 TreeState（渲染/导航/状态栏/emit 载荷全部按分区取数），pass 尾换回。
-    // 无 HELLO / 无分区 → 无操作，整条管线逐位等价旧版。HELLO 在上方 up_events
-    // 归集时已登记，时序天然正确。
-    engine.hydrate_tree_partitions();
+    // 【阶段 2-1】端就位：首个 pass 起点播种交互面（带 HELLO 的端已在上方按身份播种）。
+    // 数据面按端直取（Rc<TreeData>，阶段 3-1），pass 不再需要分区水合与换回。
+    engine.ensure_projection_seeded(sid);
 
     // ==========================================
     // 布局系统（【P2】per-sink 缓存）：旗标净 + 指纹/尺寸不变时复用上次矩形集，
@@ -1024,26 +1053,29 @@ fn daemon_sink_pass(
     // 指纹在管线后取稳态：precalculate 会重写 auto_overrides（冻结魔法），
     // 命中判定必须以收敛后的值为准，否则缓存永远打不中。
     // ==========================================
-    let fp = engine.layout_fingerprint(cols_x, rows_x);
+    let fp = engine.layout_fingerprint(sid, cols_x, rows_x);
     let cache_ok = !*relayout_tick
         && !engine.needs_relayout
         && layout_cache.dims == (cols_x, rows_x)
         && layout_cache.fingerprint == fp;
     if !cache_ok {
-        engine.precalculate_auto_sizes(cols_x, rows_x);
+        engine.precalculate_auto_sizes(sid, cols_x, rows_x);
         let rects = engine.layout.calc_all_rects(cols_x, rows_x);
         engine.rebuild_draggable_edges(cols_x, rows_x);
 
         let mut view_rects_info = std::collections::HashMap::new();
+        // View 与 Tree 窗口都记（View：滚动钳制；Tree：选中跟随滚动的视口高度）
         for (rect, name, border, _z) in rects.iter() {
-            if let Some(app::Component::View(_)) = engine.components.get(name) {
+            if let Some(app::Component::View(_) | app::Component::Tree(_)) =
+                engine.components.get(name)
+            {
                 let (inner_w, inner_h) = crate::layout::content_size(rect, *border);
                 view_rects_info.insert(name.clone(), (inner_h as usize, inner_w, inner_h));
             }
         }
         *layout_cache = SinkLayoutCache {
             dims: (cols_x, rows_x),
-            fingerprint: engine.layout_fingerprint(cols_x, rows_x),
+            fingerprint: engine.layout_fingerprint(sid, cols_x, rows_x),
             rects,
             view_info: view_rects_info,
         };
@@ -1056,14 +1088,12 @@ fn daemon_sink_pass(
     // 无 drag 时空转（process_drag_frame 入口 resize_target 守卫），稳态缓存不受扰。
     engine.process_drag_frame(&mut all_rects, cols_x, rows_x);
     let cached_view_info = layout_cache.view_info.clone();
-    engine.update_view_rects(cached_view_info);
+    engine.update_view_rects(sid, cached_view_info);
 
     // 上行键盘：与前台的 key_events 处理同位置（布局真相之后、渲染之前）
     for k in pending_keys.drain(..) {
         // 【R3】事件 origin = 该投影的 sid
         if engine.handle_key_event(sid, &k, &all_rects, cols_x, rows_x) {
-            // 【P12b】提前退出路径也要换回分区（配对纪律；下次 pass 的防御 stash 同样兜底）
-            engine.stash_tree_partitions();
             return Ok(true);
         }
     }
@@ -1102,19 +1132,15 @@ fn daemon_sink_pass(
         all_rects = engine.layout.calc_all_rects(cols_x, rows_x);
         // v1 post-key 只重算 rects（不重跑 precalculate/drag）；缓存同步矩形与稳态指纹
         layout_cache.rects = all_rects.clone();
-        layout_cache.fingerprint = engine.layout_fingerprint(cols_x, rows_x);
+        layout_cache.fingerprint = engine.layout_fingerprint(sid, cols_x, rows_x);
     }
     engine.needs_relayout = *relayout_tick;
 
     engine.expire_status_messages();
     engine.flush_pending_updates(sid, cols_x, rows_x);
-    engine.update_status_bars(cols_x, rows_x, &all_rects);
+    engine.update_status_bars(sid, cols_x, rows_x, &all_rects);
     engine.process_async_view_updates(cols_x, rows_x);
-    engine.initialize_if_needed(cols_x, rows_x);
-
-    // 【S3】渲染前统一重算所有可见 Tree 的 v_scroll（per-sink，按 active_sink；
-    // daemon 覆盖 IPC @select/@update 路径）
-    engine.recalc_all_tree_scrolls(&all_rects);
+    engine.initialize_if_needed(0, cols_x, rows_x);
 
     let mut ctx = ui::RenderCtx {
         engine,
@@ -1125,8 +1151,6 @@ fn daemon_sink_pass(
 
     // 帧下发（该端无会话/空转帧时内部直接返回）
     attach.send_frame(sid, &frame_out, sink);
-    // 【P12b】pass 尾换回：分区演化结果入库，全局内容归位（下一 pass / 共享段读全局）
-    engine.stash_tree_partitions();
     Ok(false)
 }
 
