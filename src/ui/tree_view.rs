@@ -1,12 +1,16 @@
 use super::renderer::WindowRenderer;
 use super::TextStyle;
-use crate::app::TreeState;
+use crate::app::tree::{TreeData, TreeProjection};
 use crate::style::{StyleEngine, UiTheme};
 
-/// 【提纯】Tree 组件不再关心绝对坐标和边框开销
+/// 【提纯】Tree 组件不再关心绝对坐标和边框开销。
+/// 【阶段 2-1】proj = 该端的交互面投影（可见集、深度、展开标记、搜索高亮）；
+/// 【阶段 3-1】data = 该端的数据面当前代（实体、父子关系）—— 两者随端组合，
+/// 渲染器不接触 TreeState（蓝本），也不读任何交互态。
 pub fn draw_tree_window(
     renderer: &mut WindowRenderer,
-    tree: &TreeState,
+    data: &TreeData,
+    proj: &TreeProjection,
     style_engine: &StyleEngine,
     scroll_offset: usize,
     h_scroll: usize,
@@ -20,11 +24,11 @@ pub fn draw_tree_window(
     }
 
     let start = scroll_offset;
-    let end = (start + max_rows).min(tree.visible_ids.len());
+    let end = (start + max_rows).min(proj.visible_ids.len());
     let mut drawn = 0;
 
     // 获取搜索词（如果有）
-    let query_opt = tree.search_query.as_deref().filter(|q| !q.is_empty());
+    let query_opt = proj.search_query.as_deref().filter(|q| !q.is_empty());
 
     let _highlight_start = "\x1b[38;2;201;59;59m";
     let _highlight_end = "\x1b[39m";
@@ -32,17 +36,17 @@ pub fn draw_tree_window(
     // 【平铺优化】全局判定：这棵树是否真的有层级（有 relations 且至少一处非空子节点）。
     // 无层级 → 整树按"可选列表"渲染，压掉缩进与箭头槽，只留 1 格左边距；
     // 有层级 → 完全走原逻辑。用全局判定而非逐行 depth==0，避免展开/折叠时根行左右跳动。
-    let is_flat = !tree
+    let is_flat = !data
         .dataset
         .child_index
         .iter()
         .any(|(_, kids)| !kids.is_empty());
 
     for i in start..end {
-        let id = &tree.visible_ids[i];
-        let depth = tree.visible_depths[i];
+        let id = &proj.visible_ids[i];
+        let depth = proj.visible_depths[i];
         // 【P2-5】IPC 坏数据防御：entity 不在 dataset 里就跳过该行，避免 panic
-        let entity = match tree.dataset.entity_map.get(id) {
+        let entity = match data.dataset.entity_map.get(id) {
             Some(e) => e,
             None => continue,
         };
@@ -55,8 +59,8 @@ pub fn draw_tree_window(
             for _ in 0..depth * 2 {
                 display.push(' ');
             }
-            let has_children = tree.dataset.child_index.contains_key(id);
-            let is_expanded = tree.expanded_ids.contains(id);
+            let has_children = data.dataset.child_index.contains_key(id);
+            let is_expanded = proj.expanded_ids.contains(id);
             if has_children {
                 display.push(if is_expanded { 'v' } else { '>' });
             } else {
@@ -117,7 +121,7 @@ pub fn draw_tree_window(
         drawn += 1;
     }
 
-    if drawn == 0 && tree.visible_ids.is_empty() {
+    if drawn == 0 && proj.visible_ids.is_empty() {
         let style = TextStyle {
             fg: if is_focused {
                 ui_theme.view_focused
