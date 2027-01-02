@@ -10,11 +10,11 @@
 //   @select    → operator_select（Broadcast，作用域由 --sink 决定）
 //
 // apply_data_update（附录 C）的固定次序，单 handler 栈，flush 后才渲染：
-//   1. 换代：蓝本或分区换入新数据；展开态在新数据里剔除已不存在的 id（E2 / E3）
+//   1. 换代：蓝本或分区换入新的一代（Rc<TreeData>）；各端展开态在新数据里剔除已不存在的 id（E2 / E3）
 //   2. 种子重解析（仅蓝本换代）：Seed —— 旧种子有效则保持，否则原位回退，
 //      原无种子则取首项（附录 B 的 S17 / S18 / S20）
 //   3. 逐端保持性重校验：Revalidate（S22–S24），各端按自身数据面解析
-// 阶段 3（代际化）落地后，第 1 步改为换入 Rc<TreeData> 新代，本文件的编排次序不变。
+// 阶段 3-1（代际化）已落地：第 1 步就是换入 Rc<TreeData> 新代，编排次序不变。
 //
 // 【与迁移前的差异（均为设计文档的目标态）】
 //   * 全局 meta.select 不再强制写进带分区的端：目标不在其分区时该端保持自己的选中（§3.2）。
@@ -24,9 +24,7 @@
 //   * 不带 --sink 的 @select 写全部端与蓝本种子。原实现只写「当前活动端」。
 //
 // 【刷新副作用】值写入只经 apply_*；依赖选中的 View 刷新与 select / reload 信号属于
-// 读取侧，沿用原实现的调用点、次序与参数。分区作用域的刷新仍要把渲染游标
-// （sinks.active）依次指到各端 —— 这是 pass 之外的读取，不是 write 路径；阶段 2
-// 「单源读取」落地后改为按端读取。
+// 读取侧，一律显式带端（sid 参数）。数据面按端直取（plane_of），没有水合、没有游标。
 //
 // 【标题】meta.title 与 @title 目前直写全局 title_override（原行为）。设计文档对标题
 // 的存储归属（全局单槽，还是按端）尚待裁定，裁定前不引入 TitleIntent。
@@ -42,6 +40,8 @@ impl Engine {
 
     /// IPC 入口：只按目标类型与作用域分发。
     /// meta 以极简键值对串随帧携带（sink=…|select=…|title=…，解析在 ipc::read_frame）。
+    /// 【P-fg-exec】返回应答三态：常规路径恒 Ack（含未知目标静默丢弃——既有契约）；
+    /// `@exec` 走 `handle_exec_frame`，可能 Park / Reject。
     pub fn handle_ipc_update(
         &mut self,
         target: &str,
@@ -49,10 +49,14 @@ impl Engine {
         meta: &FrameMeta,
         term_width: u16,
         term_height: u16,
-    ) {
+    ) -> crate::ipc::IpcReply {
+        // 【P-fg-exec】必须在 handle_system_command 之前拦：@ 词表分支拿不到 data。
+        if target == "@exec" {
+            return self.handle_exec_frame(data, meta, term_width, term_height);
+        }
         let sink = meta.sink_or_empty();
         if self.handle_system_command(target, meta, term_width, term_height) {
-            return;
+            return crate::ipc::IpcReply::Ack;
         }
         match self.components.get(target) {
             Some(Component::Tree(_)) => {
@@ -73,6 +77,70 @@ impl Engine {
             Some(Component::StatusBar(_)) => self.apply_status_bar_frame(target, data),
             _ => {}
         }
+        crate::ipc::IpcReply::Ack
+    }
+
+    /// 【P-fg-exec】`@exec`：把 data 里的 argv 作为前台子进程跑完再回执（Park）。
+    /// 不是「借终端」——引擎恒为终端所有者（I1），只是暂停绘制；所有权从不移交。
+    ///
+    /// 拒绝面（全部 warn_operator + Reject，I9「已知词、参数不合法 ⇒ 告警」）：
+    ///   * `meta.stream == "1"`：流帧的 handler 返回值在 pump_conn 被丢弃（既不 Park 也不回
+    ///     ERROR），若放行会 spawn 却永远没有回执 ⇒ 在此挡住、不 spawn。
+    ///   * 空 data / 切完无 argv：交互终端直跑 `stree update @exec` 时 CLI 因 is_terminal 守卫发空 data。
+    ///   * daemon：phase 1 无本地 TTY，不做任何终端操作。
+    ///   * 槽忙（`interactive.is_some()`）：单槽。`@` 静默绑定不受 execute_binding 的
+    ///     `!is_silent` 守卫拦，所以必须在这里自查。
+    ///   * spawn / tcsetpgrp 失败：spawn_episode 两条失败路径都让 interactive 保持 None、
+    ///     已自行恢复 TUI 并写 last_error ⇒ 看返回后 is_some()：Some → Park，None → Reject。
+    pub(in crate::app) fn handle_exec_frame(
+        &mut self,
+        data: &str,
+        meta: &FrameMeta,
+        term_width: u16,
+        term_height: u16,
+    ) -> crate::ipc::IpcReply {
+        use crate::ipc::IpcReply;
+        let reject = |engine: &mut Self, msg: String| {
+            engine.warn_operator(&msg);
+            IpcReply::Reject(msg)
+        };
+        if meta.stream.as_deref() == Some("1") {
+            let msg = "@exec 不支持流式帧（stream=1）：已忽略，未启动任何进程".to_string();
+            return reject(&mut *self, msg);
+        }
+        let Some(argv) = crate::ipc::parse_exec_argv(data) else {
+            let msg = "@exec：data 为空或没有可执行的 argv（用法：argv 以 NUL 分隔放在 stdin）"
+                .to_string();
+            return reject(&mut *self, msg);
+        };
+        if self.is_daemon {
+            let msg = "@exec：daemon 不支持前台执行（phase 1 仅前台）".to_string();
+            return reject(&mut *self, msg);
+        }
+        if self.interactive.is_some() {
+            let msg = "@exec：已有交互命令在运行，本次请求未执行".to_string();
+            return reject(&mut *self, msg);
+        }
+        // origin 钉死 VOID_SINK（phase 1 无来源连接身份）；dims = 当前终端尺寸
+        crate::runner::spawn_episode(
+            self,
+            crate::app::VOID_SINK,
+            &argv,
+            term_width,
+            term_height,
+            true,
+            meta.cwd.as_deref().map(std::path::Path::new),
+        );
+        if self.interactive.is_some() {
+            IpcReply::Park
+        } else {
+            let msg = format!(
+                "@exec：无法启动 {}（{}）",
+                argv[0],
+                self.last_error.clone().unwrap_or_else(|| "未知原因".into())
+            );
+            reject(&mut *self, msg)
+        }
     }
 
     // ================= 数据更新事务 =================
@@ -86,9 +154,6 @@ impl Engine {
         data: &str,
         partition: Option<&str>,
     ) -> Option<ApplyResult> {
-        // 事务在 pass 之外运行，TreeState 此时必须装着蓝本：先归位任何逃逸路径留下的水合。
-        self.stash_tree_partitions();
-
         let dataset = self.parse_tree_data(tree, data)?;
         match partition {
             None => self.swap_blueprint(tree, dataset),
@@ -99,11 +164,11 @@ impl Engine {
         if partition.is_none() {
             // 种子重解析（S17 / S18 / S20）：旧种子有效则保持，否则原位回退；
             // 原无种子（例如启动时数据为空）则取新数据的首项。
+            // 「新数据的首项」= 规范视图（全折叠）的首项，即第一个根节点。
             let target = match self.components.get(tree) {
-                Some(Component::Tree(t)) => t
-                    .selected_id
+                Some(Component::Tree(t)) => (*t.selected_id)
                     .clone()
-                    .or_else(|| t.visible_ids.first().cloned()),
+                    .or_else(|| t.data.root_tree.first().map(|n| n.entity.id.clone())),
                 _ => None,
             };
             result.merge(self.apply_selection(SelectionIntent::Seed {
@@ -137,7 +202,7 @@ impl Engine {
         dataset.relations = if let Some(p) = &t.relations_path {
             crate::protocol::parse_relations(Some(p)).unwrap_or_default()
         } else {
-            t.dataset.relations.clone()
+            t.data.dataset.relations.clone()
         };
         dataset.child_index = crate::protocol::build_child_index(&dataset.relations);
         Some(dataset)
@@ -149,34 +214,32 @@ impl Engine {
         let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
             return;
         };
-        t.dataset = dataset;
-        t.root_tree = crate::tree::build_tree(&t.dataset);
-        self.apply_expand(ExpandIntent::Revalidate {
+        // 换代 = 换入新的一代（Rc）；读蓝本的端此后解析到新数据，无需任何字段搬运
+        t.data = std::rc::Rc::new(crate::app::tree::TreeData::build(dataset));
+        let _ = self.apply_expand(ExpandIntent::Revalidate {
             tree: tree.to_string(),
             partition: None,
         });
-        self.clear_search_after_data_update(tree, None);
+        let _ = self.clear_search_after_data_update(tree, None);
     }
 
-    /// 分区换代（第 1 步）：首次写入时以当前蓝本播种（数据 + 展开态克隆），
-    /// 此后整体替换该分区的数据面；展开态重校验（E3）与清搜索经动词代数的入口落地。
-    /// 全局数据面不动。
+    /// 分区换代（第 1 步）：首次写入时以当前蓝本播种（Rc 克隆，零拷贝 —— 随即被本帧数据
+    /// 换掉，播种只为保持「分区条目先于数据存在」的次序），此后整体换入该分区的新一代；
+    /// 展开态重校验（E3）与清搜索经动词代数的入口落地，只作用于读该分区的端。全局数据面不动。
     fn swap_partition(&mut self, tree: &str, key: &str, dataset: Dataset) {
         let Some(Component::Tree(t)) = self.components.get_mut(tree) else {
             return;
         };
-        if !t.sink_partitions.contains_key(key) {
-            let seed = t.seed_partition();
-            t.sink_partitions.insert(key.to_string(), seed);
-        }
-        let part = t.sink_partitions.get_mut(key).expect("分区条目刚插入");
-        part.dataset = dataset;
-        part.root_tree = crate::tree::build_tree(&part.dataset);
-        self.apply_expand(ExpandIntent::Revalidate {
+        t.partitions
+            .entry(key.to_string())
+            .or_insert_with(|| t.data.clone());
+        t.partitions
+            .insert(key.to_string(), std::rc::Rc::new(crate::app::tree::TreeData::build(dataset)));
+        let _ = self.apply_expand(ExpandIntent::Revalidate {
             tree: tree.to_string(),
             partition: Some(key.to_string()),
         });
-        self.clear_search_after_data_update(tree, Some(key));
+        let _ = self.clear_search_after_data_update(tree, Some(key));
     }
 
     /// 【W1】operator 点名的 client_key 此刻没有在线端（--sink 拼写错误，或该端不在线）。
@@ -232,7 +295,12 @@ impl Engine {
         term_height: u16,
     ) {
         if self.apply_composite_frame(tree, data, meta).is_some() {
-            self.broadcast_selection_changed(self.sinks.active, tree, term_width, term_height);
+            // 【阶段 2-2】数据对所有端都换了：逐个在线端刷新它聚焦树下依赖选中的 View
+            // （原只刷新「当前活动端」—— 游标在共享段里指向谁纯属偶然）
+            let sids: Vec<u64> = self.sinks.keys().copied().collect();
+            for sid in sids {
+                self.broadcast_selection_changed(sid, tree, term_width, term_height);
+            }
             // IPC 单帧原子更新是明确意图，绕过 200ms 节流强制发出 select 信号
             // 【I8】全局帧由 operator 触发，没有事件来源：信号脚本不拿到任何端的身份
             self.emit_select_if_changed(VOID_SINK, term_width, term_height, true);
@@ -285,7 +353,7 @@ impl Engine {
         term_height: u16,
     ) {
         self.last_error = None;
-        self.apply_selection(SelectionIntent::Broadcast {
+        let _ = self.apply_selection(SelectionIntent::Broadcast {
             tree: tree.to_string(),
             target: Some(id.to_string()),
             scope: scope.clone(),
@@ -308,9 +376,8 @@ impl Engine {
         self.pending_selection_changed = Some(tree.to_string());
     }
 
-    /// 分区作用域写入后的逐端刷新：把渲染游标依次指到该 client_key 的每个端，
-    /// 换入其分区 → 刷新依赖选中的 View → 发 select / reload 信号 → 换回。
-    /// 游标与按键来源端在前后做快照 / 恢复，@update 在 pass 之外处理的约束不变。
+    /// 分区作用域写入后的逐端刷新：对该 client_key 的每个在线端
+    /// 刷新依赖选中的 View → 发 select / reload 信号（数据面按端直取）。
     fn refresh_partition_sinks(
         &mut self,
         tree: &str,
@@ -320,25 +387,14 @@ impl Engine {
         term_width: u16,
         term_height: u16,
     ) {
-        let sids: Vec<u64> = self
-            .sink_client_keys
-            .iter()
-            .filter(|(_, k)| k.as_str() == key)
-            .map(|(sid, _)| *sid)
-            .collect();
-        let saved_active = self.sinks.active;
+        let sids = self.sinks_in_scope(&BroadcastScope::ClientKey(key.to_string()));
         for sid in sids {
-            // sinks.active 是水合游标（该端的分区换入 TreeState）；信号的身份按 sid 显式传入
-            self.sinks.active = sid;
-            self.hydrate_tree_partitions();
-            self.broadcast_selection_changed(self.sinks.active, tree, term_width, term_height);
+            self.broadcast_selection_changed(sid, tree, term_width, term_height);
             self.emit_select_if_changed(sid, term_width, term_height, force_select);
             if reload {
                 self.emit(sid, "reload", term_width, term_height, false);
             }
-            self.stash_tree_partitions();
         }
-        self.sinks.active = saved_active;
     }
 
     // ================= View / 状态栏帧（直写） =================
@@ -359,14 +415,12 @@ impl Engine {
                 }
             })
         });
-        let sids: Vec<u64> = self.sinks.states.keys().cloned().collect();
+        let sids: Vec<u64> = self.sinks.keys().cloned().collect();
         for sid in sids {
             let slot = self
                 .sinks
-                .states
-                .entry(sid)
-                .or_default()
-                .view_data
+                .content_mut(sid)
+                .expect("上方 keys() 枚举的是已有投影的端")
                 .entry(target.to_string())
                 .or_default();
             slot.content = decoded
